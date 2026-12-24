@@ -217,6 +217,50 @@ class Networks(unittest.TestCase):
             self.assertEqual(nets.read(130)[0]['m'], 0)
 
 
+def rtmp(size=None, name='live', app='publish', video=True):
+    stream = '' if size is None else ('<stream><name>%s</name><bytes_in>%d</bytes_in>%s</stream>' % (
+        name, size, '<meta><video><width>1920</width><height>1080</height><frame_rate>30.00</frame_rate></video></meta>' if video else ''))
+    return ('<?xml version="1.0"?><rtmp><server><application><name>%s</name><live>%s</live></application></server></rtmp>' % (app, stream)).encode()
+
+
+class Cams(unittest.TestCase):
+    def cards(self, *args):
+        self.asked.append(args)
+        if 'device' in args and 'show' not in args:
+            return ['wlan0:wifi:connected:u-casa', 'wlan1:wifi:connected:u-box', 'wlan2:wifi:disconnected:', 'eth0:ethernet:connected:u-cable', 'lo:loopback:unmanaged:']
+        return {'u-casa': ['Casa: 5G ñ', 'infrastructure'], 'u-box': ['BELABOX', 'ap'],
+                'wlan0': ['192.168.1.114/24 | 192.168.1.9/24'], 'wlan1': ['10.42.0.1/24']}[args[-1]]
+
+    def setUp(self):
+        self.asked, self.xml = [], rtmp()
+        self.cams = tq.Cameras(self.cards, lambda: self.xml)
+
+    def test_the_box_hotspot_goes_first(self):
+        r = self.cams.read(100)
+        self.assertEqual(r['redes'], [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True},
+                                      {'ssid': 'Casa: 5G ñ', 'ip': '192.168.1.114', 'propio': False}])
+        self.assertEqual((r['puerto'], r['ruta'], r['kbps']), (1935, 'publish/live', 0))
+        asked = len(self.asked)
+        self.cams.read(110)
+        self.assertEqual(len(self.asked), asked)       # no se pregunta por el WiFi a cada rato
+        self.assertNotIn('secrets', str(self.asked))   # y la clave nunca se lee
+
+    def test_video(self):
+        def at(now, *a, **kw):
+            self.xml = rtmp(*a, **kw)
+            return self.cams.read(now)
+        self.assertEqual(at(100, 1000)['kbps'], 0)
+        r = at(102, 1000 + 1500000)
+        self.assertEqual((r['kbps'], r['ancho'], r['alto'], r['fps']), (6000, 1920, 1080, 30))
+        self.assertEqual(at(104, 1000 + 1500000)['kbps'], 0)   # conectada pero sin mandar nada
+        self.assertEqual(at(106, 500)['kbps'], 0)              # se reconectó y la cuenta empieza de cero
+        self.assertEqual(at(108, 250500, video=False)['kbps'], 1000)
+        self.assertEqual(at(110)['kbps'], 0)
+        self.assertEqual(at(112, 9000000)['kbps'], 0)
+        at(114, 1, name='otra')
+        self.assertEqual(at(116, 9000000, name='otra')['kbps'], 0)
+
+
 class App:
     def __init__(self, port):
         self.p = subprocess.Popen(shlex.split(os.environ['TQ_APP']) + [str(port)], stdin=subprocess.PIPE,
@@ -272,6 +316,54 @@ class Live(unittest.TestCase):
             self.assertIn(b' 403 ', await r.read())
             w.close()
         self.assertEqual(server.open, 0)
+
+    @run
+    async def test_cameras_order(self, server, port, folder):
+        """Con un teléfono hecho aquí: recibe a qué WiFi mandar la cámara, y solo si la quiere se le avisa seguido."""
+        server.book.add('tql-camara-1234', 'Poco', 'K' * 32)
+        server.cameras = {'redes': [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True}], 'kbps': 0}
+        r, w = await asyncio.open_connection('127.0.0.1', port)
+        w.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: a\r\n\r\n')
+        await r.readuntil(b'\r\n\r\n')
+
+        async def receive():
+            size = (await r.readexactly(2))[1]
+            if size == 126:
+                size = struct.unpack('!H', await r.readexactly(2))[0]
+            return json.loads(await r.readexactly(size))
+
+        def send(m):
+            data = json.dumps(m).encode()
+            w.write(struct.pack('!BBH', 0x81, 0x80 | 126, len(data)) + bytes(4) + data)   # máscara en ceros
+        hello = (await receive())['hello']['authentication']
+        nonce = 'n' * 32
+        send({'identify': {'id': 'tql-camara-1234', 'name': 'Poco', 'tqLink': nonce, 'authentication': tq.answer('K' * 32, hello['salt'], hello['challenge'])}})
+        me = tq.Envelope('K' * 32, hello['challenge'], nonce, main=False)
+        self.assertIn('ok', me.read(await receive())['identified']['result'])
+
+        async def times(seconds, answer):
+            n, end = 0, time.monotonic() + seconds
+            while time.monotonic() < end:
+                try:
+                    q = me.read(await asyncio.wait_for(receive(), max(0.05, end - time.monotonic())))['request']
+                except asyncio.TimeoutError:
+                    break
+                op, data = next(iter(q['data'].items()))
+                if op != 'cameras':
+                    continue
+                n += 1
+                self.assertEqual(data, server.cameras)
+                send(me.wrap({'response': {'id': q['id'], **answer}}))
+            return n
+        old = {'data': {}, 'result': {'unknownRequest': {}}}
+        self.assertEqual(await times(3.5, old), 1)      # una app anterior: no se le insiste
+        phone = server.phones['tql-camara-1234']
+        self.assertFalse(phone.wants)
+        phone.cameras = float('-inf')
+        self.assertGreaterEqual(await times(5, {'data': {'cameras': {'on': True}}, 'result': {'ok': {}}}), 3)
+        self.assertTrue(phone.wants)
+        w.close()
+        await asyncio.sleep(0.2)
 
     @unittest.skipUnless(os.environ.get('TQ_APP'), 'necesita la app compilada')
     @run

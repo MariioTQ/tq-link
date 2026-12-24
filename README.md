@@ -19,6 +19,19 @@ Después se conecta solo. Aparece en BELABOX como `mob01-Nombre`.
 
 Durante esos 10 minutos puede vincularse cualquiera que esté en tu WiFi y tenga la app. Cada teléfono acuerda con la Box su propia clave, que nunca viaja por la red.
 
+## Cámaras DJI
+
+La app prende tu Pocket o Action por Bluetooth y la cámara manda su video directo a BELABOX. El teléfono no carga la imagen. BELABOX necesita un adaptador WiFi USB para las cámaras.
+
+1. En el panel de BELABOX, pon ese adaptador en modo **Hotspot**, de preferencia en 5 GHz. Anota su nombre y su clave.
+2. En el codificador elige `h265_rtmp_localhost_publish_live_30fps`.
+3. Conecta el teléfono a ese WiFi y abre TQ Link. En **Cámaras DJI** toca **Agregar cámara DJI**.
+4. Escribe la clave del WiFi. Solo se pide una vez.
+
+Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regresa sola. Se usa una a la vez, porque BELABOX recibe un solo video.
+
+La Box le dice a la app el nombre de su WiFi, su dirección y cuánto video le llega. Nunca lee ni manda la clave.
+
 ## Ver tus redes en Kick Feed
 
 En Kick Feed abre ⚙ → BELABOX Stats → **Conectar mi BELABOX**, copia el comando y pégalo por SSH. Para dejar de mandarlos:

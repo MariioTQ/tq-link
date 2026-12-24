@@ -41,7 +41,7 @@ class Installer(unittest.TestCase):
         move = lambda s: re.sub(r'(?<![\w$}/"])/(usr|etc|var)/', self.root + r'/\1/', s)
         tail = rest[end:].replace('$("$bin" --version)', '$(python3 -I -B "$bin" --version)')
         if os.name == 'nt':   # aquí no existe fcntl
-            tail = tail.replace('python3 -I -B "$tmp/bin" --version > /dev/null', ':').replace('$(python3 -I -B "$bin" --version)', '1.2.0')
+            tail = tail.replace('python3 -I -B "$tmp/bin" --version > /dev/null', ':').replace('$(python3 -I -B "$bin" --version)', '1.3.0')
         with open(os.path.join(self.dir, 'install.sh'), 'w', encoding='utf-8', newline='\n') as f:
             f.write(move(head) + 'cat > "$tmp/bin"' + rest[:end] + tail)
 

@@ -53,8 +53,9 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -360,7 +361,8 @@ class Phone:
         self.id, self.name, self.control = id, name, control
         self.seq, self.asked, self.info = 0, {}, {}
         self.goal = self.tunnel = None
-        self.next = self.status = float('-inf')
+        self.next = self.status = self.cameras = float('-inf')
+        self.wants = False   # tiene una cámara DJI prendida y necesita saber si llega su video
 
     def send(self, message):
         self.ws.send(self.control.wrap(message))
@@ -383,6 +385,9 @@ class Phone:
         if now - self.status > 15:
             self.status = now
             self.ask('status', {})
+        if self.server.cameras and now - self.cameras >= (1.5 if self.wants else 15):
+            self.cameras = now
+            self.ask('cameras', self.server.cameras)
         dest = path.dest()
         if dest != self.goal and self.goal:
             path.drop()
@@ -405,6 +410,9 @@ class Phone:
         data = (r.get('data') or {}).get(op) if 'ok' in (r.get('result') or {}) else None
         if op == 'status' and isinstance(data, dict):
             self.info = data
+        elif op == 'cameras':
+            # Una app anterior no conoce esta orden y no contesta nada: se queda en False.
+            self.wants = isinstance(data, dict) and data.get('on') is True
         elif op == 'startTunnel' and self.goal and isinstance(data, dict):
             port = data.get('port')
             if isinstance(port, int) and 0 < port < 65536 and path.dest() == self.goal:
@@ -418,6 +426,7 @@ class Server:
         self.book, self.make, self.status, self.folder = Book(folder), tun, status, folder
         self.phones, self.paths, self.gone, self.open = {}, {}, {}, 0
         self.seen = {}   # los de esta encendida, aunque ya no estén: id → {nombre, info, datos}
+        self.cameras = None   # lo que se le cuenta a la app para prender las DJI (ver Cameras)
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
 
@@ -642,6 +651,81 @@ class Nets:
         return self.list
 
 
+# ---------- Cámaras DJI ----------
+
+def nmcli(*args):
+    r = subprocess.run(['nmcli', *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       universal_newlines=True, timeout=8, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8'})
+    return r.stdout.splitlines()
+
+
+def stats():
+    with urllib.request.urlopen('http://127.0.0.1:1936/', timeout=2) as r:
+        return r.read(1 << 20)
+
+
+class Cameras:
+    """A qué WiFi debe entrar una DJI para llegar a BELABOX y si ya está llegando su video. Solo lee: el teléfono
+    prende la cámara por Bluetooth y ella manda el video directo aquí, al RTMP que BELABOX ya trae.
+    La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
+    APP, NAME, PORT = 'publish', 'live', 1935
+
+    def __init__(self, nmcli=nmcli, stats=stats):
+        self.nmcli, self.stats = nmcli, stats
+        self.next, self.nets, self.before = float('-inf'), [], None
+
+    def wifis(self):
+        found = []
+        for line in self.nmcli('-t', '-e', 'no', '-f', 'DEVICE,TYPE,STATE,CON-UUID', 'device'):
+            dev, type, state, uuid = (line.split(':') + [''] * 4)[:4]
+            if type != 'wifi' or not state.startswith('connected') or not uuid:
+                continue
+            info = self.nmcli('-e', 'no', '-g', '802-11-wireless.ssid,802-11-wireless.mode', 'connection', 'show', uuid)
+            address = self.nmcli('-e', 'no', '-g', 'IP4.ADDRESS', 'device', 'show', dev)
+            ip = address[0].split(' ')[0].split('/')[0] if address else ''
+            if info and info[0] and ip:
+                found.append({'ssid': info[0], 'ip': ip, 'propio': len(info) > 1 and info[1] == 'ap'})
+        # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato.
+        return sorted(found, key=lambda n: not n['propio'])[:4]
+
+    def video(self, now):
+        """{kbps, ancho, alto, fps} de lo que llega. kbps en 0 si no llega nada."""
+        total, out = None, {'kbps': 0}
+        for app in xml.etree.ElementTree.fromstring(self.stats()).iter('application'):
+            if app.findtext('name') != self.APP:
+                continue
+            for s in app.iter('stream'):
+                if s.findtext('name') == self.NAME:
+                    total = int(s.findtext('bytes_in') or 0)
+                    v = s.find('meta/video')
+                    if v is not None:
+                        out.update({k: int(float(v.findtext(x) or 0)) for k, x in (('ancho', 'width'), ('alto', 'height'), ('fps', 'frame_rate'))})
+        if total is not None and self.before and total > self.before[1] and now > self.before[0]:
+            out['kbps'] = round((total - self.before[1]) * 8 / 1000 / (now - self.before[0]))
+        self.before = None if total is None else (now, total)
+        return out
+
+    def read(self, now):
+        if now >= self.next:
+            self.next = now + 15
+            self.nets = self.wifis()
+        return {'redes': self.nets, 'puerto': self.PORT, 'ruta': '%s/%s' % (self.APP, self.NAME), **self.video(now)}
+
+
+async def watch(server, cameras):
+    loop, wrong = asyncio.get_running_loop(), None
+    while True:
+        try:
+            server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic())
+            wrong = None
+        except (OSError, ValueError, subprocess.SubprocessError, xml.etree.ElementTree.ParseError) as e:
+            server.cameras = None   # sin datos, la app se guía solo por el Bluetooth
+            if wrong != type(e):
+                wrong = type(e)
+                log('Cámaras: %s' % type(e).__name__)
+        await asyncio.sleep(1.5 if any(p.wants for p in server.phones.values()) else 5)
+
+
 # ---------- Kick Feed ----------
 
 def post(url, message, auth=None, timeout=5):
@@ -784,6 +868,7 @@ async def main(a):
     log('TQ Link %s en el puerto %d' % (VERSION, a.puerto))
     clock = asyncio.ensure_future(server.clock())
     clock.add_done_callback(lambda _: stop.set())
+    cameras = asyncio.ensure_future(watch(server, Cameras()))
     feed = asyncio.ensure_future(tell(server, KickFeed(os.path.join(server.folder, 'kickfeed'))))
     try:
         await stop.wait()
@@ -794,6 +879,7 @@ async def main(a):
             clock.result()
         clock.cancel()
         feed.cancel()
+        cameras.cancel()
 
 
 if __name__ == '__main__':
