@@ -106,7 +106,7 @@ class Feed(unittest.TestCase):
         return code, ok if code == 200 else None
 
     def message(self, live=True, on=True, s=True):
-        return {'v': '1', 'live': live, 'p': [{'n': 'uno', 'on': on, 's': s}]}
+        return {'v': '1', 'live': live, 'r': [], 'p': [{'n': 'uno', 'on': on, 's': s}]}
 
     def published(self):
         return [json.loads(m['data']) for u, m, _ in self.sent if u != tq.KICKFEED]
@@ -171,6 +171,50 @@ class Feed(unittest.TestCase):
         for bad in (None, '', 'corto', 'a b' * 20, 'x/y' * 12):
             self.assertEqual(tq.link(bad, self.dir.name, self.send), 1)
         self.assertEqual(self.sent, [])
+
+
+class Networks(unittest.TestCase):
+    def test_all(self):
+        with tempfile.TemporaryDirectory() as root:
+            net, proc = os.path.join(root, 'net'), os.path.join(root, 'proc')
+
+            def put(*path, text):
+                file = os.path.join(root, *path)
+                os.makedirs(os.path.dirname(file), exist_ok=True)
+                with open(file, 'w') as f:
+                    f.write(str(text))
+            devs = ['enP3p49s0', 'enP4p65s0', 'wlan0', 'ap0', 'wwan0', 'mob1-Chamoy', 'mob01-Galaxy']
+
+            def sent(**kw):
+                for d in devs:
+                    put('net', d, 'statistics', 'tx_bytes', text=kw.get(d[:4], 1000))
+            sent()
+            os.makedirs(os.path.join(net, 'wlan0', 'wireless'))
+            put('proc', '1', 'comm', text='systemd')
+            put('proc', 'net', text='')
+            table = [{'dst': 'default', 'dev': d} for d in devs if d != 'ap0'] + [
+                {'dst': 'default', 'dev': 'wlan0', 'table': '101'}, {'dst': 'default', 'dev': 'yanoexiste'}, {'type': 'unreachable', 'dst': 'default'},
+                {'type': 'local', 'dst': '192.168.7.9', 'dev': 'wlan0', 'table': 'local'}, {'dst': '10.0.0.0/24', 'dev': 'ap0'}]
+            nets = tq.Nets(lambda: table, net, proc)
+            r = nets.read(100)
+            self.assertFalse(nets.live)
+            self.assertEqual([(x['ti'], x['n'], x['u'], x['m']) for x in r],
+                             [('wifi', 'WiFi', False, 0), ('ethernet', 'Cable 1', False, 0), ('ethernet', 'Cable 2', False, 0),
+                              ('datos', 'Módem', False, 0), ('moblink', 'Chamoy', False, 0)])
+            put('proc', '77', 'comm', text='srtla_send\n')
+            nets.read(116)
+            self.assertTrue(nets.live)
+            sent(wlan=1000 + 4 * 750000, mob1=1000 + 4 * 250000)   # por el WiFi: 6 Mbps, 4 de ellos hacia un teléfono de TQ Link
+            self.assertIs(nets.read(118), nets.list)   # todavía no toca
+            r = {x['n']: (x['u'], x['m']) for x in nets.read(120, {'192.168.7.9': 500000})}
+            self.assertEqual((r['WiFi'], r['Chamoy'], r['Cable 1']), ((True, 2.0), (True, 2.0), (False, 0)))
+            out = tq.summary({'version': '1', 'transmitiendo': False, 'telefonos': []}, nets.list, nets.live)
+            self.assertTrue(out['live'])
+            self.assertNotIn('192.168', json.dumps(out))
+            self.assertEqual(tq.KickFeed.pace(out), 5)
+            self.assertEqual(tq.KickFeed.pace(dict(out, live=False)), 60)
+            sent(wlan=5)   # la interfaz se reinició: no sale una cifra absurda
+            self.assertEqual(nets.read(130)[0]['m'], 0)
 
 
 class App:

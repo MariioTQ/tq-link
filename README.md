@@ -19,13 +19,15 @@ Después se conecta solo. Aparece en BELABOX como `mob01-Nombre`.
 
 Durante esos 10 minutos puede vincularse cualquiera que esté en tu WiFi y tenga la app. Cada teléfono acuerda con la Box su propia clave, que nunca viaja por la red.
 
-## Ver tus teléfonos en Kick Feed
+## Ver tus redes en Kick Feed
 
 En Kick Feed abre ⚙ → BELABOX Stats → **Conectar mi BELABOX**, copia el comando y pégalo por SSH. Para dejar de mandarlos:
 
     sudo tq-link kickfeed quitar
 
-Se manda el nombre de cada teléfono, si está sumando, su velocidad, datos usados, batería, temperatura, compañía y señal. Nunca claves ni direcciones.
+De cada teléfono se manda su nombre, si está sumando, velocidad, datos usados, batería, temperatura, compañía y señal. Del WiFi, cable, módems USB y Moblink, solo cuánto sube cada uno. Nunca claves, nombres de WiFi ni direcciones.
+
+Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a internet, lo que se le manda también cuenta en ese WiFi, igual que en el panel de BELABOX. Con TQ Link eso ya se descuenta.
 
 ## Quitar
 

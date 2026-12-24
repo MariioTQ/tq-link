@@ -54,7 +54,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -542,6 +542,13 @@ class Server:
         return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones,
                 'transmitiendo': any(p.dest() for p in self.paths.values())}
 
+    def carried(self):
+        """Lo que se manda a los teléfonos por cada dirección de la Box: {dirección: bytes por segundo}."""
+        out = {}
+        for id, phone in self.phones.items():
+            out[phone.own] = out.get(phone.own, 0) + self.paths[id].rate
+        return out
+
     async def clock(self):
         while True:
             self.tick()
@@ -557,6 +564,82 @@ class Server:
             path.close()
         self.paths.clear()
         self.phones.clear()
+
+
+# ---------- Las demás redes de BELABOX ----------
+
+def routes():
+    r = subprocess.run(['/usr/bin/ip', '-4', '-j', 'route', 'show', 'table', 'all'], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    return json.loads(r.stdout or b'[]')
+
+
+class Nets:
+    """WiFi, cable, módems USB y Moblink, con lo que manda cada una. Solo lee: es la misma cuenta que hace BELABOX."""
+    def __init__(self, routes=routes, sys='/sys/class/net', proc='/proc'):
+        self.routes, self.sys, self.proc = routes, sys, proc
+        self.next, self.before, self.list, self.live = float('-inf'), {}, [], False
+
+    def streaming(self):
+        for pid in os.listdir(self.proc):
+            if pid.isdigit():
+                try:
+                    with open(os.path.join(self.proc, pid, 'comm')) as f:
+                        if f.read().strip() == 'srtla_send':
+                            return True
+                except OSError:
+                    pass
+        return False
+
+    def kind(self, dev):
+        found = re.match(r'mob\d+-(.+)', dev)
+        if found:
+            return 'moblink', found.group(1)
+        folder = os.path.join(self.sys, dev)
+        if dev.startswith('wl') or os.path.exists(os.path.join(folder, 'wireless')):
+            return 'wifi', 'WiFi'
+        if dev.startswith('ww'):
+            return 'datos', 'Módem'
+        if '/usb' in os.path.realpath(folder).replace(os.sep, '/'):
+            return 'datos', 'USB'
+        return 'ethernet', 'Cable'
+
+    def read(self, now, carried=None):
+        if now < self.next:
+            return self.list
+        self.live = self.streaming()
+        self.next = now + (4 if self.live else 15)
+        table = self.routes()
+        # Solo las que salen a internet: el WiFi que la Box crea para tus cámaras no cuenta.
+        devs = sorted({r['dev'] for r in table if r.get('dst') == 'default' and r.get('dev')})
+        own = {r['dst']: r['dev'] for r in table if r.get('type') == 'local' and r.get('dev')}
+        carried = carried or {}
+        found, before = [], {}
+        for dev in devs:
+            if dev == 'lo' or re.match(r'mob0\d-|docker|l4tbr', dev):
+                continue   # mob0N son los teléfonos de TQ Link: van aparte, con su batería
+            try:
+                with open(os.path.join(self.sys, dev, 'statistics', 'tx_bytes')) as f:
+                    sent = int(f.read())
+            except (OSError, ValueError):
+                continue
+            before[dev] = now, sent
+            rate = 0
+            if dev in self.before and sent >= self.before[dev][1]:
+                rate = (sent - self.before[dev][1]) / (now - self.before[dev][0])
+                # Lo que va hacia los teléfonos ya se cuenta en cada teléfono.
+                rate -= sum(v for ip, v in carried.items() if own.get(ip) == dev)
+            type, name = self.kind(dev)
+            mbps = round(max(0, rate) * 8 / 1e6, 1)
+            found.append({'n': name, 'ti': type, 'u': self.live and mbps >= 0.1, 'm': mbps if self.live else 0})
+        order = ('wifi', 'ethernet', 'datos', 'moblink')
+        found.sort(key=lambda x: order.index(x['ti']))
+        for name in {x['n'] for x in found}:
+            same = [x for x in found if x['n'] == name]
+            for i, x in enumerate(same if len(same) > 1 else [], 1):
+                x['n'] = '%s %d' % (name, i)
+        self.before, self.list = before, found[:12]
+        return self.list
 
 
 # ---------- Kick Feed ----------
@@ -576,16 +659,16 @@ def post(url, message, auth=None, timeout=5):
         return 0, None
 
 
-def summary(report):
+def summary(report, nets=(), live=False):
     """Lo mismo que el reporte, con nombres cortos: es lo que sale a internet."""
-    return {'v': report['version'], 'live': report['transmitiendo'], 'p': [
+    return {'v': report['version'], 'live': report['transmitiendo'] or live, 'r': list(nets), 'p': [
         {'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
          'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
         for t in report['telefonos'][-8:]]}
 
 
 class KickFeed:
-    """Manda el estado de los teléfonos a Kick Feed. Su token solo sirve para eso."""
+    """Manda el estado de las redes a Kick Feed. Su token solo sirve para eso."""
     def __init__(self, file, send=post):
         self.file, self.post = file, send
         self.stamp = self.key = self.token = self.channel = None
@@ -607,14 +690,14 @@ class KickFeed:
 
     @staticmethod
     def pace(message):
-        """Segundos entre avisos: pocos mientras transmites, casi ninguno si no hay teléfonos."""
-        return 5 if message['live'] else 60 if any(p['on'] for p in message['p']) else 1800
+        """Segundos entre avisos: pocos mientras transmites, casi ninguno si no hay nada conectado."""
+        return 5 if message['live'] else 60 if message['r'] or any(p['on'] for p in message['p']) else 1800
 
     def step(self, message, now):
         """Un intento. Corre fuera del hilo que mueve el video."""
         if not self.load() or now < self.wait:
             return
-        shape = [message['live']] + [(p['n'], p['on'], p['s']) for p in message['p']]
+        shape = [message['live']] + [(p['n'], p['on'], p['s']) for p in message['p']] + [(r['n'], r['u']) for r in message['r']]
         if now - self.last < (3 if shape != self.shape else self.pace(message)):
             return
         if not self.token or now > self.expires:
@@ -644,10 +727,20 @@ class KickFeed:
 
 
 async def tell(server, feed):
-    loop = asyncio.get_running_loop()
+    loop, nets = asyncio.get_running_loop(), Nets()
+
+    def beat(report, carried, now):
+        if not feed.load():
+            return
+        try:
+            nets.read(now, carried)
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
+            nets.next = now + 15
+            log('Redes: %s' % type(e).__name__)
+        feed.step(summary(report, nets.list, nets.live), now)
     while True:
         try:
-            await loop.run_in_executor(None, feed.step, summary(server.report()), time.monotonic())
+            await loop.run_in_executor(None, beat, server.report(), server.carried(), time.monotonic())
         except (OSError, KeyError, TypeError, ValueError) as e:
             log('Kick Feed: %s' % type(e).__name__)
             feed.fail(time.monotonic())
@@ -660,7 +753,7 @@ def link(token, folder, send=post):
     if token == 'quitar':
         if os.path.exists(file):
             os.remove(file)
-        print('Kick Feed ya no recibe los datos de tus teléfonos.')
+        print('Kick Feed ya no recibe los datos de tu BELABOX.')
         return 0
     if not re.fullmatch('[A-Za-z0-9_-]{20,64}', token or ''):
         print('Copia el comando completo desde Kick Feed.')
@@ -676,7 +769,7 @@ def link(token, folder, send=post):
     if hasattr(os, 'chown'):
         os.chown(temp, owner.st_uid, owner.st_gid)   # el servicio no corre como root
     os.replace(temp, file)
-    print('Listo: Kick Feed ya puede ver tus teléfonos.' if code == 200 else 'Guardado. Se conectará cuando haya internet.')
+    print('Listo: Kick Feed ya puede ver tus redes.' if code == 200 else 'Guardado. Se conectará cuando haya internet.')
     return 0
 
 
@@ -705,7 +798,7 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed'], help='kickfeed <token>: ver tus teléfonos en Kick Feed; kickfeed quitar: dejar de mandarlos')
+    p.add_argument('orden', nargs='?', choices=['kickfeed'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos')
     p.add_argument('token', nargs='?')
     p.add_argument('--puerto', type=int, default=PORT)
     p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
