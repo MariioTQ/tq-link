@@ -1,0 +1,692 @@
+#!/usr/bin/python3
+"""TQ Link para BELABOX: suma los datos móviles de otros teléfonos a tu transmisión SRTLA.
+
+Cada teléfono con la app TQ Link aparece en BELABOX como una red más. Lo que srtla_send manda por ella se entrega
+al teléfono, que lo saca por su SIM, y al revés. No modifica nada de BELABOX y solo usa lo que ya trae instalado.
+
+Modo AUTO: el teléfono encuentra la Box por mDNS (_tqlink._tcp) y acuerda con ella una clave propia, sin QR.
+Solo se aceptan teléfonos nuevos durante los primeros minutos de encendida. Los ya vinculados entran siempre."""
+import argparse
+import asyncio
+import base64
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+VERSION = '1.1.0'
+PORT = 7778
+NET, TABLE, LIMIT = '10.203.78.', 7790, 8
+TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
+# Registro de srtla. Solo eso enseña el destino: por estas direcciones también pasan los sondeos de BELABOX.
+REGISTER = (b'\x92\x00', b'\x92\x01')
+# Un corte breve del WiFi no quita la red: BELABOX no tiene que volver a armar la suma.
+GRACE = 15
+KICKFEED = 'https://kick-feed-mariotq.vercel.app/api/tql'
+ABLY = ('https://rest.ably.io', 'https://main.realtime.ably.net')
+DATA = '/var/lib/tq-link'
+# Grupo 14 (RFC 3526). El acuerdo de clave usa Diffie-Hellman, así que la clave nunca viaja por el WiFi.
+PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD'
+            'EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED'
+            'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F'
+            '83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B'
+            'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA0510'
+            '15728E5A8AACAA68FFFFFFFFFFFFFFFF', 16)
+
+
+def log(*text):
+    print(*text, flush=True)
+
+
+# ---------- Paquetes ----------
+
+def checksum(data):
+    total = sum(struct.unpack('!%dH' % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def unpack(packet):
+    """Paquete IP → (puerto de origen, (destino, puerto), datos). None si no es UDP completo por IPv4."""
+    if len(packet) < 28 or packet[0] >> 4 != 4 or packet[9] != 17 or struct.unpack_from('!H', packet, 6)[0] & 0x3FFF:
+        return None
+    head = (packet[0] & 15) * 4
+    if head < 20 or len(packet) < head + 8:
+        return None
+    source, port, size = struct.unpack_from('!HHH', packet, head)
+    if size < 8 or head + size > len(packet):
+        return None
+    return source, (socket.inet_ntoa(packet[16:20]), port), packet[head + 8:head + size]
+
+
+def pack(source, target, data):
+    head = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 28 + len(data), 0, 0x4000, 64, 17, 0,
+                       socket.inet_aton(source[0]), socket.inet_aton(target[0]))
+    head = head[:10] + struct.pack('!H', checksum(head)) + head[12:]
+    # En IPv4 la suma de UDP puede ir en cero. srtla y SRT revisan sus propios datos.
+    return head + struct.pack('!HHHH', source[1], target[1], 8 + len(data), 0) + data
+
+
+def label(slot, name):
+    """mob01-Galaxy. Empieza como las redes de Moblink para que su servicio tampoco la vuelva a compartir.
+    El cero evita chocar con ellas: Moblink numera mob1, mob2…"""
+    plain = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode()
+    return ('mob0%d-%s' % (slot, re.sub(r'[^A-Za-z0-9]+', '', plain) or 'TQLink'))[:15]
+
+
+def ip(*args, must=True):
+    r = subprocess.run(['/usr/bin/ip', *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=5)
+    if must and r.returncode:
+        raise RuntimeError('ip %s: %s' % (' '.join(args), r.stderr.strip()))
+
+
+class Tun:
+    """Una interfaz de red propia, con su tabla de rutas."""
+    def __init__(self, slot, name):
+        self.dev, self.ip, self.table = label(slot, name), NET + str(slot), str(TABLE + slot)
+        self.fd = os.open('/dev/net/tun', os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(self.fd, TUNSETIFF, struct.pack('16sH22x', self.dev.encode(), IFF_TUN | IFF_NO_PI))
+            self.unroute()
+            ip('addr', 'add', self.ip + '/32', 'dev', self.dev)
+            ip('link', 'set', self.dev, 'up')
+            ip('route', 'add', 'default', 'dev', self.dev, 'src', self.ip, 'table', self.table)
+            ip('rule', 'add', 'from', self.ip, 'lookup', self.table)
+        except BaseException:
+            self.close()
+            raise
+
+    def unroute(self):
+        ip('rule', 'del', 'lookup', self.table, must=False)
+        ip('route', 'flush', 'table', self.table, must=False)
+
+    def read(self):
+        return os.read(self.fd, 65535)
+
+    def write(self, data):
+        os.write(self.fd, data)
+
+    def close(self):
+        self.unroute()
+        os.close(self.fd)
+
+
+class Path:
+    """Lleva los paquetes entre la interfaz y el túnel del teléfono."""
+    def __init__(self, tun):
+        self.loop, self.tun = asyncio.get_running_loop(), tun
+        self.target = self.source = self.phone = None
+        self.sent = self.heard = float('-inf')
+        self.up = self.down = self.before = 0
+        self.rate = 0.0
+        self.loop.add_reader(tun.fd, self.out)
+
+    def measure(self):
+        """Mbps que BELABOX manda por aquí. Se llama una vez por segundo."""
+        self.rate += (self.up - self.before - self.rate) / 3
+        self.before = self.up
+
+    def dest(self):
+        """A dónde transmite BELABOX ahora mismo. None si no está transmitiendo."""
+        return self.target if time.monotonic() - self.sent < 10 else None
+
+    def out(self):
+        for _ in range(64):
+            try:
+                found = unpack(self.tun.read())
+            except OSError:
+                return
+            if not found:
+                continue
+            source, target, data = found
+            if data[:2] in REGISTER and target != self.target:
+                self.target = target
+                self.drop()
+            if target != self.target:
+                continue
+            self.source, self.sent = source, time.monotonic()
+            if self.phone:
+                try:
+                    self.phone.send(data)
+                    self.up += len(data)
+                except OSError:
+                    pass
+
+    def back(self):
+        for _ in range(64):
+            try:
+                data = self.phone.recv(65535)
+            except OSError:
+                return
+            self.heard = time.monotonic()
+            self.down += len(data)
+            if self.source:
+                try:
+                    self.tun.write(pack(self.target, (self.tun.ip, self.source), data))
+                except OSError:
+                    pass
+
+    def drop(self):
+        if self.phone:
+            self.loop.remove_reader(self.phone)
+            self.phone.close()
+            self.phone = None
+
+    def aim(self, own, peer):
+        """Sale por la misma dirección con la que el teléfono habla: no acepta video de ninguna otra."""
+        self.drop()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        s.bind((own, 0))
+        s.connect(peer)
+        self.phone, self.heard = s, time.monotonic()
+        self.loop.add_reader(s, self.back)
+
+    def close(self):
+        self.drop()
+        self.loop.remove_reader(self.tun.fd)
+        self.tun.close()
+
+
+# ---------- Claves ----------
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def answer(key, salt, challenge):
+    """La misma identificación de Moblink."""
+    first = b64(hashlib.sha256((key + salt).encode()).digest())
+    return b64(hashlib.sha256((first + challenge).encode()).digest())
+
+
+def agree(secret, other, challenge, id):
+    if not 1 < other < PRIME - 1:
+        raise ValueError('clave pública no válida')
+    shared = '%0512x' % pow(other, secret, PRIME)
+    data = '|'.join(['TQL-AUTO', challenge, id, shared]).encode()
+    return base64.urlsafe_b64encode(hashlib.sha256(data).digest()[:24]).decode()
+
+
+def proof(key, challenge):
+    return b64(hmac.new(key.encode(), ('TQL-AUTO|' + challenge).encode(), hashlib.sha256).digest())
+
+
+class Envelope:
+    """Tras identificarse, cada orden va firmada y numerada en los dos sentidos."""
+    def __init__(self, key, challenge, nonce, main=True):
+        self.key, self.session = key.encode(), 'TQL1|%s|%s|' % (challenge, nonce)
+        self.me, self.other = ('principal', 'auxiliar') if main else ('auxiliar', 'principal')
+        self.tx = self.rx = 0
+
+    def sign(self, who, n, body):
+        return b64(hmac.new(self.key, ('%s%s|%d|%s' % (self.session, who, n, body)).encode(), hashlib.sha256).digest())
+
+    def wrap(self, message):
+        body = json.dumps(message, ensure_ascii=False, separators=(',', ':'))
+        self.tx += 1
+        return {'n': self.tx, 'tq': body, 'firma': self.sign(self.me, self.tx, body)}
+
+    def read(self, m):
+        n, body = m.get('n'), m.get('tq')
+        if n != self.rx + 1 or not isinstance(body, str) or len(body) > 4096 or \
+                not hmac.compare_digest(self.sign(self.other, n, body).encode(), str(m.get('firma')).encode()):
+            raise ValueError('firma no válida')
+        self.rx = n
+        return json.loads(body)
+
+
+class Book:
+    """Teléfonos vinculados, cada uno con su clave."""
+    def __init__(self, folder):
+        self.file = os.path.join(folder, 'telefonos.json')
+        try:
+            with open(self.file, encoding='utf-8') as f:
+                self.phones = json.load(f)
+        except FileNotFoundError:
+            self.phones = {}
+
+    def key(self, id):
+        return self.phones.get(id, {}).get('clave')
+
+    def add(self, id, name, key):
+        self.phones.pop(id, None)
+        self.phones[id] = {'nombre': name, 'clave': key}
+        for old in list(self.phones)[:-32]:
+            del self.phones[old]
+        temp = self.file + '.tmp'
+        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+            json.dump(self.phones, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, self.file)
+
+
+# ---------- Conexión de control ----------
+
+class Socket:
+    """Lo necesario de WebSocket (RFC 6455) para hablar con la app."""
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+
+    async def open(self):
+        head = (await self.reader.readuntil(b'\r\n\r\n')).decode('latin-1').split('\r\n')
+        fields = {k.strip().lower(): v.strip() for k, _, v in (x.partition(':') for x in head[1:])}
+        key = fields.get('sec-websocket-key')
+        # Un navegador siempre dice de qué página viene. La app no: así ninguna web puede hablarle a la Box.
+        if not head[0].startswith('GET ') or not key or 'origin' in fields:
+            self.writer.write(b'HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+            raise ValueError('no es la app')
+        accept = b64(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
+        self.writer.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                           'Sec-WebSocket-Accept: %s\r\n\r\n' % accept).encode())
+
+    def frame(self, code, data=b''):
+        size = len(data)
+        head = bytes([0x80 | code, size]) if size < 126 else struct.pack('!BBH', 0x80 | code, 126, size)
+        self.writer.write(head + data)
+
+    def send(self, message):
+        self.frame(1, json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode())
+
+    async def receive(self):
+        """Siguiente mensaje. None al cerrar."""
+        while True:
+            a, b = await self.reader.readexactly(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack('!H', await self.reader.readexactly(2))[0]
+            if not a & 0x80 or not b & 0x80 or size > 12288:
+                raise ValueError('trama no válida')
+            mask = await self.reader.readexactly(4)
+            data = await self.reader.readexactly(size)
+            data = bytes(x ^ mask[i & 3] for i, x in enumerate(data))
+            code = a & 15
+            if code == 1:
+                return json.loads(data)
+            if code == 8:
+                self.frame(8, data[:2])
+                return None
+            if code == 9:
+                self.frame(10, data)
+
+
+class Phone:
+    def __init__(self, server, ws, own, peer, id, name, control):
+        self.server, self.ws, self.own, self.peer = server, ws, own, peer
+        self.id, self.name, self.control = id, name, control
+        self.seq, self.asked, self.info = 0, {}, {}
+        self.goal = self.tunnel = None
+        self.next = self.status = float('-inf')
+
+    def send(self, message):
+        self.ws.send(self.control.wrap(message))
+
+    def ask(self, op, data):
+        self.seq += 1
+        self.asked = {k: v for k, v in self.asked.items() if v != op}
+        self.asked[self.seq] = op
+        self.send({'request': {'id': self.seq, 'data': {op: data}}})
+
+    def stop(self):
+        if self.goal:
+            self.send({'stopTunnel': {}})
+        self.goal = self.tunnel = None
+        self.asked = {k: v for k, v in self.asked.items() if v != 'startTunnel'}
+        self.next = float('-inf')
+
+    def update(self, path):
+        now = time.monotonic()
+        if now - self.status > 15:
+            self.status = now
+            self.ask('status', {})
+        dest = path.dest()
+        if dest != self.goal and self.goal:
+            path.drop()
+            self.stop()
+        if not dest:
+            return
+        if self.tunnel and now - path.heard < 12:
+            return
+        if self.tunnel:
+            # El teléfono dejó de contestar por ahí: se pide otro túnel.
+            path.drop()
+            self.stop()
+        if now >= self.next:
+            self.goal, self.next = dest, now + 8
+            self.ask('startTunnel', {'address': dest[0], 'port': dest[1]})
+
+    def answer(self, message, path):
+        r = message.get('response') or {}
+        op = self.asked.pop(r.get('id'), None)
+        data = (r.get('data') or {}).get(op) if 'ok' in (r.get('result') or {}) else None
+        if op == 'status' and isinstance(data, dict):
+            self.info = data
+        elif op == 'startTunnel' and self.goal and isinstance(data, dict):
+            port = data.get('port')
+            if isinstance(port, int) and 0 < port < 65536 and path.dest() == self.goal:
+                self.tunnel = port
+                path.aim(self.own, (self.peer, port))
+                log('%s ya suma sus datos móviles' % self.name)
+
+
+class Server:
+    def __init__(self, folder, window=600, tun=Tun, status=None):
+        self.book, self.make, self.status, self.folder = Book(folder), tun, status, folder
+        self.phones, self.paths, self.gone, self.open = {}, {}, {}, 0
+        self.seen = {}   # los de esta encendida, aunque ya no estén: id → {nombre, info, datos}
+        self.until = float('inf') if window < 0 else time.monotonic() + window
+        self.name = socket.gethostname()[:30]
+
+    def auto(self):
+        return time.monotonic() < self.until
+
+    async def serve(self, reader, writer):
+        phone = None
+        if self.open >= 16:
+            return writer.close()
+        self.open += 1
+        ws = Socket(reader, writer)
+        try:
+            phone = await asyncio.wait_for(self.enter(ws, writer), 10)
+            while True:
+                # La app manda un latido cada pocos segundos. Sin nada en 25 s, el teléfono ya no está.
+                m = await asyncio.wait_for(ws.receive(), 25)
+                if m is None:
+                    break
+                if self.phones.get(phone.id) is not phone:
+                    break
+                phone.answer(phone.control.read(m), self.paths[phone.id])
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, KeyError,
+                TypeError, AttributeError, OSError):
+            pass
+        finally:
+            self.open -= 1
+            writer.close()
+            if phone and self.phones.get(phone.id) is phone:
+                del self.phones[phone.id]
+                self.paths[phone.id].drop()
+                self.gone[phone.id] = time.monotonic()
+                log('%s se desconectó' % phone.name)
+
+    async def enter(self, ws, writer):
+        await ws.open()
+        challenge, salt = b64(secrets.token_bytes(40)), b64(secrets.token_bytes(32))
+        hello = {'apiVersion': '1.0', 'authentication': {'challenge': challenge, 'salt': salt}}
+        secret, key, pending = secrets.randbits(256) | 1 << 255, None, None
+        hello['tqAuto'] = {'nombre': self.name, 'abierto': self.auto()}
+        if self.auto():
+            hello['tqAuto']['pub'] = '%x' % pow(2, secret, PRIME)
+        ws.send({'hello': hello})
+        m = await ws.receive()
+        if 'tqPair' in m:
+            id, name = self.who(m['tqPair'])
+            if not self.auto():
+                ws.send({'tqPaired': {'cerrado': {}}})
+                raise ValueError('fuera de tiempo')
+            pending = key = agree(secret, int(m['tqPair']['pub'], 16), challenge, id)
+            ws.send({'tqPaired': {'ok': {}, 'firma': proof(key, challenge)}})
+            m = await ws.receive()
+        i = m['identify']
+        id, name = self.who(i, id if pending else None)
+        key = pending or self.book.key(id)
+        nonce = i.get('tqLink')
+        if not key or not re.fullmatch('[A-Za-z0-9_-]{32}', str(nonce)) or \
+                not hmac.compare_digest(str(i.get('authentication')).encode(), answer(key, salt, challenge).encode()):
+            ws.send({'identified': {'result': {'wrongPassword': {}}}})
+            raise ValueError('clave incorrecta')
+        if pending:
+            self.book.add(id, name, key)
+            log('%s vinculado en AUTO' % name)
+        control = Envelope(key, challenge, nonce)
+        own, peer = writer.get_extra_info('sockname')[0], writer.get_extra_info('peername')[0]
+        phone = Phone(self, ws, own, peer, id, name, control)
+        old = self.phones.get(id)
+        if id not in self.paths:
+            used = {p.slot for p in self.paths.values()}
+            free = [n for n in range(1, LIMIT + 1) if n not in used]
+            if not free:
+                raise ValueError('ya hay %d teléfonos' % LIMIT)
+            try:
+                path = Path(self.make(free[0], name))
+            except (OSError, RuntimeError) as e:
+                log('No se pudo crear la red de %s: %s' % (name, e))
+                raise ValueError('sin red')
+            path.slot = free[0]
+            self.paths[id] = path
+        self.paths[id].drop()
+        self.gone.pop(id, None)
+        self.phones[id] = phone
+        phone.info = self.seen.get(id, {}).get('info', {})
+        self.seen[id] = {'nombre': name, 'info': phone.info, 'datos': self.seen.get(id, {}).get('datos', 0)}
+        if old:
+            old.ws.writer.close()
+        phone.send({'identified': {'result': {'ok': {}}}})
+        log('%s conectado como %s' % (name, self.paths[id].tun.dev))
+        return phone
+
+    @staticmethod
+    def who(m, expected=None):
+        id = m['id']
+        if not re.fullmatch(r'tql-[A-Za-z0-9-]{8,64}', id) or expected not in (None, id):
+            raise ValueError('identificación no válida')
+        return id, re.sub(r'[\x00-\x1f]', ' ', str(m.get('name') or 'Teléfono')).strip()[:30] or 'Teléfono'
+
+    def tick(self):
+        now = time.monotonic()
+        for id, phone in self.phones.items():
+            phone.update(self.paths[id])
+            self.seen[id]['info'] = phone.info
+        for path in self.paths.values():
+            path.measure()
+        for id in [k for k, t in self.gone.items() if now - t > GRACE]:
+            del self.gone[id]
+            path = self.paths.pop(id)
+            self.seen[id]['datos'] += path.up + path.down
+            path.close()
+
+    def report(self):
+        """Para otros programas de la Box, como el puente con Kick Feed. Sin claves ni direcciones."""
+        now, phones = time.monotonic(), []
+        for id, seen in self.seen.items():
+            path, info = self.paths.get(id), seen['info']
+            phones.append({'red': path.tun.dev if path else None, 'nombre': seen['nombre'], 'conectado': id in self.phones,
+                           'sumando': bool(path and path.phone and path.dest() and now - path.heard < 5),
+                           'mbps': round(path.rate * 8 / 1e6, 1) if path else 0,
+                           'datos': seen['datos'] + (path.up + path.down if path else 0),
+                           'bateria': info.get('batteryPercentage'), 'temperatura': info.get('tempDeci'),
+                           'compania': str(info.get('tqOp') or '')[:20] or None, 'senal': info.get('tqSg'), 'tipo': info.get('tqGen')})
+        return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones,
+                'transmitiendo': any(p.dest() for p in self.paths.values())}
+
+    async def clock(self):
+        while True:
+            self.tick()
+            if self.status:
+                temp = self.status + '.tmp'
+                with open(temp, 'w', encoding='utf-8') as f:
+                    json.dump(self.report(), f, ensure_ascii=False)
+                os.replace(temp, self.status)
+            await asyncio.sleep(1)
+
+    def close(self):
+        for path in self.paths.values():
+            path.close()
+        self.paths.clear()
+        self.phones.clear()
+
+
+# ---------- Kick Feed ----------
+
+def post(url, message, auth=None, timeout=5):
+    """(código, respuesta). Código 0 si no hubo conexión."""
+    head = {'Content-Type': 'application/json', 'User-Agent': 'tq-link/' + VERSION}
+    if auth:
+        head['Authorization'] = 'Bearer ' + b64(auth.encode())
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(message).encode(), head), timeout=timeout) as r:
+            return r.status, json.loads(r.read(65536) or b'null')
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def summary(report):
+    """Lo mismo que el reporte, con nombres cortos: es lo que sale a internet."""
+    return {'v': report['version'], 'live': report['transmitiendo'], 'p': [
+        {'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
+         'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
+        for t in report['telefonos'][-8:]]}
+
+
+class KickFeed:
+    """Manda el estado de los teléfonos a Kick Feed. Su token solo sirve para eso."""
+    def __init__(self, file, send=post):
+        self.file, self.post = file, send
+        self.stamp = self.key = self.token = self.channel = None
+        self.expires = self.last = self.wait = float('-inf')
+        self.shape, self.fails = None, 0
+
+    def load(self):
+        try:
+            stamp = os.stat(self.file).st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != self.stamp:
+            self.stamp, self.token, self.shape, self.fails, self.wait = stamp, None, None, 0, float('-inf')
+            self.key = None
+            if stamp is not None:
+                with open(self.file, encoding='utf-8') as f:
+                    self.key = f.read().strip() or None
+        return self.key
+
+    @staticmethod
+    def pace(message):
+        """Segundos entre avisos: pocos mientras transmites, casi ninguno si no hay teléfonos."""
+        return 5 if message['live'] else 60 if any(p['on'] for p in message['p']) else 1800
+
+    def step(self, message, now):
+        """Un intento. Corre fuera del hilo que mueve el video."""
+        if not self.load() or now < self.wait:
+            return
+        shape = [message['live']] + [(p['n'], p['on'], p['s']) for p in message['p']]
+        if now - self.last < (3 if shape != self.shape else self.pace(message)):
+            return
+        if not self.token or now > self.expires:
+            code, r = self.post(KICKFEED, {'bx': self.key, 'a': 'rt', 'v': VERSION})
+            if code == 403:
+                log('Kick Feed no reconoce este token. Cópialo de nuevo.')
+                self.key = None   # no se insiste hasta que lo cambien
+                return
+            if code != 200 or not r:
+                return self.fail(now)
+            self.token, self.channel = r['token'], r['c']
+            self.expires = now + max(60, (r['exp'] - r['now']) / 1000 - 120)
+        for host in ABLY:
+            code, _ = self.post('%s/channels/%s/messages' % (host, self.channel), {'name': 'st', 'data': json.dumps(message, ensure_ascii=False)}, self.token)
+            if 200 <= code < 300:
+                self.last, self.shape, self.fails = now, shape, 0
+                return
+            if code in (401, 403):
+                self.token = None
+            if 400 <= code < 500:
+                break
+        self.fail(now)
+
+    def fail(self, now):
+        self.fails += 1
+        self.wait = now + min(120, 3 * 2 ** min(self.fails, 6))
+
+
+async def tell(server, feed):
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            await loop.run_in_executor(None, feed.step, summary(server.report()), time.monotonic())
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            log('Kick Feed: %s' % type(e).__name__)
+            feed.fail(time.monotonic())
+        await asyncio.sleep(1)
+
+
+def link(token, folder, send=post):
+    """tq-link kickfeed <token>"""
+    file = os.path.join(folder, 'kickfeed')
+    if token == 'quitar':
+        if os.path.exists(file):
+            os.remove(file)
+        print('Kick Feed ya no recibe los datos de tus teléfonos.')
+        return 0
+    if not re.fullmatch('[A-Za-z0-9_-]{20,64}', token or ''):
+        print('Copia el comando completo desde Kick Feed.')
+        return 1
+    code, _ = send(KICKFEED, {'bx': token, 'a': 'rt', 'v': VERSION}, timeout=15)
+    if code == 403:
+        print('Kick Feed no reconoce ese token. Cópialo otra vez.')
+        return 1
+    owner = os.stat(folder)
+    temp = file + '.tmp'
+    with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+        f.write(token)
+    if hasattr(os, 'chown'):
+        os.chown(temp, owner.st_uid, owner.st_gid)   # el servicio no corre como root
+    os.replace(temp, file)
+    print('Listo: Kick Feed ya puede ver tus teléfonos.' if code == 200 else 'Guardado. Se conectará cuando haya internet.')
+    return 0
+
+
+async def main(a):
+    server = Server(os.environ.get('STATE_DIRECTORY', DATA), a.auto * 60,
+                    status=os.path.join(os.environ.get('RUNTIME_DIRECTORY', '/run/tq-link'), 'estado.json'))
+    stop = asyncio.Event()
+    import signal
+    for s in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(s, stop.set)
+    listener = await asyncio.start_server(server.serve, '0.0.0.0', a.puerto, limit=16384)
+    log('TQ Link %s en el puerto %d' % (VERSION, a.puerto))
+    clock = asyncio.ensure_future(server.clock())
+    clock.add_done_callback(lambda _: stop.set())
+    feed = asyncio.ensure_future(tell(server, KickFeed(os.path.join(server.folder, 'kickfeed'))))
+    try:
+        await stop.wait()
+    finally:
+        listener.close()
+        server.close()
+        if clock.done():
+            clock.result()
+        clock.cancel()
+        feed.cancel()
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description='TQ Link para BELABOX')
+    p.add_argument('orden', nargs='?', choices=['kickfeed'], help='kickfeed <token>: ver tus teléfonos en Kick Feed; kickfeed quitar: dejar de mandarlos')
+    p.add_argument('token', nargs='?')
+    p.add_argument('--puerto', type=int, default=PORT)
+    p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
+    p.add_argument('--version', action='version', version=VERSION)
+    args = p.parse_args()
+    if args.orden:
+        try:
+            sys.exit(link(args.token, DATA))
+        except PermissionError:
+            sys.exit('Falta sudo. Usa: sudo tq-link kickfeed <token>')
+        except FileNotFoundError:
+            sys.exit('TQ Link no está instalado como servicio.')
+    asyncio.run(main(args))

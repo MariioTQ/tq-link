@@ -1,0 +1,101 @@
+"""Corre install.sh en una carpeta de ensayo, con systemctl y compañía simulados. TQ_SH indica dónde está sh."""
+import ast
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+SH = os.environ.get('TQ_SH') or shutil.which('sh')
+
+
+def read(*path):
+    with open(os.path.join(*path), 'rb') as f:
+        return f.read()
+
+
+@unittest.skipUnless(SH, 'necesita sh')
+class Installer(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.root = self.dir.replace('\\', '/')
+        for d in ('bin', 'usr/bin', 'usr/sbin', 'usr/local/bin', 'etc/systemd/system', 'etc/avahi/services', 'var/lib/private/tq-link'):
+            os.makedirs(os.path.join(self.dir, d))
+        self.stub('systemctl', 'echo "$*" >> "%s/log"\n[ "$1" != is-active ] || exit ${ACTIVE:-0}' % self.root)
+        self.stub('id', 'echo ${WHO:-0}')
+        self.stub('sleep', ':')
+        self.stub('journalctl', 'echo motivo')
+        self.stub('python3', 'exec "%s" "$@"' % sys.executable.replace('\\', '/'))
+        if not shutil.which('install', path=os.path.dirname(SH)):   # el sh de Git para Windows no lo trae
+            self.stub('install', 'while [ $# -gt 2 ]; do shift; done\ncp "$1" "$2"')
+        for x in ('usr/bin/ip', 'usr/sbin/avahi-daemon'):
+            self.stub('../' + x, ':')
+        script = read(ROOT, 'install.sh').decode()
+        # Solo se cambian las rutas del instalador, no las del programa que lleva dentro.
+        head, rest = script.split("cat > \"$tmp/bin\"", 1)
+        end = rest.index('\npython3 -I -B "$tmp/bin"')
+        move = lambda s: re.sub(r'(?<![\w$}/"])/(usr|etc|var)/', self.root + r'/\1/', s)
+        tail = rest[end:].replace('$("$bin" --version)', '$(python3 -I -B "$bin" --version)')
+        if os.name == 'nt':   # aquí no existe fcntl
+            tail = tail.replace('python3 -I -B "$tmp/bin" --version > /dev/null', ':').replace('$(python3 -I -B "$bin" --version)', '1.0.0')
+        with open(os.path.join(self.dir, 'install.sh'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(move(head) + 'cat > "$tmp/bin"' + rest[:end] + tail)
+
+    def stub(self, name, body):
+        path = os.path.join(self.dir, 'bin', name)
+        with open(path, 'w', newline='\n') as f:
+            f.write('#!/bin/sh\n%s\n' % body)
+        os.chmod(path, 0o755)
+
+    def sh(self, *args, **env):
+        # Por la entrada estándar, igual que con «wget … | sudo sh».
+        env = {**os.environ, 'PATH': os.pathsep.join([os.path.join(self.dir, 'bin'), os.path.dirname(SH), os.environ['PATH']]), **env}
+        r = subprocess.run([SH, '-s', '--', *args], input=read(self.dir, 'install.sh'), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return r.returncode, r.stdout.decode('utf-8', 'replace')
+
+    def files(self):
+        return [os.path.join(self.dir, *p.split('/')) for p in
+                ('usr/local/bin/tq-link', 'etc/systemd/system/tq-link.service', 'etc/avahi/services/tq-link.service')]
+
+    def test_install_update_remove(self):
+        for _ in range(2):
+            code, out = self.sh()
+            self.assertEqual(code, 0, out)
+            self.assertIn('listo', out)
+            for f, name in zip(self.files(), ('tq-link.py', 'tq-link.service', 'tq-link.avahi')):
+                self.assertEqual(read(f), read(ROOT, name).replace(b'\r\n', b'\n'))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))   # actualizar no olvida teléfonos
+        self.assertIn(b'enable tq-link\nrestart tq-link', read(self.dir, 'log'))
+        code, out = self.sh('quitar')
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any(map(os.path.exists, self.files())))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))
+
+    def test_refuses_before_touching(self):
+        self.assertEqual(self.sh(WHO='1000')[0], 1)
+        self.assertEqual(self.sh('otra')[0], 1)
+        os.remove(os.path.join(self.dir, 'usr/sbin/avahi-daemon'))
+        self.assertEqual(self.sh()[0], 1)
+        self.assertFalse(any(map(os.path.exists, self.files())))
+
+    def test_reports_failure(self):
+        code, out = self.sh(ACTIVE='3')
+        self.assertEqual(code, 1)
+        self.assertIn('motivo', out)
+
+
+class Source(unittest.TestCase):
+    def test_runs_on_belabox_python(self):
+        ast.parse(read(ROOT, 'tq-link.py'), feature_version=(3, 8))
+
+    def test_same_port_everywhere(self):
+        self.assertIn(b'\nPORT = 7778\n', read(ROOT, 'tq-link.py').replace(b'\r\n', b'\n'))
+        self.assertIn(b'<port>7778</port>', read(ROOT, 'tq-link.avahi'))
+
+
+if __name__ == '__main__':
+    unittest.main()
