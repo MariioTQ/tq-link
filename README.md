@@ -13,7 +13,7 @@ La contraseña la muestra BELABOX en su panel, en los ajustes de desarrollador.
 ## Vincular un teléfono (una sola vez)
 
 1. Conecta el teléfono al mismo WiFi que la Box y deja sus datos móviles encendidos.
-2. Antes de 10 minutos de instalar o de encender la Box, abre TQ Link y toca **Buscar sola (AUTO)**.
+2. Antes de 10 minutos de instalar o de encender la Box, abre TQ Link y toca **Buscar mi BELABOX**.
 
 Después se conecta solo. Aparece en BELABOX como `mob01-Nombre`.
 

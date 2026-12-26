@@ -43,7 +43,7 @@ systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
   echo "TQ Link $("$bin" --version) está listo."
-  echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar sola."
+  echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"
   journalctl -u tq-link -n 15 --no-pager -o cat
