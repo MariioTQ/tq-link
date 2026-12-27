@@ -1485,6 +1485,8 @@ class Studio:
             self.voice = m['voz']
         if 'aire' in m:
             self.chosen, self.picked = m['aire'], True
+        if self.chosen in self.off:
+            self.chosen = None
         if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
             self.cameras[m['soltar']].link.transport.abort()
 

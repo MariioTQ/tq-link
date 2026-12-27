@@ -212,6 +212,15 @@ class Air(unittest.TestCase):
             self.assertEqual([f[1] for f in part], list(range(part[0][1], part[0][1] + len(part))))   # y no se pierde ninguna
         self.assertEqual(rig.closed, 0)
 
+    def test_turned_off_is_not_the_chosen_one(self):
+        rig = Rig(aire=B)
+        rig.cam(A), rig.cam(B)
+        rig.run(2)
+        rig.s.order({'apagadas': [B]})
+        self.assertIsNone(rig.s.report()['elegida'])   # el teléfono no debe leer que «vuelve» la que apagaste
+        rig.run(2)
+        self.assertEqual((rig.air(), rig.s.report()['elegida']), (A, A))
+
     def test_long_cut(self):
         rig = Rig()
         c = rig.cam(A)
