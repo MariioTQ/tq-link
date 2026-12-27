@@ -59,8 +59,9 @@ Con dos cámaras conectadas, en Inicio prende **Recuadro**: una va en grande y l
 Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuida tu transmisión:
 
 - Las imágenes se juntan en un programa aparte (`tq-recuadro`), que solo existe mientras hay recuadro. No cambia el codificador ni los archivos de BELABOX.
+- El chip de video decodifica, achica y codifica; el procesador solo dibuja el recuadro. Si en esa Box el chip no puede achicar, el procesador hace esa parte con varios núcleos.
 - Mientras se prepara sigue la cámara directa. Entra solo cuando ya va pareja.
-- Si ese programa truena, se traba o no alcanza a 30 cuadros por segundo, en menos de un segundo regresa la cámara directa y lo intenta otra vez solo. Si no alcanzó, lo intenta de una manera más ligera, sin esquinas redondas.
+- Si ese programa truena, se traba o no alcanza la velocidad de la cámara, regresa la cámara directa y lo intenta otra vez solo, de la otra manera. Si ninguna sirve, la app te enseña lo que midió.
 - Si se corta la chica, el recuadro se quita y regresa solo. Si se corta la grande, entra la chica en grande.
 - Mientras está puesto, el video sale unas décimas de segundo más tarde; la voz se retrasa igual.
 

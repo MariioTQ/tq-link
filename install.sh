@@ -43,12 +43,15 @@ import argparse
 import asyncio
 import base64
 import collections
+import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import hmac
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import socket
@@ -63,7 +66,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.1'
+VERSION = '1.5.2'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1425,7 +1428,7 @@ def outline(shape, rounded, shrink=0, w=960, h=540):
 def frame_of(shape, rounded, w=960, h=540):
     """El borde blanco: el contorno menos el mismo contorno un poco más adentro."""
     made, out = {}, []
-    for a, b in zip(outline(shape, rounded), outline(shape, rounded, 0.016 * h)):
+    for a, b in zip(outline(shape, rounded, 0, w, h), outline(shape, rounded, 0.016 * h, w, h)):
         if (a, b) not in made:
             row = bytearray(b'\0\xeb\x80\x80' * w)          # blanco, en el formato en que se mezcla (AYUV)
             row[::4] = bytes(x - y if x > y else 0 for x, y in zip(a, b))
@@ -1451,35 +1454,42 @@ class Gst:
     """Lo mínimo de GStreamer, la biblioteca de video que ya usa BELABOX, llamada directo: así no se instala nada."""
     def __init__(self):
         import ctypes as c
-        P, S, I, U64 = c.c_void_p, c.c_char_p, c.c_int, c.c_uint64
-        self.c, self.g, self.app, self.o = c, c.CDLL('libgstreamer-1.0.so.0'), c.CDLL('libgstapp-1.0.so.0'), c.CDLL('libgobject-2.0.so.0')
-        self.probe = c.CFUNCTYPE(I, P, P, P)
+        P, S, I, U, U64, N = c.c_void_p, c.c_char_p, c.c_int, c.c_uint, c.c_uint64, c.c_size_t
+        self.c, self.g, self.app, self.o, self.v = c, *(c.CDLL('lib%s-%s.so.0' % x) for x in (('gstreamer', '1.0'), ('gstapp', '1.0'), ('gobject', '2.0'), ('gstvideo', '1.0')))
         for lib, name, back, *args in (
                 (self.g, 'gst_init', None, P, P), (self.g, 'gst_element_factory_find', P, S), (self.g, 'gst_element_factory_make', P, S, S),
-                (self.g, 'gst_parse_launch', P, S, P), (self.g, 'gst_bin_get_by_name', P, P, S), (self.g, 'gst_element_get_static_pad', P, P, S),
-                (self.g, 'gst_element_set_state', I, P, I), (self.g, 'gst_util_set_object_arg', None, P, S, S),
-                (self.g, 'gst_element_set_base_time', None, P, U64), (self.g, 'gst_element_set_start_time', None, P, U64),
-                (self.g, 'gst_system_clock_obtain', P), (self.g, 'gst_pipeline_use_clock', None, P, P),
-                (self.g, 'gst_pad_add_probe', c.c_ulong, P, I, self.probe, P, P),
-                (self.g, 'gst_buffer_new_allocate', P, P, c.c_size_t, P), (self.g, 'gst_buffer_fill', c.c_size_t, P, c.c_size_t, S, c.c_size_t),
-                (self.g, 'gst_buffer_get_size', c.c_size_t, P), (self.g, 'gst_buffer_extract', c.c_size_t, P, c.c_size_t, P, c.c_size_t),
+                (self.g, 'gst_parse_launch', P, S, P), (self.g, 'gst_bin_get_by_name', P, P, S), (self.g, 'gst_element_set_state', I, P, I),
+                (self.g, 'gst_buffer_new_allocate', P, P, N, P), (self.g, 'gst_buffer_fill', N, P, N, S, N), (self.g, 'gst_buffer_get_size', N, P),
+                (self.g, 'gst_buffer_extract', N, P, N, P, N), (self.g, 'gst_buffer_copy_region', P, P, I, N, N),
+                (self.g, 'gst_buffer_n_memory', U, P), (self.g, 'gst_buffer_peek_memory', P, P, U),
+                (self.g, 'gst_memory_map', I, P, P, I), (self.g, 'gst_memory_unmap', None, P, P),
                 (self.g, 'gst_caps_from_string', P, S), (self.g, 'gst_caps_to_string', P, P), (self.g, 'gst_mini_object_unref', None, P),
                 (self.g, 'gst_sample_get_buffer', P, P), (self.g, 'gst_sample_get_caps', P, P), (self.g, 'gst_sample_get_segment', P, P),
-                (self.g, 'gst_segment_to_running_time', U64, P, I, U64),
+                (self.g, 'gst_segment_to_running_time', U64, P, I, U64), (self.g, 'gst_structure_from_string', P, S, P),
                 (self.g, 'gst_element_get_bus', P, P), (self.g, 'gst_bus_timed_pop_filtered', P, P, U64, I),
                 (self.g, 'gst_message_parse_error', None, P, P, P), (self.g, 'g_free', None, P),
                 (self.app, 'gst_app_src_set_caps', None, P, P), (self.app, 'gst_app_src_push_buffer', I, P, P),
-                (self.app, 'gst_app_sink_try_pull_sample', P, P, U64), (self.o, 'g_object_class_find_property', P, P, S)):
+                (self.app, 'gst_app_sink_try_pull_sample', P, P, U64), (self.o, 'g_object_class_find_property', P, P, S),
+                (self.v, 'gst_video_format_from_string', I, S), (self.v, 'gst_video_info_set_format', I, P, I, U, U),
+                (self.v, 'gst_video_info_from_caps', I, P, P), (self.v, 'gst_buffer_get_video_meta', P, P),
+                (self.v, 'gst_video_resampler_method_get_type', N), (self.v, 'gst_video_converter_new', P, P, P, P),
+                (self.v, 'gst_video_converter_frame', None, P, P, P), (self.v, 'gst_video_converter_free', None, P),
+                (self.v, 'gst_video_blend', I, P, P, I, I, c.c_float)):
             f = getattr(lib, name)
             f.restype, f.argtypes = back, args
         self.g.gst_init(None, None)
+        self.v.gst_video_resampler_method_get_type()
+        self.kinds = {k: self.v.gst_video_format_from_string(k.encode()) for k in ('NV12', 'NV21', 'AYUV')}
+        self.makers = {}
 
     def has(self, name):
         return bool(self.g.gst_element_factory_find(name.encode()))
 
     def knobs(self, name, **values):
         """Los ajustes que esa pieza sí tiene, para no fallar con otra versión de ella."""
-        e = self.g.gst_element_factory_make(name.encode(), None)
+        if name not in self.makers:
+            self.makers[name] = self.g.gst_element_factory_make(name.encode(), None)
+        e = self.makers[name]
         kind = self.c.cast(e, self.c.POINTER(self.c.c_void_p))[0] if e else None
         return ' '.join([name] + ['%s=%s' % (k.replace('_', '-'), v) for k, v in values.items()
                                   if kind and self.o.g_object_class_find_property(kind, k.replace('_', '-').encode())])
@@ -1492,29 +1502,122 @@ class Gst:
             self.g.gst_message_parse_error(message, self.c.byref(error), None)
         return self.c.cast(error, self.c.POINTER(Error)).contents.text.decode('utf-8', 'replace') if error else ''
 
-    def set(self, thing, **values):
-        for k, v in values.items():
-            self.g.gst_util_set_object_arg(thing, k.encode(), str(v).encode())
-
     # Un GstBuffer es público y no cambia entre versiones: sus banderas van en el byte 16 y su hora en el 72.
-    def buffer(self, data, at=None):
-        b = self.g.gst_buffer_new_allocate(None, len(data), None)
-        self.g.gst_buffer_fill(b, 0, data, len(data))
-        if at is not None:
-            self.c.c_uint64.from_address(b + 72).value = at
+    def stamp(self, b, at, order=None):
+        self.c.c_uint64.from_address(b + 72).value = at
+        self.c.c_uint64.from_address(b + 80).value = at if order is None else order
         return b
 
     def when(self, b):
         return self.c.c_uint64.from_address(b + 72).value
+
+    def buffer(self, data):
+        b = self.g.gst_buffer_new_allocate(None, len(data), None)
+        self.g.gst_buffer_fill(b, 0, data, len(data))
+        return b
 
     def read(self, b):
         data = self.c.create_string_buffer(self.g.gst_buffer_get_size(b))
         self.g.gst_buffer_extract(b, 0, data, len(data))
         return data.raw
 
+    @contextlib.contextmanager
+    def view(self, b, image, write=False):
+        """Los puntos de un cuadro, directo en la memoria donde lo dejó el chip, sin copiarlo."""
+        c, box = self.c, self.c.create_string_buffer(256)       # GstMapInfo
+        memory = self.g.gst_buffer_peek_memory(b, 0) if self.g.gst_buffer_n_memory(b) == 1 else None
+        if not memory or not self.g.gst_memory_map(memory, box, 3 if write else 1):
+            raise RuntimeError('no se pudo abrir un cuadro')
+        try:
+            meta = self.v.gst_buffer_get_video_meta(b)
+            if meta:        # GstVideoMeta: dónde empieza cada plano (byte 48) y cuánto mide cada renglón (80)
+                image.offsets[:], image.strides[:] = (c.c_size_t * 4).from_address(meta + 48), (c.c_int * 4).from_address(meta + 80)
+            yield image.at(c.c_void_p.from_buffer(box, 16).value)
+        finally:
+            self.g.gst_memory_unmap(memory, box)
+
+
+class Image:
+    """Una imagen en memoria, como la entiende GStreamer (GstVideoFrame, que es público y no cambia entre versiones)."""
+    def __init__(self, gst, kind=None, w=0, h=0, caps=None):
+        c, self.gst = gst.c, gst
+        self.raw = c.create_string_buffer(2048)
+        if not (gst.v.gst_video_info_from_caps(self.raw, caps) if caps else gst.v.gst_video_info_set_format(self.raw, gst.kinds[kind], w, h)):
+            raise RuntimeError('imagen rara')
+        self.w, self.h = c.c_int.from_buffer(self.raw, 16).value, c.c_int.from_buffer(self.raw, 20).value
+        self.size = c.c_size_t.from_buffer(self.raw, 24).value
+        self.offsets, self.strides = (c.c_size_t * 4).from_buffer(self.raw, 72), (c.c_int * 4).from_buffer(self.raw, 104)
+        self.data = (c.c_void_p * 4).from_buffer(self.raw, 184)
+        self.kind = next((k for k, v in gst.kinds.items() if v == c.c_int.from_address(c.c_void_p.from_buffer(self.raw).value).value), None)
+        if (w and (w, h) != (self.w, self.h)) or not 0 < self.w <= self.strides[0]:
+            raise RuntimeError('esta versión de GStreamer es distinta')
+
+    def at(self, base):
+        for i in range(4):
+            self.data[i] = base + self.offsets[i]
+        return self
+
+    def part(self, x, y, w, h):
+        """Un pedazo de la misma imagen (todo en pares)."""
+        p = Image(self.gst, self.kind, w, h)
+        p.strides[:] = self.strides
+        p.data[0] = self.data[0] + y * self.strides[0] + x * (4 if self.kind == 'AYUV' else 1)
+        if self.kind != 'AYUV':
+            p.data[1] = self.data[1] + y // 2 * self.strides[1] + x
+        return p
+
+
+class Line:
+    """Una fila de piezas de GStreamer: por un lado entra y por el otro sale."""
+    def __init__(self, gst, text, caps=None):
+        error, self.gst, self.on = gst.c.c_void_p(), gst, True
+        self.line = gst.g.gst_parse_launch(text.encode(), gst.c.byref(error))
+        if not self.line or error:
+            raise RuntimeError(gst.failure(error=error) or 'no se pudo armar')
+        self.source, self.sink = (gst.g.gst_bin_get_by_name(self.line, x) for x in (b'entra', b'sale'))
+        self.bus = gst.g.gst_element_get_bus(self.line)
+        if caps:
+            self.caps(caps)
+        if not gst.g.gst_element_set_state(self.line, 4):
+            raise RuntimeError(self.trouble() or 'no arrancó')
+
+    def caps(self, text):
+        caps = self.gst.g.gst_caps_from_string(text.encode())
+        self.gst.app.gst_app_src_set_caps(self.source, caps)
+        self.gst.g.gst_mini_object_unref(caps)
+
+    def push(self, b):
+        self.gst.app.gst_app_src_push_buffer(self.source, b)
+
+    def pull(self, seconds):
+        sample = self.gst.app.gst_app_sink_try_pull_sample(self.sink, int(seconds * 1e9))
+        return Shot(self.gst, sample) if sample else None
+
+    def trouble(self):
+        m = self.gst.g.gst_bus_timed_pop_filtered(self.bus, 0, 2)
+        return self.gst.failure(m) or 'error' if m else None
+
+    def close(self):
+        """Aparte, porque una pieza atorada puede tardar en soltarse."""
+        self.on = False
+        threading.Thread(target=self.gst.g.gst_element_set_state, args=(self.line, 1), daemon=True).start()
+
+
+class Shot:
+    """Un cuadro que entregó una fila. Su memoria regresa al chip en cuanto nadie lo usa."""
+    def __init__(self, gst, sample):
+        self.gst, self.sample, self.buffer = gst, sample, gst.g.gst_sample_get_buffer(sample)
+        self.at = gst.when(self.buffer) / 1e6
+
+    def image(self):
+        return Image(self.gst, caps=self.gst.g.gst_sample_get_caps(self.sample))
+
+    def __del__(self):
+        self.gst.g.gst_mini_object_unref(self.sample)
+
 
 PIECE = struct.Struct('!cBdI')       # qué es, de qué lugar, a qué hora va (ms), cuánto mide
-NEVER = 2 ** 64 - 1
+NEVER = float('inf')
 
 
 def heat():
@@ -1529,22 +1632,49 @@ def heat():
     return top or None
 
 
+def fast_cores():
+    """El procesador tiene núcleos rápidos y lentos. Esto trabaja en los rápidos."""
+    try:
+        speed = {}
+        for i in os.sched_getaffinity(0):
+            with open('/sys/devices/system/cpu/cpu%d/cpu_capacity' % i) as f:
+                speed[i] = int(f.read())
+        fast = {i for i, v in speed.items() if v > 0.8 * max(speed.values())}
+        if 2 <= len(fast) < len(speed):
+            os.sched_setaffinity(0, fast)
+    except (OSError, ValueError):
+        pass
+
+
+class Eye:
+    """Una cámara dentro del mezclador: lo que le llega y los cuadros que ya salieron de su decodificador."""
+    def __init__(self, i):
+        self.i, self.inbox, self.lines, self.config, self.gen, self.ready = i, queue.SimpleQueue(), [], None, 0, 0
+        self.frames = {'grande': collections.deque(), 'chico': collections.deque()}
+        self.debt = dict.fromkeys(self.frames, (0, 0))      # cuadros que entraron desde el último que salió, y desde cuándo
+        self.seen, self.last = set(), 0
+        self.since = self.settled = NEVER       # hora del primer cuadro, y desde cuándo llega a tiempo: ya se puede medir cuánto tarda
+
+
 class Mixer:
-    """El proceso que junta las dos imágenes con el chip de video de la Belabox. Vive aparte del de las cámaras, y solo mientras
-    hay recuadro: si algo truena aquí, la transmisión sigue con la cámara directa.
-    Le llega: J (órdenes), C (encabezado de una cámara) y V (cuadro). Regresa: C, V y J (cómo va)."""
-    GLIDE, FADE = 0.24, 0.15
+    """El proceso que junta las dos imágenes. Vive aparte del de las cámaras, y solo mientras hay recuadro: si algo truena aquí, la
+    transmisión sigue con la cámara directa.
+    Le llega: J (órdenes), C (encabezado de una cámara) y V (cuadro). Regresa: C, V y J (cómo va).
+
+    El procesador lee muy despacio la memoria donde el chip deja los cuadros, así que casi no se lee. El chip entrega cada cámara dos
+    veces: en grande, ya copiada aparte (por eso se puede dibujar encima sin echar a perder los cuadros que siguen), y en chiquito.
+    El procesador solo dibuja el recuadro sobre la grande, y ese mismo cuadro se va al codificador.
+    En el modo «copia» el chip nada más decodifica, y el procesador copia y achica con varios núcleos. Es para cuando lo otro falla."""
+    GLIDE, FADE, SMALL, LOST = 0.24, 0.15, (960, 540), 120
 
     def __init__(self, sock):
-        self.sock, self.lock = sock, threading.Lock()
-        self.pads, self.shown = {}, {}
-        self.main, self.inset, self.look, self.spot, self.trip = -1, -1, None, None, None
-        self.gens = [0] * Inset.SLOTS           # qué cámara es la de cada lugar
-        self.since = [NEVER] * Inset.SLOTS      # hora del primer cuadro que se le mandó
-        self.settled = [NEVER] * Inset.SLOTS    # desde aquí llega a tiempo: ya se puede medir cuánto tarda en abrirse
-        self.last = [0] * Inset.SLOTS
-        self.ready = [0] * Inset.SLOTS          # la que ya da imagen
-        self.late = self.made = 0
+        self.sock, self.lock, self.turn = sock, threading.Lock(), threading.Condition()
+        self.main, self.inset, self.look, self.trip, self.fade = -1, -1, None, None, 0
+        self.eyes = [Eye(i) for i in range(Inset.SLOTS)]
+        self.tools, self.stamp, self.shape = {}, None, None
+        self.late = self.made = self.asked = self.counted = 0
+        self.spent = {'junta': [], 'achica': []}
+        self.whole, self.crew = True, concurrent.futures.ThreadPoolExecutor(4)
 
     def say(self, kind, body, at=0.0):
         with self.lock:
@@ -1560,132 +1690,150 @@ class Mixer:
         return data
 
     def build(self, m):
+        self.chip, self.size, self.wait = m.get('modo') != 'copia', tuple(m['lienzo']), m['latencia']
+        if not self.chip:
+            os.environ['GST_MPP_NO_RGA'] = '1'      # que el codificador tampoco use la parte del chip que falló
+        # Si el chip se queja, se guarda aquí para decir por qué. El archivo no deja rastro: se borra en cuanto queda abierto.
+        path = '/tmp/tq-recuadro-%d' % os.getpid()
+        os.environ.update(GST_DEBUG='1,mpp*:2', GST_DEBUG_NO_COLOR='1', GST_DEBUG_FILE=path)
+        self.pc = os.environ.get('TQ_PC')        # para ensayar sin el chip de Rockchip
         g = self.gst = Gst()
-        pc = os.environ.get('TQ_PC')     # para ensayar sin el chip de Rockchip
-        lost = [x for x in (() if pc else ('mppvideodec', 'mpph264enc')) + ('compositor', 'appsrc', 'appsink', 'h264parse', 'tee', 'queue', 'valve', 'videoscale', 'videoconvert')
-                if not g.has(x)]
+        try:
+            self.diary = open(path, 'r+', errors='replace')
+            os.remove(path)
+        except OSError:
+            pass
+        lost = [x for x in (() if self.pc else ('mppvideodec', 'mpph264enc')) + ('appsrc', 'appsink', 'h264parse') if not g.has(x)]
         if lost:
             # La lista de piezas se guarda. Si una vez se hizo mal, que la próxima se haga de nuevo.
             if os.path.exists(os.environ.get('GST_REGISTRY', '')):
                 os.remove(os.environ['GST_REGISTRY'])
             raise RuntimeError('faltan ' + ', '.join(lost))
-        # La manera ligera: recuadro rectangular y sin transparencias. El procesador casi solo copia.
-        self.light = m.get('ligero', False)
-        self.masked = g.has('shapewipe') and not self.light
-        deco = g.knobs('avdec_h264', max_threads=1) if pc else 'mppvideodec'
-        enco = 'x264enc speed-preset=ultrafast tune=zerolatency key-int-max=30 bitrate=8000' if pc else \
+        self.kind = 'NV21' if self.chip else 'NV12'
+        canvas = Image(g, self.kind, *self.size)
+        enco = 'videoconvert ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max=30 bitrate=8000' if self.pc else \
             g.knobs('mpph264enc', bps=16000000, gop=30, zero_copy_pkt=0, qp_max=40)
-        w, h = self.size = m['lienzo']
-        short = 'queue max-size-buffers=3 max-size-bytes=0 max-size-time=0'
-        # Con AYUV se pueden mezclar bordes suaves. Achicar primero y mezclar después es lo que menos trabajo le da al procesador.
-        color = 'NV12' if self.light else 'AYUV'
-        text = ('compositor name=m background=black latency=%d %s ! video/x-raw,format=%s,width=%d,height=%d,framerate=30/1 ! '
-                'queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! videoconvert ! video/x-raw,format=NV12 ! '
-                'queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! %s ! h264parse config-interval=0 ! '
-                'video/x-h264,stream-format=avc,alignment=au ! appsink name=out sync=false max-buffers=90 ' % (
-                    m['latencia'] * 1000000, g.knobs('compositor', ignore_inactive_pads='true')[10:], color, w, h, enco))
-        for i in range(Inset.SLOTS):
-            text += ('appsrc name=s%d is-live=true format=time max-bytes=0 min-latency=0 max-latency=3000000000 ! h264parse ! %s name=d%d ! tee name=t%d t%d. ! %s ! m.sink_%d '
-                     't%d. ! valve name=v%d drop=true ! %s ! videoscale add-borders=true ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1 ! '
-                     'videoconvert ! video/x-raw,format=%s ! %s m.sink_%d ' % (
-                         i, deco, i, i, i, short, i, i, i, short, color, 'shapewipe name=w%d position=0.5 border=1 !' % i if self.masked else '', 10 + i))
-            if self.masked:
-                text += 'appsrc name=k%d format=time caps=video/x-raw,format=GRAY8,width=960,height=540,framerate=0/1,pixel-aspect-ratio=1/1,interlace-mode=progressive ! w%d.mask_sink ' % (i, i)
-        text += 'appsrc name=ring is-live=true format=time min-latency=0 max-latency=3000000000 caps=video/x-raw,format=%s,framerate=0/1 ! m.sink_20' % (
-            'NV12,width=16,height=16' if self.light else 'AYUV,width=960,height=540')
-        error = g.c.c_void_p()
-        self.line = g.g.gst_parse_launch(text.encode(), g.c.byref(error))
-        if not self.line or error:
-            raise RuntimeError(g.failure(error=error) or 'no se pudo armar')
-        find = lambda name: g.g.gst_bin_get_by_name(self.line, name.encode())
-        self.out, self.sources, self.bus = find('out'), [find('s%d' % i) for i in range(Inset.SLOTS)], g.g.gst_element_get_bus(self.line)
-        self.masks, self.valves, self.ring = [find('k%d' % i) for i in range(Inset.SLOTS)], [find('v%d' % i) for i in range(Inset.SLOTS)], find('ring')
-        mixer = find('m')
-        for n in [*range(Inset.SLOTS), *range(10, 10 + Inset.SLOTS), 20]:
-            pad = self.pads[n] = g.g.gst_element_get_static_pad(mixer, b'sink_%d' % n)
-            self.put(n, alpha=0, zorder=5 if n == 20 and self.light else n + 1, **({'width': w, 'height': h} if n < 10 else {}))
-            if n < 10 and g.o.g_object_class_find_property(g.c.cast(pad, g.c.POINTER(g.c.c_void_p))[0], b'sizing-policy'):
-                self.put(n, **{'sizing-policy': 'keep-aspect-ratio'})
-        self.watchers = [g.probe(self.watcher(i)) for i in range(Inset.SLOTS)]     # hay que conservarlos o Python los tira
-        for i, call in enumerate(self.watchers):
-            g.g.gst_pad_add_probe(g.g.gst_element_get_static_pad(find('d%d' % i), b'src'), 16, call, None, None)
-        # Un solo reloj para los dos procesos: la hora de cada cuadro significa lo mismo aquí y allá.
-        self.base = time.monotonic()
-        g.g.gst_pipeline_use_clock(self.line, g.g.gst_system_clock_obtain())
-        g.g.gst_element_set_start_time(self.line, NEVER)
-        g.g.gst_element_set_base_time(self.line, int(self.base * 1e9))
-        if not g.g.gst_element_set_state(self.line, 4):
-            raise RuntimeError(self.trouble() or 'no arrancó')
+        self.base = ms()
+        self.out = Line(g, 'appsrc name=entra is-live=true format=time block=true max-bytes=%d ! %s ! h264parse config-interval=0 ! '
+                        'video/x-h264,stream-format=avc,alignment=au ! appsink name=sale sync=false async=false max-buffers=90' % (canvas.size * 3, enco),
+                        'video/x-raw,format=%s,width=%d,height=%d,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,colorimetry=bt709' % (self.kind, *self.size))
 
-    def put(self, n, **values):
-        """Mueve una pieza de la mezcla, solo si de verdad cambia."""
-        known = self.shown.setdefault(n, {})
-        values = {k: v for k, v in values.items() if known.get(k) != v}
-        known.update(values)
-        self.gst.set(self.pads[n], **values)
+    def excuse(self):
+        """De qué se quejó el chip al último."""
+        if not self.diary:
+            return ''
+        self.diary.seek(max(self.diary.seek(0, 2) - 6000, 0))
+        said = [x.rstrip() for x in self.diary if ' GST_' not in x]
+        print(*said[-12:], sep='\n', file=sys.stderr)
+        found = [x for x in (re.search(r' (?:WARN|ERROR) +\S+ \S+?:\d+:(\w+:)(?:<[^>]*>)?(.*)', x) for x in said) if x]
+        return (found[-1][1] + found[-1][2])[:120] if found else ''
 
-    def watcher(self, i):
-        def seen(pad, info, _):
-            at = self.gst.when(self.gst.c.c_void_p.from_address(info + 16).value)
-            if at >= self.since[i]:
-                self.ready[i] = self.gens[i]
-            if at >= self.settled[i]:
-                self.late = max(self.late, time.monotonic() - self.base - at / 1e9)
-            return 1
-        return seen
+    # --- Lo que entra ---
 
-    def trouble(self):
-        m = self.gst.g.gst_bus_timed_pop_filtered(self.bus, 0, 2)
-        return self.gst.failure(m) or 'error' if m else None
+    def decoder(self, size=None, kind=None):
+        if self.pc:
+            deco = self.gst.knobs('avdec_h264', max_threads=1)
+            if size:
+                deco += ' ! videoscale ! videoconvert ! video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,colorimetry=bt709' % (kind, *size)
+        else:
+            deco = self.gst.knobs('mppvideodec', **(dict(zip(('width', 'height'), size), format=kind) if size else {}))
+        return Line(self.gst, 'appsrc name=entra is-live=true format=time max-bytes=0 ! h264parse ! %s ! appsink name=sale sync=false async=false max-buffers=60' % deco,
+                    'video/x-h264,stream-format=avc,alignment=au')
 
-    def feed(self, i, at, body):
-        g, stamp = self.gst, max(int((at / 1000 - self.base) * 1e9), 0)
-        self.last[i] = max(stamp, self.last[i] + 1000000)     # lo que llega junto para ponerse al día va seguidito
+    def open(self, eye, gen, config):
+        if config == eye.config:       # la misma cámara de regreso: sigue el mismo decodificador
+            with self.turn:
+                eye.gen, eye.since, eye.settled, eye.seen, eye.ready = gen, NEVER, NEVER, set(), 0
+            return
+        old = eye.lines
+        try:
+            w, h = picture(config)
+        except (ValueError, IndexError, struct.error):
+            w, h = self.size
+        if not self.chip:
+            lines = [(self.decoder(), ('grande', 'chico'))]
+        else:
+            # El chip la deja del tamaño de la salida. Si no tiene la misma forma (vertical, por ejemplo), se acomoda después con bandas.
+            same = abs(w * self.size[1] - h * self.size[0]) < 0.02 * w * self.size[1]
+            lines = [(self.decoder(*((self.size, self.kind) if same else ())), ('grande',)),
+                     (self.decoder(self.SMALL if same else (max(round(w * 540 / h / 2) * 2, 16), 540), self.kind), ('chico',))]
+        with self.turn:
+            eye.lines, eye.config, eye.gen, eye.since, eye.settled, eye.seen, eye.ready = lines, config, gen, NEVER, NEVER, set(), 0
+            eye.debt = dict.fromkeys(eye.frames, (0, 0))
+            for row in eye.frames.values():
+                row.clear()
+        for line, _ in old:
+            line.close()
+        for line, uses in lines:
+            line.caps('video/x-h264,stream-format=avc,alignment=au,codec_data=(buffer)' + config.hex())
+            threading.Thread(target=self.guard, args=(self.watch, eye, line, uses), daemon=True).start()
+        print('Cámara %d: %dx%d en %d decodificadores, para %s de %dx%d' % (eye.i, w, h, len(lines), self.kind, *self.size), file=sys.stderr, flush=True)
+
+    def feed(self, eye, at, body):
+        at = max(at - self.base, 0)
         shift = (int.from_bytes(body[2:5], 'big') ^ 0x800000) - 0x800000     # con cuadros B, se ven en otro orden
-        if self.since[i] == NEVER:
-            self.since[i] = self.last[i] + shift * 1000000
-        if self.settled[i] == NEVER and stamp == self.last[i] and time.monotonic() - at / 1000 < 0.05:
-            self.settled[i] = stamp + shift * 1000000
-        b = g.buffer(body[5:], self.last[i] + shift * 1000000)
-        g.c.c_uint64.from_address(b + 80).value = self.last[i]
-        g.app.gst_app_src_push_buffer(self.sources[i], b)
+        with self.turn:
+            late = at <= eye.last
+            eye.last = max(at, eye.last + 1)     # lo que llega junto para ponerse al día va seguidito
+            if eye.since == NEVER:
+                eye.since = eye.last + shift - 2
+            if eye.settled == NEVER and not late and ms() - self.base - at < 50:
+                eye.settled = eye.last + shift - 2
+            for k, (n, since) in eye.debt.items():
+                eye.debt[k] = n + 1, since if n else ms()
+            if eye.i == self.main and eye.last >= self.counted + 22:
+                self.asked, self.counted = self.asked + 1, eye.last
+        for line, _ in eye.lines:
+            line.push(self.gst.stamp(self.gst.buffer(body[5:]), max(int((eye.last + shift) * 1e6), 0), int(eye.last * 1e6)))
+
+    def serve(self, eye):
+        """Cada cámara tiene su fila: abrir el decodificador de una no detiene a las demás."""
+        while True:
+            kind, at, body = eye.inbox.get()
+            if kind == b'C':
+                self.open(eye, int(at), body)
+            elif eye.lines:
+                self.feed(eye, at, body)
+
+    def watch(self, eye, line, uses):
+        """Guarda lo que va entregando un decodificador."""
+        while line.on:
+            shot = line.pull(0.2)
+            if not shot:
+                continue
+            with self.turn:
+                now = ms() - self.base
+                for k in uses:
+                    row = eye.frames[k]
+                    if line.on:
+                        row.append(shot)
+                        eye.debt[k] = 0, 0
+                    while row and (row[0].at < now - self.wait - self.LOST or len(row) > 60):
+                        row.popleft()
+                if shot.at >= eye.since:
+                    eye.seen.update(uses)
+                    if len(eye.seen) == 2:
+                        eye.ready = eye.gen
+                if shot.at >= eye.settled:
+                    self.late = max(self.late, now - shot.at)
+                self.turn.notify_all()
+            del shot
+
+    # --- Quién va dónde ---
 
     def arrange(self, m):
-        """Quién va en grande, quién en el recuadro y cómo se ve. Primero entra lo nuevo y luego se va lo de antes: nunca queda negro."""
-        if self.light:
-            m = {**m, 'forma': 'original', 'redondo': False}
-        look, spot = (m['forma'], m['redondo'], m['borde']), place(m)
-        if look != self.look:
-            if self.masked:
-                shape = b''.join(outline(*look[:2]))
-                for k in self.masks:
-                    self.gst.app.gst_app_src_push_buffer(k, self.gst.buffer(shape, 0))
-            if look[2]:
-                ring = b'\xeb' * 256 + b'\x80' * 128 if self.light else frame_of(look[0], look[1] and self.masked)
-                self.gst.app.gst_app_src_push_buffer(self.ring, self.gst.buffer(ring, int((time.monotonic() - self.base) * 1e9)))
-        for i in range(Inset.SLOTS):
-            self.gst.set(self.valves[i], drop='false' if i in m['listos'] else 'true')
+        """Quién va en grande, quién en el recuadro y cómo se ve."""
+        look, (x, y, w, h) = (m['forma'], m['redondo'], m['borde']), place(m)
+        spot, now = (x + w / 2, y + h / 2), time.monotonic()
         # Se desliza si solo lo moviste. Si cambia de cámara o de forma, aparece en su lugar.
-        same = m['inset'] == self.inset and look == self.look and self.spot
-        now = time.monotonic()
+        same = m['inset'] == self.inset and look == self.look and self.trip
         if m['inset'] != self.inset:
-            if self.inset >= 0:
-                self.put(10 + self.inset, alpha=0)
-            self.fade = now
-        if spot != self.goal() or not same:
+            self.stamp = None
+        if not self.trip or spot != self.trip[1] or not same:
             self.trip = (self.here(now) if same else spot, spot, now)
-        if m['main'] != self.main:
-            if m['main'] >= 0:
-                self.put(m['main'], alpha=1)
-            for i in range(Inset.SLOTS):
-                if i != m['main']:
-                    self.put(i, alpha=0)
+        tall = max(round(h * self.size[1] / 200) * 2, 16)
+        self.shape = (*look, max(round(w * self.size[0] / 200) * 2, 16) if look[0] == 'original' else tall, tall)
         self.main, self.inset, self.look = m['main'], m['inset'], look
-        self.spot = spot
-        self.move(now)
-
-    def goal(self):
-        return self.trip[1] if self.trip else None
 
     def here(self, now):
         a, b, began = self.trip
@@ -1693,92 +1841,223 @@ class Mixer:
         t = t * t * (3 - 2 * t)
         return tuple(p + (q - p) * t for p, q in zip(a, b))
 
-    def move(self, now):
-        if self.inset < 0:
-            return self.put(20, alpha=0)
-        x, y, w, h = self.here(now)
-        box = {'xpos': round(x * self.size[0] / 100), 'ypos': round(y * self.size[1] / 100),
-               'width': max(round(w * self.size[0] / 100), 16), 'height': max(round(h * self.size[1] / 100), 16)}
-        clear = round(min(max((now - self.fade) / self.FADE, 0), 1), 2)
-        self.put(20, **box, alpha=clear if self.look[2] else 0)
-        if self.light and self.look[2]:     # aquí el borde es un rectángulo blanco que asoma por detrás
-            edge = max(round(0.016 * box['height']), 2)
-            box = {'xpos': box['xpos'] + edge, 'ypos': box['ypos'] + edge, 'width': box['width'] - 2 * edge, 'height': box['height'] - 2 * edge}
-        self.put(10 + self.inset, **box, alpha=clear)
+    # --- El dibujo ---
+
+    def convert(self, image, target, crop=False, fill=True):
+        """Copia una imagen en otra, del tamaño y con los colores de la otra. Con varios núcleos a la vez."""
+        key = (image.raw[:8], image.w, image.h, target.raw[:8], target.w, target.h, crop)
+        mine = self.tools.setdefault(threading.get_ident(), {})        # cada hilo con los suyos: nadie suelta uno que otro está usando
+        tool = mine.pop(key, None)
+        if not tool:
+            for a, b in ((8, 12), (40, 56), (64, 72)):      # los mismos colores y la misma velocidad: aquí solo se achica
+                target.raw[a:b] = image.raw[a:b]
+            conf = 'GstVideoConverter, GstVideoConverter.threads=(uint)4, GstVideoConverter.resampler-method=(GstVideoResamplerMethod)linear'
+            box = '%s-x=(int)%d', '%s-y=(int)%d', '%s-width=(int)%d', '%s-height=(int)%d'
+            wide, tall = (min(image.w, round(image.h * target.w / target.h / 2) * 2), image.h) if crop else (image.w, image.h)
+            if crop:
+                where = 'src', ((image.w - wide) // 4 * 2, 0, wide, tall)
+            else:       # completa, con bandas negras si no tiene la misma forma
+                scale = min(target.w / image.w, target.h / image.h)
+                a, b = (round(v * scale / 2) * 2 for v in (image.w, image.h))
+                where = 'dest', ((target.w - a) // 4 * 2, (target.h - b) // 4 * 2, a, b)
+            for text, v in zip(box, where[1]):
+                conf += ', GstVideoConverter.' + text % (where[0], v)
+            tool = self.gst.v.gst_video_converter_new(image.raw, target.raw, self.gst.g.gst_structure_from_string(conf.encode(), None))
+            if not tool:
+                raise RuntimeError('no se pudo convertir la imagen')
+            if len(mine) > 5:
+                self.gst.v.gst_video_converter_free(mine.pop(next(iter(mine))))
+        mine[key] = tool
+        self.gst.v.gst_video_converter_frame(tool, image.raw, target.raw)
+
+    def blend(self, below, above, x=0, y=0, clear=1.0):
+        """Encima una sobre otra, respetando lo transparente. Por franjas, cada una en un núcleo."""
+        step = max(-(-below.h // 8) * 2, 64)
+        jobs = [self.crew.submit(self.gst.v.gst_video_blend, below.part(0, at, below.w, min(step, below.h - at)).raw, above.raw, x, y - at, clear)
+                for at in range(0, below.h, step)]
+        if not all([j.result() for j in jobs]):
+            raise RuntimeError('no se pudo dibujar el recuadro')
+
+    def shrink(self):
+        """Prepara el recuadro: chiquito, con su forma y su borde. Va por su lado: si se atrasa, la imagen grande no lo espera."""
+        c, g, last, shape, pool = self.gst.c, self.gst, None, None, []
+        while True:
+            with self.turn:
+                shot = None
+                while not shot:
+                    row = self.eyes[self.inset].frames['chico'] if self.inset >= 0 else ()
+                    now = ms() - self.base - self.wait
+                    due = [x for x in row if x.at <= now + 12]
+                    if due and due[-1] is not last:
+                        shot = last = due[-1]
+                    else:
+                        self.turn.wait(0.008 if row else 0.2)
+                who, wanted = self.inset, self.shape
+            began = time.perf_counter()
+            form, rounded, border, w, h = wanted
+            if wanted != shape:
+                shape, turn = wanted, 0
+                mask, pool = b''.join(outline(form, rounded, 0, w, h)), [bytearray(4 * w * h) for _ in range(4)]
+                ring = bytearray(frame_of(form, rounded, w, h)) if border else None
+                top = ring and Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(ring)))
+                images = [Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(x))) for x in pool]
+            turn = (turn + 1) % len(pool)
+            image = shot.image()
+            with g.view(shot.buffer, image):
+                self.convert(image, images[turn], crop=form != 'original')
+            shot = None
+            pool[turn][::4] = mask
+            if border:
+                self.blend(images[turn], top)
+            with self.turn:
+                if who == self.inset:
+                    if not self.stamp or self.stamp[0] != who:
+                        self.fade = time.monotonic()
+                    self.stamp = who, images[turn], pool[turn]
+                self.spent['achica'].append(time.perf_counter() - began)
+
+    def paint(self, canvas, stamp, spot, clear):
+        """Dibuja el recuadro. Solo se tocan los puntos que ocupa."""
+        small, (w, h) = stamp[1], self.size
+        x, y = round((spot[0] * w / 100 - small.w / 2) / 2) * 2, round((spot[1] * h / 100 - small.h / 2) / 2) * 2
+        a, b, c, d = max(x, 0), max(y, 0), min(x + small.w, w), min(y + small.h, h)
+        if c - a < 2 or d - b < 2:
+            return
+        spot = canvas.part(a, b, c - a, d - b)
+        if not self.whole:
+            return self.blend(spot, small, x - a, y - b, clear)
+        # Mezclar punto por punto en la memoria del chip sería lentísimo. Se trae el pedazo completo, se dibuja y se regresa.
+        if not self.desk or (self.desk[0].w, self.desk[0].h) != (spot.w, spot.h):
+            image = Image(self.gst, self.kind, spot.w, spot.h)
+            room = self.gst.c.create_string_buffer(image.size)
+            self.desk = image.at(self.gst.c.addressof(room)), room
+        desk = self.desk[0]
+        self.convert(spot, desk)
+        self.blend(desk, small, x - a, y - b, clear)
+        self.convert(desk, spot)
+
+    def next(self, last):
+        """Espera el cuadro que toca de la grande. None si dejó de llegar: entonces se repite el último."""
+        while True:
+            now = ms() - self.base - self.wait
+            row = self.eyes[self.main].frames['grande'] if self.main >= 0 else ()
+            while row and row[0].at <= now:
+                shot = row.popleft()
+                # A 30 por segundo. Si ya se atrasó, se salta lo que no alcanzó a salir.
+                if shot.at >= last + 22 and not (now - shot.at > self.LOST and row and row[0].at <= now):
+                    return shot
+            if last >= 0 and now - last > self.LOST:
+                return None
+            self.turn.wait(min(max((row[0].at - now) / 1000, 0.001), 0.02) if row else 0.02)
+
+    def mix(self):
+        g, last, canvas = self.gst, -1000, None
+        while True:
+            with self.turn:
+                shot = self.next(last)
+                stamp, spot = self.stamp if self.inset >= 0 else None, self.here(time.monotonic()) if self.trip else None
+                clear = min(max((time.monotonic() - self.fade) / self.FADE, 0), 1)
+            began, image = time.perf_counter(), None
+            if shot:
+                image, last = shot.image(), shot.at
+                self.whole = self.chip and image.kind == self.kind and (image.w, image.h) == self.size
+                if self.whole:
+                    canvas, keep = shot.buffer, shot        # ya es una copia aparte: se dibuja ahí mismo
+                else:
+                    target = Image(g, self.kind, *self.size)
+                    canvas, keep = g.g.gst_buffer_new_allocate(None, target.size, None), None
+                    with g.view(shot.buffer, image), g.view(canvas, target, True):
+                        self.convert(image, target)
+                if stamp:
+                    with g.view(canvas, Image(g, self.kind, *self.size), True) as whole:
+                        self.paint(whole, stamp, spot, clear)
+                send = g.g.gst_buffer_copy_region(canvas, 15, 0, 2 ** 64 - 1)
+                if not keep:
+                    g.g.gst_mini_object_unref(canvas)
+                if self.again:
+                    g.g.gst_mini_object_unref(self.again)
+                self.again = g.g.gst_buffer_copy_region(send, 15, 0, 2 ** 64 - 1)
+                shot = keep = None
+                self.spent['junta'].append(time.perf_counter() - began)
+            else:
+                last = max(last + 1000 / 30, ms() - self.base - self.wait - self.LOST)
+                send = g.g.gst_buffer_copy_region(self.again, 15, 0, 2 ** 64 - 1)
+            self.out.push(g.stamp(send, int(last * 1e6)))      # si el codificador no alcanza, aquí espera
+            self.made += image is not None      # los repetidos no cuentan
+
+    # --- Lo que sale ---
 
     def pull(self):
         """Saca lo ya mezclado."""
         g, config = self.gst, None
         while True:
-            sample = g.app.gst_app_sink_try_pull_sample(self.out, 1000000000)
-            if not sample:
+            shot = self.out.pull(1)
+            if not shot:
                 continue
-            b, caps = g.g.gst_sample_get_buffer(sample), g.g.gst_caps_to_string(g.g.gst_sample_get_caps(sample))
+            caps = g.g.gst_caps_to_string(g.g.gst_sample_get_caps(shot.sample))
             found = re.search(rb'codec_data=\(buffer\)([0-9a-f]+)', g.c.string_at(caps))
             g.g.g_free(caps)
             if found and found[1] != config:
                 config = found[1]
                 self.say(b'C', bytes.fromhex(config.decode()))
-            at = self.base * 1000 + g.g.gst_segment_to_running_time(g.g.gst_sample_get_segment(sample), 3, g.when(b)) / 1e6
-            whole = not g.c.c_uint32.from_address(b + 16).value & 8192
-            self.made += 1
-            self.say(b'V' if whole else b'v', g.read(b), at)
-            g.g.gst_mini_object_unref(sample)
+            at = self.base + g.g.gst_segment_to_running_time(g.g.gst_sample_get_segment(shot.sample), 3, g.when(shot.buffer)) / 1e6
+            whole = not g.c.c_uint32.from_address(shot.buffer + 16).value & 8192
+            self.say(b'V' if whole else b'v', g.read(shot.buffer), at)
 
     def pace(self):
-        """Treinta veces por segundo mueve lo que se esté moviendo. Cada segundo cuenta cómo va."""
+        """Cada segundo cuenta cómo va."""
         told, before = time.monotonic(), None
         while True:
-            now = time.monotonic()
             with self.turn:
-                if self.look:
-                    self.move(now)
-            wrong = self.trouble()
-            if wrong or now - told >= 1 or self.ready != before:
-                before, passed = list(self.ready), now - told
-                state = {'listos': before, 'atraso': round(self.late * 1000)}
-                if passed >= 1:
-                    state.update(fps=round(self.made / passed, 1), calor=heat())
-                    told, self.made, self.late = now, 0, 0
-                self.say(b'J', json.dumps({**state, **({'error': wrong} if wrong else {})}).encode())
-                if wrong:
-                    os._exit(1)
-            time.sleep(1 / 30)
+                self.turn.wait(0.05)
+                ready, lines = [e.ready for e in self.eyes], [x for e in self.eyes for x, _ in e.lines]
+                stuck = [k for e in self.eyes for k, (n, since) in e.debt.items() if n > 45 and ms() - since > 3000]
+            wrong = next(filter(None, (x.trouble() for x in (self.out, *lines))), None) or ('el chip no entrega la imagen en ' + stuck[0] if stuck else None)
+            passed = time.monotonic() - told
+            if not wrong and passed < 1 and ready == before:
+                continue
+            before, state = ready, {'listos': ready, 'atraso': round(self.late)}
+            if passed >= 1:
+                with self.turn:
+                    spent = {k: round(1000 * sum(v) / len(v), 1) if v else 0 for k, v in self.spent.items()}
+                    state.update(spent, fps=round(self.made / passed, 1), pide=round(self.asked / passed, 1), directo=self.whole, calor=heat())
+                    told, self.made, self.asked, self.late, self.spent = time.monotonic(), 0, 0, 0, {k: [] for k in self.spent}
+                if self.diary and os.fstat(self.diary.fileno()).st_blocks > 4000:
+                    os.ftruncate(self.diary.fileno(), 0)
+            self.say(b'J', json.dumps({**state, **({'error': wrong[:200], 'nota': self.excuse()} if wrong else {})}).encode())
+            if wrong:
+                os._exit(1)
 
     def run(self):
         kind, _, _, n = PIECE.unpack(self.hear(PIECE.size))
-        try:
-            self.build(json.loads(self.hear(n)))
-        except (RuntimeError, OSError, AttributeError) as e:
-            self.say(b'J', json.dumps({'error': str(e)[:200]}).encode())
-            os._exit(1)
-        self.turn, self.fade = threading.Lock(), 0
-        for job in (self.pull, self.pace):
-            threading.Thread(target=self.guard, args=(job,), daemon=True).start()
+        fast_cores()
+        self.again = self.desk = self.diary = None
+        self.guard(self.build, json.loads(self.hear(n)))
+        for job in (self.pull, self.pace, self.mix, self.shrink, *((self.serve, x) for x in self.eyes)):
+            threading.Thread(target=self.guard, args=job if isinstance(job, tuple) else (job,), daemon=True).start()
         while True:
             kind, i, at, n = PIECE.unpack(self.hear(PIECE.size))
             body = self.hear(n)
             if kind == b'J':
                 with self.turn:
                     self.arrange(json.loads(body))
-            elif kind == b'C':
-                self.ready[i], self.since[i], self.settled[i], self.gens[i] = 0, NEVER, NEVER, int(at)
-                caps = self.gst.g.gst_caps_from_string(b'video/x-h264,stream-format=avc,alignment=au,codec_data=(buffer)' + body.hex().encode())
-                self.gst.app.gst_app_src_set_caps(self.sources[i], caps)
-                self.gst.g.gst_mini_object_unref(caps)
-            elif kind == b'V':
-                self.feed(i, at, body)
+                    self.turn.notify_all()
+            else:
+                self.eyes[i].inbox.put((kind, at, body))
 
-    @staticmethod
-    def guard(job):
+    def guard(self, job, *args):
         try:
-            job()
-        except OSError:
+            job(*args)
+        except (BrokenPipeError, ConnectionError):
             os._exit(0)
-        except BaseException:
-            import traceback
-            traceback.print_exc()
-            os._exit(1)
+        except BaseException as e:
+            if not isinstance(e, RuntimeError):
+                import traceback
+                traceback.print_exc()
+            try:
+                self.say(b'J', json.dumps({'error': str(e)[:200] or type(e).__name__, 'nota': self.excuse()}).encode())
+            finally:
+                os._exit(1)
 
 
 def mixer():
@@ -1848,6 +2127,7 @@ class Inset:
     Las imágenes se juntan en otro proceso (Mixer). Lo que regresa entra a la salida como si fuera una cámara más, y solo cuando ya
     viene bien. Si el mezclador truena, se atora o no alcanza, en ese momento sigue la cámara directa: tu directo no depende de él."""
     SLOTS, GIVE_UP, GONE = 3, 10000, 700
+    WAYS = ('chip', 'copia')      # si una no sirve en esta Belabox, se prueba la otra
     PATH = os.environ.get('TQ_RECUADRO') or '/run/tq-recuadro/entrada'
     START = {'on': False, 'k': None, 'tam': 30, 'esq': 'ad', 'x': 0, 'y': 0, 'forma': 'original', 'redondo': True, 'borde': True}
     LOOK = ('tam', 'esq', 'x', 'y', 'forma', 'redondo', 'borde')
@@ -1857,9 +2137,9 @@ class Inset:
         self.slots, self.gen, self.fails, self.delay = {}, 0, 0, 250
         self.again = self.needed = self.hidden = float('-inf')
         self.wrong = self.avc = None
-        self.width = self.height = 0
-        self.opening = self.light = False
-        self.state = {}
+        self.width = self.height = self.way = self.good = 0
+        self.opening = self.big = False
+        self.state, self.tries = {}, {}
 
     @staticmethod
     def check(m):
@@ -1898,7 +2178,8 @@ class Inset:
             if self.link:
                 self.close()
             if not self.conf['on']:
-                self.fails, self.wrong, self.again, self.light = 0, None, float('-inf'), False
+                self.fails, self.wrong, self.again, self.way, self.tries = 0, None, float('-inf'), self.good, {}
+                self.big = False
             return False
         if not self.link:
             return now >= self.again and not self.opening
@@ -1978,12 +2259,12 @@ class Inset:
         self.start(link)
 
     def start(self, link):
-        big = any(c.width > 1280 or not c.width for c in self.studio.usable(ms()))
-        self.width, self.height = (1920, 1080) if big else (1280, 720)
+        self.big = self.big or any(c.width > 1280 or not c.width for c in self.studio.usable(ms()))
+        self.width, self.height = (1920, 1080) if self.big else (1280, 720)
         self.link, self.slots, self.state, self.laid, self.avc, self.seen = link, {}, {}, None, None, False
         self.beat = self.since = ms()
         self.slow = self.behind = 0
-        link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay, 'ligero': self.light}).encode())
+        link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay, 'modo': self.WAYS[self.way]}).encode())
 
     def hear(self, kind, at, body):
         s, now = self.studio, ms()
@@ -1996,11 +2277,24 @@ class Inset:
             if not self.live:
                 # Entra en un cuadro completo, cuando ya trae a las dos y lleva un rato parejo.
                 if not (key and s.out and s.out.on and s.air and not s.cut and self.seen and self.ready(s.air)
-                        and now - self.since > self.delay + 250 and self.state.get('fps', 0) > 27):
+                        and now - self.since > self.delay + 250 and self.state.get('fps', 0) > max(0.9 * self.goal(), 10) and self.behind == 0):
                     return
-                self.live, self.entered, self.wrong = True, now, None
-                log('Recuadro al aire')
+                self.live, self.entered, self.wrong, self.good = True, now, None, self.way
+                log('Recuadro al aire · ' + self.numbers())
             s.show(self, at, (b'\x17' if key else b'\x27') + b'\1\0\0\0' + body)
+
+    def goal(self):
+        """Los cuadros por segundo que tendría que dar: los que manda la cámara grande, hasta 30."""
+        return min(self.state.get('pide', 30), 30)
+
+    def numbers(self):
+        """Cómo va por dentro, en un renglón. Sale en el registro y en la app: con eso se sabe qué parte es la lenta."""
+        s = self.state
+        if 'fps' not in s or s.get('nota'):
+            return self.WAYS[self.way] + (' · ' + s['nota'] if s.get('nota') else '')
+        return '%s · %d de %d cuadros · junta %s ms · achica %s ms · tarda %s de %d ms · %dp%s%s' % (
+            self.WAYS[self.way], round(s['fps']), round(self.goal()), s.get('junta', '?'), s.get('achica', '?'), s.get('atraso', '?'), self.delay,
+            self.height, '' if s.get('directo', True) else ' copiando', ' · %d °C' % s['calor'] if s.get('calor') else '')
 
     def news(self, m, now):
         self.state.update(m)
@@ -2008,11 +2302,13 @@ class Inset:
             return self.fail(m['error'])
         if 'fps' not in m:
             return
-        self.slow = self.slow + 1 if self.avc and m['fps'] < 24 else 0
+        self.slow = self.slow + 1 if self.avc and m['fps'] < 0.8 * self.goal() else 0
         self.behind = self.behind + 1 if m['atraso'] > self.delay - 60 else 0
-        if self.slow > (2 if self.live else 6):
+        if self.slow > (2 if self.live else 4):
             self.fail('no alcanza')
-        elif self.behind > 2 and self.delay < 900:
+        elif self.behind > 2 and self.delay >= 900:
+            self.fail('llega tarde')
+        elif self.behind > 2:
             # Este decodificador se tarda más: se le da más tiempo y se vuelve a armar.
             self.delay = min(max(m['atraso'], self.delay) + 150, 900)
             log('Recuadro: se le dan %d ms' % self.delay)
@@ -2042,19 +2338,23 @@ class Inset:
             link.close()
 
     def fail(self, why):
-        log('Recuadro: %s' % why)
-        self.wrong = why
-        if self.link and (why == 'no alcanza' or not self.live) and not self.light:
-            self.light = True      # la siguiente vez, de la manera que menos trabajo da
-            self.fails = 0
+        way, live, tried = self.way, self.live, self.link and not why.startswith('faltan')
+        self.tries[self.WAYS[way]] = '%s (%s)' % (self.numbers(), why)
+        log('Recuadro: %s · %s' % (why, self.numbers()))
+        if tried and (why in ('no alcanza', 'llega tarde') or not live or self.fails):
+            self.way = (way + 1) % len(self.WAYS)       # la siguiente vez, de la otra manera
         self.close()
+        if self.way > way and not live:      # todavía no es una falla: falta probar la otra
+            self.again = ms() + 1000
+            return
+        self.wrong = why
         self.fails += 1
         self.again = ms() + (600000 if why.startswith('faltan') else (2000, 10000, 60000)[min(self.fails, 3) - 1])
 
     def report(self, now):
         how = ('apagado' if not self.conf['on'] else 'va' if self.live and self.seen else 'falla' if self.wrong and not self.live
                else 'espera' if not self.partner(now) else 'prepara')
-        return {**self.conf, 'estado': how, 'mal': self.wrong, 'ligero': self.light, 'fps': self.state.get('fps'), 'atraso': self.state.get('atraso'), 'calor': self.state.get('calor')}
+        return {**self.conf, 'estado': how, 'mal': self.wrong, 'prueba': self.numbers() if how == 'va' else '\n'.join(self.tries.values()) or None, 'fps': self.state.get('fps'), 'atraso': self.state.get('atraso'), 'calor': self.state.get('calor')}
 
 
 class Studio:
