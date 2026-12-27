@@ -793,10 +793,51 @@ class Bitacora(unittest.TestCase):
             for n in range(400):
                 again.add('suceso %d' % n)
             self.assertEqual((len(again.rows), len(again.since(0)), again.since(403)[0][2]), (150, 25, 'suceso 399'))
-            for bad in ('[[1]]', '{"a": 2}', 'basura', '[[1, 2, "x", null]]'):
+            for bad in ('[[1]]', '{"a": 2}', 'basura', '[[1, 2, "x", null]]', '[[1e500,"abc",15,"a"]]',
+                        '[[1,"abc",12,"a"],[1,"abc",13,"b"]]', '[' * 2000):
                 with open(again.file, 'w', encoding='utf-8') as f:
                     f.write(bad)
                 self.assertEqual(len(tq.Diary(folder).rows), 0, bad)
+
+    def test_hides_urls_and_stream_keys_even_from_the_previous_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            d = tq.Diary(folder)
+            with open(d.file, 'w', encoding='utf-8') as f:
+                json.dump([[1, 'abc', 42, 'rtmp://box:1937/live/k7m2p-da12345?firma=vieja']], f)
+            d = tq.Diary(folder)
+            d.add('Entrada k7m2p-cam https://servidor/beta/secreto')
+            self.assertEqual([row[2] for row in d.since(0)][::2], ['…', 'Entrada … …'])
+
+    def test_slow_storage_does_not_hold_back_systemd_or_queue_writes(self):
+        async def body(folder):
+            d = tq.Diary(folder)
+            d.add('prueba')
+            hold = tq.threading.Event()
+            nap = asyncio.sleep
+            async def short(_):
+                await nap(.005)
+            path = os.path.join(folder, 'aviso')
+            with tq.socket.socket(tq.socket.AF_UNIX, tq.socket.SOCK_DGRAM) as s:
+                s.bind(path)
+                s.setblocking(False)
+                with unittest.mock.patch.dict(os.environ, NOTIFY_SOCKET=path, WATCHDOG_USEC='60000000', WATCHDOG_PID=str(os.getpid())), \
+                        unittest.mock.patch.object(asyncio, 'sleep', short), \
+                        unittest.mock.patch.object(d, 'save', side_effect=lambda: hold.wait(2)) as saving:
+                    task = asyncio.create_task(tq.pulse(d))
+                    try:
+                        for _ in range(5):
+                            data = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(s, 64), .5)
+                            self.assertEqual(data, b'WATCHDOG=1')
+                        self.assertEqual(saving.call_count, 1)
+                    finally:
+                        task.cancel()
+                        hold.set()
+                        await asyncio.gather(task, return_exceptions=True)
+                d.add(tq.Diary.BYE)
+                d.flush(finish=True)
+                self.assertEqual(tq.Diary(folder).rows[-1][3], tq.Diary.BYE)
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
 
     def test_upload_reaches_the_phone_without_kick_feed(self):
         """Lo que sube a internet se mide aunque nunca hayas conectado Kick Feed."""
@@ -804,6 +845,8 @@ class Bitacora(unittest.TestCase):
             live, list, next, bad = True, [{'n': 'WiFi', 'ti': 'wifi', 'u': True, 'm': 3.1}, {'n': 'Moto de X', 'ti': 'moblink', 'u': True, 'm': 1.0}], 0, False
 
             def read(self, now, carried):
+                if now < self.next:
+                    return self.list
                 if self.bad:
                     raise OSError('sin ip')
 
@@ -815,7 +858,11 @@ class Bitacora(unittest.TestCase):
                 task = asyncio.ensure_future(tq.tell(server, feed))
                 await asyncio.sleep(0.3)
                 self.assertEqual(server.about_cameras()['subida'], [('wifi', 3.1), ('moblink', 1.0)])
+                server.upload = (time.monotonic() - 9, server.upload[1])
+                self.assertNotIn('subida', server.about_cameras())
                 nets.bad = True
+                await asyncio.sleep(1.1)
+                self.assertNotIn('subida', server.about_cameras())
                 await asyncio.sleep(1.1)
                 self.assertNotIn('subida', server.about_cameras())
                 task.cancel()

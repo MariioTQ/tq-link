@@ -72,7 +72,7 @@ def source(color, size):
     return config, frames
 
 
-def verify(config, frame, main):
+def verify(config, frame, main, inset=None):
     """Decodifica un cuadro completo y comprueba los colores dentro y fuera del recuadro."""
     data = bytearray(b'FLV\x01\x01\0\0\0\x09' + bytes(4))
     for i, body in enumerate((config, frame)):
@@ -80,9 +80,9 @@ def verify(config, frame, main):
         data += b'\x09' + len(body).to_bytes(3, 'big') + bytes(7) + body + (11 + len(body)).to_bytes(4, 'big')
     rgb = subprocess.check_output(FF + ['-f', 'flv', '-i', '-', '-vf', 'scale=160:90', '-pix_fmt', 'rgb24',
                                          '-frames:v', '1', '-f', 'rawvideo', '-'], input=data)
-    for x, y, channel in ((80, 45, main), (130, 18, 2 - main)):
+    for x, y, channel in ((80, 45, main), (130, 18, 2 - main if inset is None else inset)):
         start = (160 * y + x) * 3
-        if rgb[start + channel] < 180 or rgb[start + 2 - channel] > 70:
+        if rgb[start + channel] < 180 or max(rgb[start + c] for c in range(3) if c != channel) > 70:
             raise AssertionError('Color equivocado en %d,%d: %r' % (x, y, rgb[start:start + 3]))
 
 
@@ -121,13 +121,21 @@ class LimitedMixer(tq.Mixer):
                     return pull(timeout)
                 time.sleep(timeout)
             eye.line.pull = stop
+            if os.environ['TQ_TEST_ATORA'] == 'push':
+                # Se llenó appsrc. Ni siquiera se puede leer la petición de reparación hasta liberar el decodificador.
+                line, push = eye.line, eye.line.push
+                def blocked(buffer):
+                    while line.on and eye.pending >= 15 and time.monotonic() > until:
+                        time.sleep(.01)
+                    push(buffer)
+                line.push = blocked
 
 
-async def stuck(cameras):
+async def stuck(cameras, where):
     """El decodificador de la chica se atora: se cambia solo el suyo y la grande no se entera."""
     parent, child = socket.socketpair()
     proc = await asyncio.create_subprocess_exec(sys.executable, '-B', __file__, str(child.fileno()), pass_fds=(child.fileno(),),
-                                                env=dict(os.environ, TQ_PC='1', TQ_TEST_ATORA='1'), stderr=subprocess.PIPE)
+                                                env=dict(os.environ, TQ_PC='1', TQ_TEST_ATORA=where, TQ_TEST_ACHICA_MS='0'), stderr=subprocess.PIPE)
     child.close()
     reader, writer = await asyncio.open_connection(sock=parent)
 
@@ -158,24 +166,28 @@ async def stuck(cameras):
                 if 'sale' in info:
                     seen.append((info['listos'][1], info['pequena'], info['nuevos'], info['sale']))
 
-    hearing = asyncio.ensure_future(receive())
+    hearing, feeding = asyncio.ensure_future(receive()), asyncio.ensure_future(feed())
     try:
-        await asyncio.wait({hearing, asyncio.ensure_future(feed())}, timeout=12, return_when=asyncio.FIRST_COMPLETED)
-        if hearing.done():
-            hearing.result()
+        done, _ = await asyncio.wait({hearing, feeding}, timeout=12, return_when=asyncio.FIRST_COMPLETED)
+        assert done, 'se detuvo el ensayo'
+        for task in done:
+            task.result()
     finally:
         hearing.cancel()
+        feeding.cancel()
+        await asyncio.gather(hearing, feeding, return_exceptions=True)
         writer.close()
-        proc.terminate()
+        if proc.returncode is None:
+            proc.terminate()
         notes = (await proc.communicate())[1].decode()
     still = [i for i, x in enumerate(seen) if x[1] == 0 and i > 1]
     assert still and max(still) - min(still) < 5 and seen[-1][0] == 2 and seen[-1][1] >= 24, (seen, notes)
     assert min(min(x[2:]) for x in seen[1:]) >= 24, (seen, notes)
     assert notes.count(': se cambia su decodificador') == 1, notes
-    print('decodificador atorado OK, la chica volvió sola:', [x[1] for x in seen])
+    print('decodificador atorado en', where, 'OK, la chica volvió sola:', [x[1] for x in seen])
 
 
-async def trial(mode, cameras):
+async def trial(mode, cameras, returning):
     # Par privado en lugar del socket de systemd. El proceso real no cambia sus permisos.
     parent, child = socket.socketpair()
     proc = await asyncio.create_subprocess_exec(sys.executable, '-B', __file__, str(child.fileno()),
@@ -194,35 +206,48 @@ async def trial(mode, cameras):
         for i, (config, _) in enumerate(cameras):
             send(b'C', i, i + 1, config)
         start = time.monotonic()
-        for n in range(195):
+        for n in range(255):
             await asyncio.sleep(max(0, start + n / 30 - time.monotonic()))
             if n in (0, 120):
                 order(**{**tq.Inset.START, 'main': n // 120, 'inset': 1 - n // 120})
+            if n == 165:
+                send(b'X', 0, 0, b'')
+            if n == 180:
+                # La misma configuración, ahora con otra imagen. Detecta cuadros viejos marcados como nuevos.
+                assert returning[0] == cameras[0][0]
+                send(b'C', 0, 3, returning[0])
             for i, (_, frames) in enumerate(cameras):
-                if i == 0 and 30 <= n < 90:
-                    continue  # la grande se detiene dos segundos y vuelve en un cuadro completo
+                if i == 0:
+                    if 30 <= n < 90 or 165 <= n < 180:
+                        continue
+                    if n >= 180:
+                        frames = returning[1]
                 send(b'V', i, 1000 * (start + n / 30), frames[n % len(frames)])
             await writer.drain()
 
     async def receive():
         config, painted, examples = None, 0, {}
         samples = []
-        while len(examples) < 2:
-            kind, _, _, n = tq.PIECE.unpack(await reader.readexactly(tq.PIECE.size))
+        last = -1
+        while len(examples) < 3:
+            kind, _, at, n = tq.PIECE.unpack(await reader.readexactly(tq.PIECE.size))
             body = await reader.readexactly(n)
             if kind == b'J':
                 info = json.loads(body)
                 if 'error' in info:
                     raise RuntimeError(info)
                 painted = info.get('pintado', painted)
+                if 'grande' in info and painted:
+                    assert (info['grande'], painted) in ((1, 2), (2, 1), (2, 3)), info
                 if 'sale' in info:
                     samples.append(info)
             elif kind == b'C':
                 config = body
-                if 'grande' in info and painted:
-                    assert info['grande'] + painted == 3, info
-            elif kind == b'V' and painted:
-                examples[painted] = config, body
+            elif kind in (b'V', b'v'):
+                assert at > last, (last, at)
+                last = at
+                if kind == b'V' and painted:
+                    examples[painted] = config, body
         # Con 55 ms por reducción caben unas 18 por segundo. Esperar el doble
         # de lo necesario dejaba solo 7 u 8. Con 26 ms aún caben las 30.
         minimum = 14 if int(os.environ.get('TQ_TEST_ACHICA_MS', 0)) == 55 else 24
@@ -233,10 +258,11 @@ async def trial(mode, cameras):
         return examples
 
     try:
-        frames, _ = await asyncio.wait_for(asyncio.gather(receive(), feed()), 9)
+        frames, _ = await asyncio.wait_for(asyncio.gather(receive(), feed()), 12)
         verify(*frames[2], 0)
         verify(*frames[1], 2)
-        print(mode, 'OK, rojo sobre azul y azul sobre rojo')
+        verify(*frames[3], 2, 1)
+        print(mode, 'OK, intercambio rojo/azul y reconexión en verde sobre azul')
     finally:
         writer.close()
         await writer.wait_closed()
@@ -251,6 +277,8 @@ if __name__ == '__main__':
     else:
         raw_picture()
         signals = source('red', '1920x1080'), source('blue', '1280x720')
+        returning = source('lime', '1920x1080')
         for way in tq.Inset.WAYS:
-            asyncio.run(trial(way, signals))
-        asyncio.run(stuck(signals))
+            asyncio.run(trial(way, signals, returning))
+        for where in ('pull', 'push'):
+            asyncio.run(stuck(signals, where))

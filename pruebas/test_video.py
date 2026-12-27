@@ -711,6 +711,30 @@ class Paces(unittest.TestCase):
         mix.arrange(dict(tq.Inset.START, main=1, inset=0))
         self.assertEqual((eye.rest, eye.slack, len(eye.row), len(eye.over)), (0, 0, 0, 0))
 
+    def test_swap_keeps_both_pictures_without_waiting_for_a_lost_camera(self):
+        m = tq.Mixer(None)
+        m.size, m.wait, m.again = (1920, 1080), 65, True
+        old, new = m.eyes[:2]
+        old.gen, new.gen = 1, 2
+        m.arrange(dict(tq.Inset.START, main=0, inset=1))
+        m.clean = tq.Ready(966, 'grande', None, None, old)
+        m.arrange(dict(tq.Inset.START, main=1, inset=0))
+        big = tq.Ready(1000, 'grande', None, None, new)
+        small = tq.Ready(1033, m.shape, None, None, old)
+        # La primera pequeña ya está hecha, pero le tocaría salir un cuadro después.
+        new.row.append(big)
+        old.row.append(small)
+        self.assertEqual(m.pair(new, old, 1000, m.swap + .07), (big, small))
+        # Sigue llegando, pero todavía se está achicando. Se retiene el par anterior un solo tic.
+        old.latest = small
+        new.row.append(big)
+        self.assertEqual(m.pair(new, old, 1000, m.swap + .07), (None, None))
+        self.assertEqual(m.pair(new, old, 1033, m.swap + .103), (big, None))
+        # Si se perdió, la grande sale ya.
+        m.waited, old.latest = False, None
+        new.row.append(big)
+        self.assertEqual(m.pair(new, old, 1000, m.swap + .07), (big, None))
+
     def test_every_frame_once(self):
         """30 por segundo entran, 30 salen: aunque su hora caiga justo entre dos tics y venga redondeada."""
         for phase in (0, 8, 16.6, 25, 33):
@@ -893,6 +917,9 @@ class Insets(unittest.TestCase):
             def caps(self, text):
                 pass
 
+            def trouble(self):
+                return self.wrong
+
             def push(self, x):
                 if self.wrong:
                     raise RuntimeError(self.wrong)
@@ -941,6 +968,51 @@ class Insets(unittest.TestCase):
             m.mend(eye, 'mucho después')
             self.assertEqual(len(opened), 5)
 
+    def test_pending_repair_is_not_for_the_next_camera_or_decoder(self):
+        m, opened = self.bench()
+        eye = m.eyes[1]
+        m.open(eye, 1, AVC[5:])
+        for old in ('se reconectó', 'push ya lo reparó', 'se retiró'):
+            line = eye.line
+            line.wrong = 'error del chip'
+            self.assertIsNone(m.check_decoder(eye, line, eye.gen))
+            self.assertIsNone(m.check_decoder(eye, line, eye.gen))
+            kind, request, _ = eye.inbox.get_nowait()
+            self.assertEqual((kind, eye.inbox.empty(), eye.queued), (b'R', True, 0))
+            if old == 'se reconectó':
+                m.open(eye, 2, AVC[5:])
+            elif old == 'push ya lo reparó':
+                m.mend(eye, 'falló push')
+            else:
+                m.reset(eye)
+            total = len(opened)
+            m.main = eye.i     # una reparación vieja aquí antes tumbaba toda la mezcla
+            m.repair_if_needed(eye, request)
+            self.assertEqual((len(opened), eye.repair, line.on), (total, None, False))
+            m.main = 0
+
+    def test_low_rate_decoder_can_recover_without_interrupting_the_main_camera(self):
+        m, opened = self.bench()
+        eye = m.eyes[1]
+        m.open(eye, 2, AVC[5:])
+        eye.since = tq.ms() - 3200
+        self.assertIsNone(m.check_decoder(eye, eye.line, 2))  # no recibió video
+        self.assertTrue(eye.inbox.empty())
+        eye.pending = 16      # a cinco por segundo
+        self.assertIsNone(m.check_decoder(eye, eye.line, 2))
+        eye.pending = 0       # ya salen imágenes, antes de atender la petición
+        m.repair_if_needed(eye, eye.inbox.get_nowait()[1])
+        self.assertEqual((len(opened), eye.repair), (1, None))
+        eye.pending = 16
+        self.assertIsNone(m.check_decoder(eye, eye.line, 2))
+        m.repair_if_needed(eye, eye.inbox.get_nowait()[1])
+        self.assertEqual((len(opened), eye.blind, eye.gen), (2, True, 2))
+        eye.line.wrong = 'error'
+        for _ in range(eye.inbox.maxsize):
+            eye.inbox.put_nowait(None)
+        self.assertEqual(m.check_decoder(eye, eye.line, 2), 'error')
+        self.assertIsNone(eye.repair)
+
     def test_shrinks_the_way_that_takes_less(self):
         """La memoria del chip no se puede imitar aquí, pero sí que una manera cueste más que la otra."""
         class Picture:
@@ -966,6 +1038,22 @@ class Insets(unittest.TestCase):
                 self.assertEqual(done, [(1920, 1920), (1920, 576)] if slow_straight else [(1920, 576)])
                 m.bring(kit, source, Picture(w=768, h=432))     # otro tamaño se vuelve a medir
                 self.assertIsNone(kit['way']['best'])
+                m.bring(kit, source, Picture(w=576, h=324))
+                self.assertIs(kit['way']['best'], slow_straight)
+                for width in range(576, 800, 10):
+                    m.bring(kit, source, Picture(w=width, h=324))
+                self.assertLessEqual(len(kit['ways']), 8)
+                self.assertTrue(all('room' not in v for v in kit['ways'].values()))
+
+    def test_failed_optional_copy_still_converts_this_frame(self):
+        m, _ = self.bench()
+        source = types.SimpleNamespace(kind='NV12', w=1280, h=720)
+        target = types.SimpleNamespace(kind='NV12', w=1920, h=1080)
+        m.convert, kit = unittest.mock.Mock(), {}
+        with unittest.mock.patch.object(tq, 'Image', side_effect=RuntimeError('sin copia')) as copy:
+            for _ in range(4):
+                m.bring(kit, source, target)
+            self.assertEqual((copy.call_count, m.convert.call_count, kit['way']['best']), (1, 4, False))
 
     def test_what_the_mixer_notes_is_not_news(self):
         r, said = self.on(), []
@@ -1864,6 +1952,34 @@ class Stability(unittest.TestCase):
                 finally:
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(check(folder))
+
+    def test_watchdog_does_not_confuse_logs_or_stale_data_with_a_report(self):
+        async def check(folder):
+            v = tq.Video(folder)
+            v.HEARTBEAT = .06
+            stopped = asyncio.Event()
+            child = types.SimpleNamespace(returncode=None, stdin=Pipe(), stdout=asyncio.StreamReader(),
+                                          kill=stopped.set, wait=unittest.mock.AsyncMock())
+            notes = []
+            v.heard = notes.append
+            old = dict(tq.Studio().report(), muestra=int(tq.ms()) - 10000)
+            async def chatter():
+                while True:
+                    child.stdout.feed_data(b'{"suceso":"hola"}\n' + json.dumps(old).encode() + b'\n{}\n')
+                    await asyncio.sleep(.005)
+            with unittest.mock.patch.object(asyncio, 'create_subprocess_exec', return_value=child):
+                tasks = [asyncio.create_task(v.run()), asyncio.create_task(chatter())]
+                try:
+                    await asyncio.wait_for(stopped.wait(), 0.6)
+                    self.assertTrue(notes)
+                    self.assertIsNone(v.state)
+                    self.assertEqual(v.message()['puerto'], 1937)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(check(folder))
 
