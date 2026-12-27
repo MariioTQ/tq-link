@@ -51,14 +51,16 @@ class FakeMixer:
     """Hace lo que el mezclador de verdad: abre cada cámara en un ratito y regresa 30 cuadros por segundo, D ms después."""
     D = 250
 
-    def __init__(self, rig, fps=30, late=40, asked=None, bad=()):
+    def __init__(self, rig, fps=30, late=40, asked=None, bad=(), boot=50):
         self.rig, self.fps, self.late, self.asked, self.bad, self.transport = rig, fps, late, asked, bad, Pipe()
         self.on, self.stuck, self.gens, self.fed, self.laid = True, False, {}, {}, None
         self.n = self.sent = 0
         self.ready = []
         self.began = self.told = rig.now
+        self.boot, self.awake, self.early = rig.now + boot, False, 0       # cuánto tarda en cargar, y lo que le mandaron antes
 
     def send(self, kind, slot, at, body):
+        self.early += not self.awake and kind != b'J'
         if kind == b'C':
             self.gens[slot], self.fed[slot] = [int(at), float('inf')], None
         elif kind == b'X':
@@ -81,8 +83,11 @@ class FakeMixer:
 
     def step(self):
         now, inset = self.rig.now, self.rig.s.inset
-        if not self.on or self.stuck:
+        if not self.on or self.stuck or now < self.boot:
             return
+        if not self.awake:
+            self.awake, self.began, self.told = True, now, now
+            inset.hear(b'J', 0, b'{"listo": true}')
         ready = [g for g, t in self.gens.values() if t <= now]
         if ready != self.ready:
             self.ready = ready
@@ -750,6 +755,25 @@ class Insets(unittest.TestCase):
         self.assertFalse([i for i in range(1, len(v)) if mixed[i] != mixed[i - 1] and v[i][2][0] != 0x17])
         a = [ts for _, k, ts, b in out if k == 8 and b[1] == 1]
         self.assertLess(max(y - x for x, y in zip(a, a[1:])), hush)
+
+    def test_waits_while_the_mixer_loads(self):
+        """Recién prendida la Box el mezclador tarda en cargar: no se le manda nada, no cuenta como falla y entra en cuanto avisa."""
+        for boot in (8000, 20000):
+            r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
+            r.kind = {'boot': boot}
+            for key in (A, B):
+                r.cam(key, gop=60)
+            r.run(boot / 1000)
+            self.assertEqual((self.who(r), self.state(r)), ((A, None), 'prepara'))
+            r.run(6)
+            self.assertEqual((self.who(r), self.state(r)), ((A, B), 'va'))
+            self.assertEqual((len(r.mixers), r.mixers[0].early, r.mixers[0].way, r.closed), (1, 0, 'copia', 0))
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
+        r.kind = {'boot': 10 ** 9}
+        for key in (A, B):
+            r.cam(key)
+        r.run(tq.Inset.BOOT / 1000 * 2 + 6)
+        self.assertEqual((self.who(r), r.s.inset.wrong, r.mixers[0].early, r.closed), ((A, None), 'no arrancó', 0, 0))
 
     def test_on_swap_and_off(self):
         r = self.on()

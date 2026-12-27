@@ -2191,6 +2191,7 @@ class Mixer:
         self.guard(self.build, json.loads(self.hear(n)))
         for job in (self.pull, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
             threading.Thread(target=self.guard, args=job if isinstance(job, tuple) else (job,), daemon=True).start()
+        self.say(b'J', b'{"listo": true}')        # ya puede recibir video
         while True:
             kind, i, at, n = PIECE.unpack(self.hear(PIECE.size))
             body = self.hear(n)
@@ -2296,6 +2297,7 @@ class Inset:
     Las imágenes se juntan en otro proceso (Mixer). Lo que regresa entra a la salida como si fuera una cámara más, y solo cuando ya
     viene bien. Si el mezclador truena, se atora o no alcanza, en ese momento sigue la cámara directa: tu directo no depende de él."""
     SLOTS, GIVE_UP, GONE = 3, 10000, 2500
+    BOOT = 45000        # la primera vez después de instalar o de prender la Box, cargar las piezas de video puede tardar
     # Las dos opciones decodifican sólo una vez por cámara.
     WAYS = ('copia', 'chip')
     PATH = os.environ.get('TQ_RECUADRO') or '/run/tq-recuadro/entrada'
@@ -2308,7 +2310,7 @@ class Inset:
         self.again = self.needed = self.hidden = float('-inf')
         self.wrong = self.avc = self.owed = None
         self.width = self.height = self.way = self.good = 0
-        self.opening = False
+        self.opening = self.awake = False
         self.state, self.tries = {}, {}
 
     @staticmethod
@@ -2353,6 +2355,12 @@ class Inset:
             return False
         if not self.link:
             return now >= self.again and not self.opening
+        if not self.awake:
+            # Mientras carga no lee nada. Mandarle video ahí lo dejaba atrasado antes de empezar, y parecía que la Box no alcanzaba.
+            # No se pierde: cada cámara guarda lo que lleva desde su último cuadro completo y se le da en cuanto avisa.
+            if now - self.since > self.BOOT:
+                self.fail('no arrancó')
+            return False
         self.assign(now, partner)
         if self.live:
             best = s.want(now)
@@ -2448,7 +2456,7 @@ class Inset:
         # del programa. El segundo intento reduce la mezcla a 720p.
         main = self.studio.air
         self.width, self.height = (1920, 1080) if main and main.width > 1280 and not self.way else (1280, 720)
-        self.link, self.slots, self.state, self.laid, self.avc, self.seen = link, {}, {}, None, None, False
+        self.link, self.slots, self.state, self.laid, self.avc, self.seen, self.awake = link, {}, {}, None, None, False, False
         self.beat = self.since = self.waiting = ms()
         self.rates = collections.deque(maxlen=5)
         self.behind = self.stopped = self.blank = 0
@@ -2529,6 +2537,9 @@ class Inset:
         self.state.update(m)
         if m.get('error'):
             return self.fail(m['error'])
+        if m.get('listo') and not self.awake:
+            self.awake = True
+            self.beat = self.since = self.waiting = now
         if 'fps' not in m:
             return
         if not self.avc:

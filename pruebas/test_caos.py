@@ -75,7 +75,8 @@ class Session:
         r, d = self.rig, self.dice
         s, q, key = r.s, d.random(), d.choice(KEYS)
         c = r.cams.get(key)
-        r.kind = {'fps': d.choice((30, 30, 30, 30, 20)), 'late': d.choice((40, 40, 320, 1500)), 'bad': d.choice(((), (), (), ('copia',), ('copia', 'chip')))}
+        r.kind = {'fps': d.choice((30, 30, 30, 30, 20)), 'late': d.choice((40, 40, 320, 1500)), 'bad': d.choice(((), (), (), ('copia',), ('copia', 'chip'))),
+                  'boot': d.choice((50, 50, 1500, 9000))}
         order = None
         if q < 0.14:
             order = {'aire': key}
