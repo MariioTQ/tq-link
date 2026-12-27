@@ -352,7 +352,7 @@ class Live(unittest.TestCase):
                 if op != 'cameras':
                     continue
                 n += 1
-                self.assertEqual(data, server.cameras)
+                self.assertEqual(data, {**server.cameras, 'version': tq.VERSION})
                 send(me.wrap({'response': {'id': q['id'], **answer}}))
             return n
         old = {'data': {}, 'result': {'unknownRequest': {}}}
@@ -375,6 +375,8 @@ class Live(unittest.TestCase):
             if 'llave' in q.get('cameras', {}):
                 break
         self.assertEqual((q['cameras']['aire'], q['cameras']['redes'][0]['ip']), ('k7m2p-dron', '10.42.0.1'))
+        server.cameras = None                        # no se pudo leer el WiFi de la Box: lo demás se dice igual
+        self.assertEqual((server.about_cameras()['llave'], server.about_cameras()['redes'], server.about_cameras()['version']), ('k7m2p', [], tq.VERSION))
         server.video.message = lambda: None          # el proceso de video todavía abre: mejor no decir nada
         self.assertIsNone(server.about_cameras())
         w.close()

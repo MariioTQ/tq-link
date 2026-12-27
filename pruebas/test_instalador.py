@@ -29,7 +29,7 @@ class Installer(unittest.TestCase):
         self.stub('id', 'echo ${WHO:-0}')
         self.stub('sleep', ':')
         self.stub('journalctl', 'echo motivo')
-        self.stub('python3', 'exec "%s" "$@"' % sys.executable.replace('\\', '/'))
+        self.stub('python3', 'case "$2" in *create_connection*) exit ${ENTRY:-0};; esac\nexec "%s" "$@"' % sys.executable.replace('\\', '/'))
         if not shutil.which('install', path=os.path.dirname(SH)):   # el sh de Git para Windows no lo trae
             self.stub('install', 'while [ $# -gt 2 ]; do shift; done\ncp "$1" "$2"')
         for x in ('usr/bin/ip', 'usr/sbin/avahi-daemon'):
@@ -66,6 +66,7 @@ class Installer(unittest.TestCase):
             code, out = self.sh()
             self.assertEqual(code, 0, out)
             self.assertIn('listo', out)
+            self.assertIn('Ya recibe varias', out)
             for f, name in zip(self.files(), ('tq-link.py', 'tq-link.service', 'tq-link.avahi')):
                 self.assertEqual(read(f), read(ROOT, name).replace(b'\r\n', b'\n'))
         self.assertTrue(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))   # actualizar no olvida teléfonos
@@ -74,6 +75,13 @@ class Installer(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(any(map(os.path.exists, self.files())))
         self.assertFalse(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))
+
+    def test_says_if_the_cameras_have_no_way_in(self):
+        code, out = self.sh(ENTRY='1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('OJO', out)
+        self.assertIn('motivo', out)
+        self.assertNotIn('Ya recibe varias', out)
 
     def test_refuses_before_touching(self):
         self.assertEqual(self.sh(WHO='1000')[0], 1)

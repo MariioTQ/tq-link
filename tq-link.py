@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -420,7 +420,9 @@ class Server:
 
     def about_cameras(self):
         extra = self.video.message() if self.video else {}
-        return None if self.cameras is None or extra is None else {**self.cameras, **extra}
+        # Con la entrada propia abierta, no saber a qué WiFi está conectada la Box no impide decir qué cámaras llegan.
+        base = {'redes': []} if self.cameras is None and extra else self.cameras
+        return None if base is None or extra is None else {**base, **extra, 'version': VERSION}
 
     def tell_cameras(self):
         for phone in self.phones.values():
@@ -1724,7 +1726,7 @@ async def watch(server, cameras):
             server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic(), not (server.video and server.video.state))
             wrong = None
         except (OSError, ValueError, subprocess.SubprocessError, xml.etree.ElementTree.ParseError) as e:
-            server.cameras = None   # sin datos, la app se guía solo por el Bluetooth
+            server.cameras = {'redes': cameras.nets} if server.video and server.video.state else None   # sin datos, la app se guía solo por el Bluetooth
             if wrong != type(e):
                 wrong = type(e)
                 log('Cámaras: %s' % type(e).__name__)

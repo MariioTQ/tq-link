@@ -43,6 +43,14 @@ systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
   echo "TQ Link $("$bin" --version) está listo."
+  n=0
+  until python3 -c 'import socket; socket.create_connection(("127.0.0.1", 1937), 2)' 2>/dev/null || [ $n = 8 ]; do n=$((n + 1)); sleep 1; done
+  if [ $n = 8 ]; then
+    echo "OJO: no abrió la entrada de varias cámaras. Esto dice:"
+    journalctl -u tq-link -n 15 --no-pager -o cat
+  else
+    echo "Ya recibe varias cámaras a la vez."
+  fi
   echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"
