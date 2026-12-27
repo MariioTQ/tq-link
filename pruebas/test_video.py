@@ -59,7 +59,7 @@ class FakeMixer:
     def send(self, kind, slot, at, body):
         if kind == b'C':
             self.gens[slot], self.fed[slot] = [int(at), float('inf')], None
-        elif kind == b'V':
+        elif kind in (b'V', b'G'):
             if self.fed[slot] is None:
                 assert body[0] >> 4 == 1, 'cada cámara empieza en un cuadro completo'
                 self.gens[slot][1] = self.rig.now + 60
@@ -669,7 +669,7 @@ class Insets(unittest.TestCase):
     def test_the_small_one_drops_and_returns(self):
         r = self.on()
         r.cams[B].on = False
-        r.run(2)
+        r.run(3)
         self.assertEqual((self.who(r), self.state(r)), ((A, None), 'espera'))
         r.cams[B].on = True
         r.run(4)
@@ -737,7 +737,7 @@ class Insets(unittest.TestCase):
                 m.began, m.n, m.sent, m.fps = r.now - m.D, 0, 0, 12
             else:
                 r.s.inset.hear(b'J', 0, b'{"error": "algo"}')
-            r.run({'gone': 0.1, 'error': 0.1, 'stuck': 1.2, 'slow': 5}[how])
+            r.run({'gone': 0.1, 'error': 0.1, 'stuck': 1.4, 'slow': 5}[how])
             self.assertEqual((self.who(r), r.s.inset.live, m.on), ((A, None), False, False), how)
             self.assertEqual(self.state(r), 'falla')
             self.assertTrue(r.s.report()['recuadro']['mal'])
@@ -798,17 +798,46 @@ class Insets(unittest.TestCase):
         for c in (A, B):
             r.cam(c)
         r.run(60)
-        self.assertEqual((self.who(r), self.state(r), r.s.report()['recuadro']['mal']), ((A, None), 'falla', 'llega tarde'))
+        self.assertEqual((self.who(r), self.state(r), r.s.report()['recuadro']['mal']), ((A, None), 'falla', 'no alcanza'))
         self.smooth(r)
 
-    def test_a_slow_decoder_gets_more_time(self):
+    def test_the_wifi_stumbles(self):
+        """Se atora o llega siempre tarde: eso no es una falla de la Belabox, y el recuadro no se quita por eso."""
+        for who in (A, B):
+            r = self.on()
+            seen = set()
+            for _ in range(8):
+                r.cams[who].held = True
+                r.run(1.1)
+                seen.add(self.state(r))
+                r.cams[who].held = False
+                r.run(1)
+                seen.add(self.state(r))
+            self.assertEqual((seen, len(r.mixers), self.who(r)), ({'va'}, 1, (A, B)), who)
+            self.assertGreater(next(e['tarde'] for e in r.s.report()['entradas'] if e['k'] == who), 1000)
+            self.smooth(r, most=1400)
+
+    def test_one_that_is_always_late(self):
+        """Se queda con tres segundos de atraso: se acomoda sola, en vez de quedar fija o dar por mala a la Belabox."""
+        for who in (A, B):
+            r = self.on()
+            r.cams[who].lag = 3000
+            r.run(12)
+            self.assertEqual((self.state(r), self.who(r), len(r.mixers), r.s.inset.fails), ('va', (A, B), 1, 0), who)
+            self.assertLess(r.now - r.s.cameras[who].gop[-1][0], 100)       # sus cuadros ya entran a la hora de ahora
+            self.assertGreater(r.s.cameras[who].tardy(), 2900)              # y la app se entera de que viene atrasada
+            r.cams[who].lag = 0                                             # se compone
+            r.run(14)
+            self.assertEqual((self.state(r), self.who(r), len(r.mixers), r.s.cameras[who].tardy() < 50), ('va', (A, B), 1, True), who)
+
+    def test_a_slow_decoder_is_fine(self):
         r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
         r.kind = {'late': 320}
         for c in (A, B):
             r.cam(c)
         r.run(20)
-        self.assertEqual((self.who(r), r.mixers[-1].D, len(r.mixers), r.s.inset.fails), ((A, B), 470, 2, 0))
-        self.smooth(r, most=600)
+        self.assertEqual((self.who(r), len(r.mixers), r.s.inset.fails), ((A, B), 1, 0))
+        self.smooth(r)
 
     def test_hours(self):
         """Una hora con cortes y cambios al azar: nunca se cierra la salida ni se queda en la imagen equivocada."""

@@ -62,6 +62,7 @@ Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuid
 - El chip de video decodifica, achica y codifica; el procesador solo dibuja el recuadro. Si en esa Box el chip no puede achicar, el procesador hace esa parte con varios núcleos.
 - Mientras se prepara sigue la cámara directa. Entra solo cuando ya va pareja.
 - Si ese programa truena, se traba o no alcanza la velocidad de la cámara, regresa la cámara directa y lo intenta otra vez solo, de la otra manera. Si ninguna sirve, la app te enseña lo que midió.
+- Si el WiFi se atora o una cámara llega siempre tarde, el recuadro la espera y no se quita. La app te dice cuál es y qué tanto se atrasa.
 - Si se corta la chica, el recuadro se quita y regresa solo. Si se corta la grande, entra la chica en grande.
 - Mientras está puesto, el video sale unas décimas de segundo más tarde; la voz se retrasa igual.
 

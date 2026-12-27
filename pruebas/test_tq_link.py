@@ -342,12 +342,13 @@ class Cams(unittest.TestCase):
 
     def setUp(self):
         self.asked, self.xml = [], rtmp()
-        self.cams = tq.Cameras(self.cards, lambda: self.xml)
+        self.cams = tq.Cameras(self.cards, lambda: self.xml, {'wlan0': 5, 'wlan1': 2.4}.get)
 
     def test_the_box_hotspot_goes_first(self):
         r = self.cams.read(100)
-        self.assertEqual(r['redes'], [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True},
-                                      {'ssid': 'Casa: 5G ñ', 'ip': '192.168.1.114', 'propio': False}])
+        self.assertEqual(r['redes'], [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True, 'ghz': 2.4},
+                                      {'ssid': 'Casa: 5G ñ', 'ip': '192.168.1.114', 'propio': False, 'ghz': 5}])
+        self.assertIsNone(tq.band('no-existe'))
         self.assertEqual((r['puerto'], r['ruta'], r['kbps']), (1935, 'publish/live', 0))
         asked = len(self.asked)
         self.cams.read(110)
