@@ -2537,7 +2537,7 @@ class Inset:
         self.state.update(m)
         if m.get('error'):
             return self.fail(m['error'])
-        if m.get('listo') and not self.awake:
+        if not self.awake:          # lo primero que dice, lo dice cuando ya cargó (también el de la versión anterior)
             self.awake = True
             self.beat = self.since = self.waiting = now
         if 'fps' not in m:
