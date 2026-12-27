@@ -6,13 +6,17 @@ set -eu
 bin=/usr/local/bin/tq-link
 unit=/etc/systemd/system/tq-link.service
 mdns=/etc/avahi/services/tq-link.service
+inset=/etc/systemd/system/tq-recuadro.service
+door=/etc/systemd/system/tq-recuadro.socket
 
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
 if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-link 2>/dev/null || true
-  rm -f "$bin" "$unit" "$mdns"
-  rm -rf /var/lib/private/tq-link /var/lib/tq-link
+  systemctl disable --now tq-recuadro.socket 2>/dev/null || true
+  systemctl stop tq-recuadro.service 2>/dev/null || true
+  rm -f "$bin" "$unit" "$mdns" "$inset" "$door"
+  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro
   systemctl daemon-reload
   echo "TQ Link se quitó."
   exit 0
@@ -32,6 +36,10 @@ cat > "$tmp/unit" <<'FIN_DEL_SERVICIO'
 @@SERVICIO@@FIN_DEL_SERVICIO
 cat > "$tmp/mdns" <<'FIN_DEL_ANUNCIO'
 @@ANUNCIO@@FIN_DEL_ANUNCIO
+cat > "$tmp/inset" <<'FIN_DEL_RECUADRO'
+@@RECUADRO@@FIN_DEL_RECUADRO
+cat > "$tmp/door" <<'FIN_DE_LA_ENTRADA'
+@@ENTRADA@@FIN_DE_LA_ENTRADA
 python3 -I -B "$tmp/bin" --version > /dev/null
 
 # No pisar una versión más reciente con un instalador guardado en el teléfono.
@@ -51,8 +59,14 @@ fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
+install -m 644 "$tmp/inset" "$inset"
+install -m 644 "$tmp/door" "$door"
 systemctl daemon-reload
 systemctl enable tq-link 2>/dev/null
+# El recuadro va aparte: si no se puede, lo demás funciona igual.
+systemctl stop tq-recuadro.service 2>/dev/null || true
+systemctl enable tq-recuadro.socket 2>/dev/null || true
+systemctl restart tq-recuadro.socket || echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
 systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then

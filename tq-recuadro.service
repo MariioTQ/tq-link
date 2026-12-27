@@ -1,0 +1,28 @@
+[Unit]
+Description=TQ Link: recuadro
+StartLimitIntervalSec=0
+
+[Service]
+# Solo existe mientras hay recuadro: systemd lo abre cuando TQ Link toca su entrada, y se cierra solo.
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link recuadro
+Environment=GST_REGISTRY=/var/cache/tq-recuadro/piezas
+CacheDirectory=tq-recuadro
+# El chip de video solo lo puede abrir root. Por eso va aparte y encerrado: sin red, sin permisos de más,
+# sin poder escribir en el sistema y sin ver otros aparatos.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/dev
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/mpp_service rw
+DeviceAllow=/dev/rga rw
+DeviceAllow=char-dma_heap rw
+DeviceAllow=char-drm rw
+MemoryMax=700M
+TasksMax=200
+TimeoutStopSec=2
+Nice=-5

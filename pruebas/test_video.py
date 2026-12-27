@@ -46,6 +46,50 @@ class Pipe:
     abort = close
 
 
+class FakeMixer:
+    """Hace lo que el mezclador de verdad: abre cada cámara en un ratito y regresa 30 cuadros por segundo, D ms después."""
+    D = 250
+
+    def __init__(self, rig, fps=30, late=40):
+        self.rig, self.fps, self.late, self.transport = rig, fps, late, Pipe()
+        self.on, self.stuck, self.gens, self.fed, self.laid = True, False, {}, {}, None
+        self.n = self.sent = 0
+        self.began = self.told = rig.now
+
+    def send(self, kind, slot, at, body):
+        if kind == b'C':
+            self.gens[slot], self.fed[slot] = [int(at), float('inf')], None
+        elif kind == b'V':
+            if self.fed[slot] is None:
+                assert body[0] >> 4 == 1, 'cada cámara empieza en un cuadro completo'
+                self.gens[slot][1] = self.rig.now + 60
+            self.fed[slot] = at
+        else:
+            m = json.loads(body)
+            if 'lienzo' in m:
+                self.size, self.D, self.light = m['lienzo'], m['latencia'], m['ligero']
+            else:
+                self.laid = m
+
+    def close(self):
+        self.on = False
+
+    def step(self):
+        now, inset = self.rig.now, self.rig.s.inset
+        if not self.on or self.stuck:
+            return
+        while self.on and self.laid and self.began + self.D + self.n * 1000 / self.fps <= now:
+            if self.n == 0:
+                inset.hear(b'C', 0, AVC[5:])
+            key = self.n % 30 == 0
+            inset.hear(b'V' if key else b'v', self.began + self.n * 1000 / self.fps, struct.pack('!IB', self.n, 100 + self.laid['main'] * 10 + self.laid['inset'] + 1))
+            self.n += 1
+        if self.on and now - self.told >= 1000:
+            m = {'listos': [g for g, t in self.gens.values() if t <= now], 'atraso': self.late, 'fps': self.n - self.sent}
+            self.told, self.sent = now, self.n
+            inset.hear(b'J', 0, json.dumps(m).encode())
+
+
 def blob(dice, n):
     return bytes(dice.getrandbits(8) for _ in range(n))
 
@@ -58,6 +102,7 @@ class Rig:
         tq.log = lambda *a: None
         self.s = tq.Studio()
         self.s.order({'token': 'k7m2p', **order})
+        self.mixers, self.kind = [], {}    # los mezcladores que se han abierto, y cómo sale el siguiente
 
     def cam(self, key, audio=True, gop=30, speed=1.0, lag=0, avc=AVC):
         link = tq.Incoming(self.s)
@@ -91,8 +136,14 @@ class Rig:
             while c.audio and c.a * 64 / 3 <= t:
                 self.put(c, 8, int(c.a * 64 / 3), b'\xaf\x01' + struct.pack('!I', c.a))
                 c.a += 1
-        if int(self.now) % 100 == 0 and self.s.tick():
-            self.belabox()
+        if int(self.now) % 100 == 0:
+            if self.s.tick():
+                self.belabox()
+            if self.s.inset.tick(self.now):
+                self.mixers.append(FakeMixer(self, **self.kind))
+                self.s.inset.start(self.mixers[-1])
+        if self.mixers:
+            self.mixers[-1].step()
 
     def belabox(self):
         """Contesta como el servidor de BELABOX: acepta la señal."""
@@ -554,12 +605,228 @@ class AirWithBuffer(Air):
         self.addCleanup(setattr, tq.Studio, '__init__', start)
 
 
+class Insets(unittest.TestCase):
+    """El recuadro, con un mezclador de mentiras."""
+    def on(self, cams=(A, B), k=B, **kw):
+        r = Rig(aire=A, tipos={x: 'fly' if x == DRON else 'dji' for x in (A, B, DRON)}, registrada=True, **kw)
+        for c in cams:
+            r.cam(c, gop=60, audio=c != DRON)
+        r.run(3)
+        self.assertEqual((r.air(), r.mixers), (A, []))    # apagado no abre nada
+        self.assertIsNone(r.s.cameras[A].gop)
+        r.s.order({'recuadro': {'on': True, 'k': k}})
+        r.run(4)
+        self.assertEqual(self.state(r), 'va')
+        self.assertEqual(self.who(r), (A, k))
+        return r
+
+    state = staticmethod(lambda r: r.s.report()['recuadro']['estado'])
+
+    @staticmethod
+    def who(r):
+        """(la grande, la chica) del último cuadro que salió."""
+        last = next(b for _, k, _, b in reversed(r.out) if k == 9 and b[1] == 1)[9:10][0]
+        slots = {x.i: key for key, x in r.s.inset.slots.items()}
+        if last < 100:
+            return next(k for k, c in r.cams.items() if c.id == last), None
+        return slots[(last - 100) // 10], slots.get((last - 100) % 10 - 1)
+
+    def smooth(self, r, since=0, most=140, still=900, hush=60):
+        """Lo que recibe BELABOX nunca se corta ni se regresa, y al cambiar de origen siempre empieza en un cuadro completo."""
+        self.assertEqual(r.closed, 0)
+        # Los primeros 3 s son el arranque: la cámara todavía va a su primer cuadro completo.
+        out = [x for x in r.out[since:] if x[0] > 1e6 + 3000]
+        v = [(t, ts, b) for t, k, ts, b in out if k == 9 and b[1] == 1]
+        self.assertFalse([(a[0], b[1] - a[1]) for a, b in zip(v, v[1:]) if not 0 < b[1] - a[1] <= most])
+        self.assertFalse([b[0] - a[0] for a, b in zip(v, v[1:]) if b[0] - a[0] > still])
+        mixed = [b[9] >= 100 for _, _, b in v]
+        self.assertFalse([i for i in range(1, len(v)) if mixed[i] != mixed[i - 1] and v[i][2][0] != 0x17])
+        a = [ts for _, k, ts, b in out if k == 8 and b[1] == 1]
+        self.assertLess(max(y - x for x, y in zip(a, a[1:])), hush)
+
+    def test_on_swap_and_off(self):
+        r = self.on()
+        for key, small in ((B, A), (A, B)):
+            r.s.order({'aire': key})                       # tocar la chica: se intercambian, sin esperar un cuadro completo
+            r.run(0.15)
+            self.assertEqual(r.air(), key)
+            r.run(0.5)
+            self.assertEqual((self.who(r), r.s.report()['recuadro']['k']), ((key, small), small))
+        r.s.order({'recuadro': {'tam': 50, 'esq': 'bi'}})
+        r.run(1)
+        self.assertEqual((r.mixers[0].laid['tam'], r.mixers[0].laid['esq'], len(r.mixers)), (50, 'bi', 1))
+        r.s.order({'recuadro': {'on': False}})
+        r.run(0.1)
+        self.assertEqual((self.who(r), self.state(r), r.mixers[0].on), ((A, None), 'apagado', False))
+        r.run(3)
+        self.assertIsNone(r.s.cameras[A].gop)
+        self.smooth(r)
+
+    def test_the_small_one_drops_and_returns(self):
+        r = self.on()
+        r.cams[B].on = False
+        r.run(2)
+        self.assertEqual((self.who(r), self.state(r)), ((A, None), 'espera'))
+        r.cams[B].on = True
+        r.run(4)
+        self.assertEqual((self.who(r), len(r.mixers)), ((A, B), 1))
+        r.cams[B].on = False
+        r.run(13)
+        self.assertEqual((self.who(r), r.mixers[0].on), ((A, None), False))    # mucho rato sin ella: descansa el mezclador
+        self.assertFalse(r.s.inset.live)
+        r.cams[B].on = True
+        r.run(6)
+        self.assertEqual((self.who(r), len(r.mixers)), ((A, B), 2))
+        self.smooth(r)
+
+    def test_the_big_one_drops(self):
+        r = self.on()
+        r.cams[A].on = False
+        r.run(3)
+        self.assertEqual((self.who(r), r.air()), ((B, None), B))
+        r.cams[A].on = True
+        r.run(9)
+        self.assertEqual((self.who(r), r.s.report()['recuadro']['k']), ((A, B), B))
+        self.smooth(r, hush=300)    # la que se cortó también llevaba la voz: igual que sin recuadro
+        # Sin respaldo, la chica no se pasa a la grande por su cuenta, y a los 20 s sale tu pantalla de espera.
+        r = self.on(respaldo=False)
+        r.cams[A].on = False
+        r.run(10)
+        self.assertEqual((self.who(r), r.s.report()['salida'], r.closed), ((A, B), 'fija', 0))
+        r.run(12)
+        self.assertEqual((r.closed, r.mixers[-1].on), (1, False))
+
+    def test_turning_off_the_big_one(self):
+        r = self.on((A, B, DRON))
+        r.s.order({'apagadas': [A]})
+        r.run(0.5)
+        self.assertEqual((self.who(r), r.air()), ((B, None), B))
+        r.s.order({'apagadas': []})
+        r.cam(A, gop=60)
+        r.run(5)
+        self.assertEqual(self.who(r), (B, A))              # vuelve en el lugar de la que ahora va en grande
+        self.smooth(r)
+        r = self.on(respaldo=False)
+        r.s.order({'apagadas': [A]})
+        r.run(0.5)
+        self.assertEqual((r.closed, r.air()), (1, None))   # sin respaldo no entra nadie que no pediste
+
+    def test_a_third_one_goes_big(self):
+        r = self.on((A, B, DRON))
+        r.s.order({'aire': DRON})
+        r.run(0.4)
+        self.assertEqual(self.who(r), (DRON, B))
+        r.s.order({'recuadro': {'k': A}, 'aire': B})
+        r.run(0.4)
+        self.assertEqual(self.who(r), (B, A))
+        self.smooth(r)
+
+    def test_the_mixer_fails(self):
+        for how in ('gone', 'stuck', 'slow', 'error'):
+            r = self.on()
+            m, start = r.mixers[-1], len(r.out)
+            if how == 'gone':
+                r.s.inset.fail('se cerró')
+            elif how == 'stuck':
+                m.stuck = True
+            elif how == 'slow':
+                m.began, m.n, m.sent, m.fps = r.now - m.D, 0, 0, 12
+            else:
+                r.s.inset.hear(b'J', 0, b'{"error": "algo"}')
+            r.run({'gone': 0.1, 'error': 0.1, 'stuck': 1.2, 'slow': 5}[how])
+            self.assertEqual((self.who(r), r.s.inset.live, m.on), ((A, None), False, False), how)
+            self.assertEqual(self.state(r), 'falla')
+            self.assertTrue(r.s.report()['recuadro']['mal'])
+            r.run(8)
+            self.assertEqual((self.who(r), self.state(r), len(r.mixers)), ((A, B), 'va', 2), how)   # se vuelve a armar solo
+            self.assertEqual(r.mixers[-1].light, how == 'slow')    # y si no alcanzó, de la manera ligera
+            self.smooth(r, start)
+
+    def test_one_that_never_works_is_left_alone(self):
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
+        r.kind = {'fps': 10}
+        for c in (A, B):
+            r.cam(c)
+        r.run(300)
+        self.assertLess(len(r.mixers), 8)
+        self.assertEqual((self.who(r), self.state(r), r.s.report()['recuadro']['mal']), ((A, None), 'falla', 'no alcanza'))
+        self.smooth(r)
+        self.assertEqual([m.light for m in r.mixers], [False] + [True] * (len(r.mixers) - 1))
+        r.kind = {}
+        r.s.order({'recuadro': {'on': False}})             # apagar y prender: vuelve a probar completo
+        r.run(1)
+        r.s.order({'recuadro': {'on': True}})
+        r.run(5)
+        self.assertEqual((self.who(r), self.state(r), r.mixers[-1].light), ((A, B), 'va', False))
+
+    def test_a_slow_decoder_gets_more_time(self):
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
+        r.kind = {'late': 320}
+        for c in (A, B):
+            r.cam(c)
+        r.run(20)
+        self.assertEqual((self.who(r), r.mixers[-1].D, len(r.mixers), r.s.inset.fails), ((A, B), 470, 2, 0))
+        self.smooth(r, most=600)
+
+    def test_hours(self):
+        """Una hora con cortes y cambios al azar: nunca se cierra la salida ni se queda en la imagen equivocada."""
+        dice, r = random.Random(5), self.on((A, B, DRON))
+        for _ in range(300):
+            what = dice.randrange(7)
+            if what < 3:
+                r.s.order({'aire': dice.choice((A, B, DRON))})
+            elif what == 3:
+                key = dice.choice((A, B, DRON))
+                r.cams[key].on = False
+                r.run(dice.uniform(0.2, 4))
+                r.cams[key].on = True
+            elif what == 4:
+                r.s.order({'recuadro': {'on': dice.random() < 0.7}})
+            elif what == 5 and r.s.inset.link:
+                r.s.inset.fail('de prueba')
+            else:
+                r.s.order({'recuadro': {'tam': dice.randint(15, 100), 'k': dice.choice((A, B, DRON))}})
+            r.run(dice.uniform(1, 12))
+        r.s.order({'aire': A, 'recuadro': {'on': True, 'k': B}})
+        r.run(75)
+        self.assertEqual((self.who(r), r.closed), ((A, B), 0))
+        self.smooth(r, most=5000, still=5000, hush=300)    # con el recuadro apagado, una cámara que se corta tarda en relevarse
+
+    def test_place_and_shape(self):
+        # Las mismas cuentas de TQ Live (PlanoPip): 30 % arriba a la derecha.
+        look = {**tq.Inset.START, 'forma': 'original'}
+        self.assertEqual(tq.place(look), (67.5, 40 / 9, 30, 30))
+        x, y, w, h = tq.place({**look, 'forma': 'circulo', 'esq': 'bi', 'tam': 40})
+        self.assertAlmostEqual(x + (40 - 22.5) / 2, 2.5)
+        self.assertAlmostEqual(y, 100 - 40 - 40 / 9)
+        self.assertEqual(tq.place({**look, 'esq': None, 'x': 500, 'y': 1000})[:2], (35, 70))
+        for shape in ('original', 'cuadrado', 'circulo'):
+            for rounded in (False, True):
+                rows = tq.outline(shape, rounded)
+                self.assertEqual((len(rows), {len(x) for x in rows}, rows[270][480]), (540, {960}, 255))
+                self.assertEqual(rows, rows[::-1])
+                self.assertEqual(rows[0][0], 255 if shape == 'original' and not rounded else 0)
+                ring = tq.frame_of(shape, rounded)
+                self.assertEqual((len(ring), ring[4 * (270 * 960 + 480)], ring[4 * (2 * 960 + 480)]), (4 * 960 * 540, 0, 255))
+
+    def test_what_the_phone_says(self):
+        with tempfile.TemporaryDirectory() as folder:
+            video = tq.Video(folder)
+            key = video.saved['token'] + '-d0a1b2c'
+            video.ask('x', {'recuadro': {'on': True, 'k': key, 'tam': 7, 'esq': None, 'x': 120, 'y': 5000, 'forma': 'estrella', 'borde': 'si', 'otra': 1}})
+            again = tq.Video(folder).setup()['recuadro']
+            self.assertEqual(again, {**tq.Inset.START, 'on': True, 'k': key, 'tam': 15, 'esq': None, 'x': 120})
+            video.ask('x', {'recuadro': {'k': 'otra-llave'}})
+            self.assertIsNone(tq.Video(folder).setup()['recuadro']['k'])
+
+
 class Telling(unittest.TestCase):
     def test_says_it_when_the_picture_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             video, told = tq.Video(folder), []
             video.told = lambda: told.append(video.state['aire'])
-            now = {'aire': None, 'elegida': None, 'voz': None, 'respaldo': True, 'salida': 'espera', 'rechazo': False, 'entradas': []}
+            now = {'aire': None, 'elegida': None, 'voz': None, 'respaldo': True, 'salida': 'espera', 'rechazo': False, 'entradas': [],
+                   'recuadro': {'k': None, 'estado': 'apagado'}}
             for change in ({}, {}, {'aire': 'a', 'salida': 'va'}, {'aire': 'a', 'salida': 'va'}, {'aire': 'b', 'salida': 'va'},
                            {'aire': 'b', 'salida': 'va', 'orden': True}, {'salida': 'fija'}):
                 video.hear({**now, **change})

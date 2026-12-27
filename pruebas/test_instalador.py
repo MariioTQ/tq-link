@@ -59,7 +59,8 @@ class Installer(unittest.TestCase):
 
     def files(self):
         return [os.path.join(self.dir, *p.split('/')) for p in
-                ('usr/local/bin/tq-link', 'etc/systemd/system/tq-link.service', 'etc/avahi/services/tq-link.service')]
+                ('usr/local/bin/tq-link', 'etc/systemd/system/tq-link.service', 'etc/avahi/services/tq-link.service',
+                 'etc/systemd/system/tq-recuadro.service', 'etc/systemd/system/tq-recuadro.socket')]
 
     def test_install_update_remove(self):
         for _ in range(2):
@@ -67,10 +68,10 @@ class Installer(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn('listo', out)
             self.assertIn('Ya recibe varias', out)
-            for f, name in zip(self.files(), ('tq-link.py', 'tq-link.service', 'tq-link.avahi')):
+            for f, name in zip(self.files(), ('tq-link.py', 'tq-link.service', 'tq-link.avahi', 'tq-recuadro.service', 'tq-recuadro.socket')):
                 self.assertEqual(read(f), read(ROOT, name).replace(b'\r\n', b'\n'))
         self.assertTrue(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))   # actualizar no olvida teléfonos
-        self.assertIn(b'enable tq-link\nrestart tq-link', read(self.dir, 'log'))
+        self.assertIn(b'enable tq-link\nstop tq-recuadro.service\nenable tq-recuadro.socket\nrestart tq-recuadro.socket\nrestart tq-link\n', read(self.dir, 'log'))
         code, out = self.sh('quitar')
         self.assertEqual(code, 0, out)
         self.assertFalse(any(map(os.path.exists, self.files())))

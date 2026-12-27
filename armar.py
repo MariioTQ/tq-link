@@ -11,7 +11,8 @@ def text(name):
 
 out = text('instalador.sh')
 for mark, name, end in (('@@PROGRAMA@@', 'tq-link.py', 'FIN_DEL_PROGRAMA'), ('@@SERVICIO@@', 'tq-link.service', 'FIN_DEL_SERVICIO'),
-                        ('@@ANUNCIO@@', 'tq-link.avahi', 'FIN_DEL_ANUNCIO')):
+                        ('@@ANUNCIO@@', 'tq-link.avahi', 'FIN_DEL_ANUNCIO'), ('@@RECUADRO@@', 'tq-recuadro.service', 'FIN_DEL_RECUADRO'),
+                        ('@@ENTRADA@@', 'tq-recuadro.socket', 'FIN_DE_LA_ENTRADA')):
     body = text(name)
     assert body.endswith('\n') and end not in body and '@@' not in body and out.count(mark) == 1, name
     out = out.replace(mark, body)

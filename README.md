@@ -52,6 +52,24 @@ En **Ajustes** de cada cámara eliges:
 
 Apagar una entrada la desconecta en cuanto la Box recibe la orden. Si el teléfono pierde la conexión, detén también el envío en el dispositivo y revisa la salida en OBS. Para el dron o una voz fija conviene empezar con el mismo búfer en todas y comprobar la sincronía con una palmada.
 
+## Recuadro (una cámara sobre otra)
+
+Con dos cámaras conectadas, en Inicio prende **Recuadro**: una va en grande y la otra en chiquito. Con **Acomodar recuadro** lo arrastras, cambias su tamaño, su forma y su borde. Todo se ve al momento, sin reiniciar la transmisión. El botón grande de arriba intercambia la grande y la chica; el micrófono que fijaste no cambia.
+
+Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuida tu transmisión:
+
+- Las imágenes se juntan en un programa aparte (`tq-recuadro`), que solo existe mientras hay recuadro. No cambia el codificador ni los archivos de BELABOX.
+- Mientras se prepara sigue la cámara directa. Entra solo cuando ya va pareja.
+- Si ese programa truena, se traba o no alcanza a 30 cuadros por segundo, en menos de un segundo regresa la cámara directa y lo intenta otra vez solo. Si no alcanzó, lo intenta de una manera más ligera, sin esquinas redondas.
+- Si se corta la chica, el recuadro se quita y regresa solo. Si se corta la grande, entra la chica en grande.
+- Mientras está puesto, el video sale unas décimas de segundo más tarde; la voz se retrasa igual.
+
+Para abrir el chip de video, ese programa corre como root, pero encerrado: sin red, sin permisos especiales, sin poder escribir en el sistema y sin ver otros aparatos. No se cambia ningún permiso de BELABOX. Para ver qué dice:
+
+    sudo journalctl -u tq-recuadro -n 30 --no-pager
+
+## Más sobre las cámaras
+
 Las cámaras entran por el puerto 1937 con una llave propia de tu Box: otro equipo del mismo WiFi no puede meterse sin ella. TQ Link junta todo en una sola señal continua y se la pasa a BELABOX por su RTMP de siempre (puerto 1935). Si ya mandas otra cosa directo a ese puerto, TQ Link no se la quita: te avisa.
 
 La Box le dice a la app el nombre de su WiFi, su dirección y cuánto video le llega. Nunca lee ni manda la clave del WiFi.
@@ -79,5 +97,5 @@ El estado queda en `/run/tq-link/estado.json`.
 ## Archivos
 
 - `install.sh`: lo único que va a la Box. Se genera con `python3 armar.py`; no se edita a mano.
-- `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `instalador.sh`: las partes.
+- `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `tq-recuadro.service`, `tq-recuadro.socket`, `instalador.sh`: las partes.
 - `pruebas/`: `test_tq_link.py`, `test_video.py` y `test_instalador.py`.
