@@ -815,6 +815,71 @@ class Insets(unittest.TestCase):
         r.run(.05)
         self.assertEqual((r.air(), self.state(r)), (B, 'va'))
 
+    def test_backup_stays_after_a_pause_between_health_checks(self):
+        # Misma conexión y mismo reloj. Dejan de llegar 50 imágenes, sin
+        # ráfaga que las reponga. El hueco sale cuatro segundos después.
+        for manual in (True, False):
+            r = Rig(aire=A, buferes={A: 4000, B: 2000}, recuadro={'on': True, 'k': B})
+            c = r.cam(A)
+            r.cam(B)
+            r.run(12)
+            self.assertEqual(self.state(r), 'va')
+            c.on = False
+            r.run(1.67)
+            c.n += 50
+            c.a += 78
+            c.on = True
+            r.run(1)
+            a = next(e for e in r.s.report()['entradas'] if e['k'] == A)
+            self.assertGreater(a['pausaEntradaMs'], 1600)
+            self.assertEqual((a['cortes'], a['tarde'], a['pausaBuferMs']), (0, 0, 0))
+            r.run(3.2)
+            self.assertEqual(r.air(), B)
+            a = next(e for e in r.s.report()['entradas'] if e['k'] == A)
+            self.assertGreater(a['pausaBuferMs'], 1600)
+            if manual:
+                r.s.order({'aire': A})
+                r.run(.2)
+            else:
+                r.run(4)
+                self.assertEqual(r.air(), B)
+                r.run(2)
+            self.assertEqual((r.air(), r.closed), (A, 0))
+
+    def test_stall_can_be_absorbed_by_buffer(self):
+        r = self.on(buferes={A: 2000, B: 2000})
+        r.cams[B].held = True
+        r.run(.8)
+        r.cams[B].held = False
+        r.run(3)
+        b = next(e for e in r.s.report()['entradas'] if e['k'] == B)
+        self.assertGreaterEqual(b['pausaEntradaMs'], 800)
+        self.assertEqual((b['pausaBuferMs'], b['cortes']), (0, 0))
+        r.run(8)
+        self.assertEqual(next(e for e in r.s.report()['entradas'] if e['k'] == B)['pausaEntradaMs'], 0)
+
+    def test_only_encoded_images_count_and_a_hidden_inset_does_not_freeze(self):
+        m = tq.Mixer(None)
+        for at in range(0, 1601, 40):
+            m.progress((1, 0), (2, at), at)
+        self.assertEqual((m.fresh, m.small), (1, 41))
+        self.assertEqual((m.big_gaps.peak(1600), m.small_gaps.peak(1600)), (1600, 0))
+        m.progress((2, 1600), None, 1640)
+        m.progress((2, 3000), (1, 3000), 3000)
+        self.assertEqual((m.big_gaps.peak(3000), m.small_gaps.peak(3000)), (1640, 0))
+        m.progress((2, 3500), (1, 3000), 3500)
+        self.assertEqual(m.small_gaps.peak(3500), 500)
+        m.progress((2, 3600), (1, 3600), 3600)
+        self.assertEqual(m.small_gaps.peak(3700), 600)
+
+    def test_mixer_sample_is_not_renewed_by_switch_notifications(self):
+        r = self.on()
+        i = r.s.inset
+        i.news(dict(fps=30, atraso=35, pausaGrandeMs=1680, pausaChicaMs=0), r.now)
+        i.news(dict(grande=i.slots[A].gen, pintado=i.slots[B].gen), r.now + 300)
+        m = r.s.report()['recuadro']
+        self.assertEqual((m['muestraPip'], m['pausaGrandeMs'], m['pausaChicaMs']), (r.now, 1680, 0))
+
     def test_repeating_previous_view_falls_back_to_new_direct_source(self):
         r = self.on()
         i = r.s.inset

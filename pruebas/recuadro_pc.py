@@ -17,6 +17,43 @@ from test_video import tq
 FF = ['ffmpeg', '-nostdin', '-loglevel', 'error']
 
 
+def raw_picture():
+    """El chip suele dar NV12 con líneas extra al final. Comprobar la reducción,
+    el color, el recorte y los bordes usando el mismo conversor que en la Box."""
+    m = tq.Mixer(None)
+    g = m.gst = tq.Gst()
+
+    class Sample:
+        def image(self):
+            src = tq.Image(g, 'NV12', 1920, 1080)
+            src.offsets[1] = 1920 * 1088
+            return src
+
+    shot = Sample()
+    shot.buffer = g.buffer((bytes([48]) * 320 + bytes([160]) * 1280 + bytes([220]) * 320) * 1088
+                           + bytes([85, 170]) * 960 * 544)
+    kit = {}
+    try:
+        for form, w, h in [('original', 576, 324), ('circulo', 346, 346), ('cuadrado', 324, 324),
+                           ('original', 866, 486), ('original', 1920, 1080)]:
+            shape = (form, True, False, w, h)
+            pic = m.shrink(m.eyes[0], shot, shape, kit)
+            def point(x, y):
+                i = (y * w + x) * 4
+                return list(pic.room[i:i + 4])
+            assert point(w // 2, h // 2) == [255, 160, 85, 170], (shape, point(w // 2, h // 2))
+            assert point(0, 0)[0] == 0
+            edge = [point(x, h // 2)[1] for x in (w // 10, 9 * w // 10)]
+            assert edge == ([48, 220] if form == 'original' else [160, 160]), (shape, edge)
+            assert (kit['mid'] is not None) == (w < 1920)
+    finally:
+        g.g.gst_mini_object_unref(shot.buffer)
+        for mine in m.tools.values():
+            for tool in mine.values():
+                g.v.gst_video_converter_free(tool)
+    print('NV12 OK, color, recorte, esquinas y cambios de tamaño')
+
+
 def source(color, size):
     """Extrae la configuración AVC y los cuadros de una señal RTMP de un solo color."""
     video = subprocess.check_output(FF + ['-f', 'lavfi', '-i', 'color=%s:s=%s:r=30' % (color, size),
@@ -128,6 +165,8 @@ async def trial(mode, cameras):
         minimum = 14 if int(os.environ.get('TQ_TEST_ACHICA_MS', 0)) == 55 else 24
         if not any(m['nuevos'] < 6 and m['pequena'] >= minimum and m['sale'] >= 23 for m in samples):
             raise AssertionError('La pausa de la grande detuvo la salida o el recuadro: %r' % samples)
+        assert max(m['pausaGrandeMs'] for m in samples) >= 1500, samples
+        assert max(m['pausaChicaMs'] for m in samples) == 0, samples
         return examples
 
     try:
@@ -147,6 +186,7 @@ if __name__ == '__main__':
     if len(sys.argv) == 2:
         LimitedMixer(socket.socket(fileno=int(sys.argv[1]))).run()
     else:
+        raw_picture()
         signals = source('red', '1920x1080'), source('blue', '1280x720')
         for way in tq.Inset.WAYS:
             asyncio.run(trial(way, signals))

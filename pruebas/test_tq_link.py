@@ -368,6 +368,20 @@ class Cams(unittest.TestCase):
             self.assertEqual([tq.air(x, f.name) for x in ('wlan0', 'ap0', 'usb1', 'rara')],
                              [{'dbm': -56, 'ahorro': saves}, {'ahorro': saves}, {'dbm': -59, 'ahorro': saves}, {'ahorro': saves}])
 
+    def test_wifi_measurements_without_a_destination(self):
+        def denied(*args):
+            raise PermissionError()
+        with tempfile.NamedTemporaryFile('w') as f:
+            f.write('wlan0: 0000 54. -56. -256 0 0\n')
+            f.flush()
+            cams = tq.Cameras(denied, band=lambda dev: 5, air=lambda dev: {'dbm': -56})
+            read = cams.signals
+            cams.signals = lambda: read(f.name)
+            self.assertEqual(cams.read(1, False), {'redes': [], 'radios': [{'ghz': 5, 'dbm': -56}]})
+            cams.nmcli = self.cards
+            self.assertFalse(cams.read(20, False)['radios'])
+            self.assertEqual(len(cams.nets), 2)
+
     def test_video(self):
         def at(now, *a, **kw):
             self.xml = rtmp(*a, **kw)

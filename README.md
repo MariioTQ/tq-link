@@ -4,7 +4,7 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para esta versión de prueba **1.5.8**, abre **Ajustes → Actualizar Belabox a 1.5.8 → Copiar comando** en TQ Link 0.6.156. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
+Para esta versión de prueba **1.5.9**, abre **Ajustes → Actualizar Belabox a 1.5.9 → Copiar comando** en TQ Link 0.6.157. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
 
 Si trabajas desde esta rama, también puedes copiar su `install.sh` a la Box y ejecutar `sudo sh install.sh`. La versión de `main` es anterior y carece del recuadro.
 
@@ -60,7 +60,7 @@ Con dos cámaras conectadas, en Inicio prende **Recuadro**: una va en grande y l
 Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuida tu transmisión:
 
 - Las imágenes se juntan en un programa aparte (`tq-recuadro`), que solo existe mientras hay recuadro. No cambia el codificador ni los archivos de BELABOX.
-- El video espera el búfer elegido antes de entrar al mezclador. Cada cuadro se copia en cuanto sale del chip y se muestra una vez, a su hora: la grande y la chica van las dos hasta a 30 cuadros por segundo, aunque el WiFi los entregue a brincos. La reducción de la imagen pequeña ya no se paga dos veces. Si se pierde ritmo en la salida durante dos segundos, se da prioridad a la grande. Tras cuatro segundos fluidos el recuadro vuelve a intentar la velocidad completa. Si se pausa la grande, la chica sigue moviéndose.
+- El video espera el búfer elegido antes de entrar al mezclador. Cada cuadro se copia en cuanto sale del chip y se muestra una vez, a su hora: la grande y la chica van las dos hasta a 30 cuadros por segundo, aunque el WiFi los entregue a brincos. Para los recuadros pequeños, se reduce primero en el formato original de la cámara y se añade transparencia al final. Si el formato o el conversor no lo permiten, se usa la conversión anterior. Si se pierde ritmo en la salida durante dos segundos, se da prioridad a la grande. Tras cuatro segundos fluidos el recuadro vuelve a intentar la velocidad completa. Si se pausa la grande, la chica sigue moviéndose.
 - Primero se prueba `copia` con un lienzo de 720p o 1080p según la cámara principal al abrir. El modo alternativo `chip` pide la reducción al chip y usa un lienzo de 720p. Ambos usan un decodificador por cámara. La tercera sigue llegando comprimida y se prepara al elegirla.
 - Mientras se prepara, sigue la cámara directa. Se comprueban la salida, las imágenes nuevas y el dibujo de la segunda cámara antes de entrar con un cuadro completo. Si se atasca la mezcla, vuelve la cámara directa.
 - Si falta la imagen pequeña, se oculta y vuelve al recuperarse. Si se corta la principal y está activo el respaldo, puede entrar otra cámara. Sin señal de ninguna cámara, a los 20 segundos se da paso a la pantalla de espera.
@@ -71,6 +71,14 @@ Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuid
 En la app abre **Inicio → Acomodar recuadro → Copiar diagnóstico del recuadro**. El informe indica si cada conexión de video sigue abierta, cuánto tiempo ha pasado desde el último cuadro y el último motivo de corte registrado. Una desconexión por sí sola no identifica su causa. La medición de retraso de entrada en la tarjeta de cada cámara es el peor valor reciente, no necesariamente el retraso actual.
 
 **Registro del PiP** en Inicio o Ajustes conserva en el teléfono hasta 15 minutos de mediciones. Toca **Marcar este momento** al notar un tirón y guarda el archivo unos segundos después. El archivo incluye la entrada al mezclador, las imágenes leídas de la pequeña, cuánto tarda en reducirlas y si se está dando prioridad a la grande. No guarda video ni datos de acceso. Las mediciones se pierden si Android cierra el proceso.
+
+La versión 1.5.9 permite distinguir tres momentos de una pausa de al menos medio segundo.
+
+- **Al recibir** mide cuánto pasó entre imágenes de la cámara al llegar a la Box. Si la conexión sigue abierta el contador de cortes puede quedar en cero.
+- **Tras el búfer** mide cuánto pasó entre imágenes al terminar la espera que elegiste. El búfer puede cubrir una entrega a saltos. Si la cámara omitió imágenes, esperar más no las recupera. Cambiar el búfer también puede causar una pausa.
+- **Grande y chica** miden cuánto pasó sin una imagen nueva de cada toma en la salida del mezclador. Una salida de 30 cuadros por segundo puede incluir repeticiones. Estas mediciones incluyen la preparación del recuadro.
+
+La Box guarda el intervalo más largo de los últimos 10 segundos en cada lectura. Un mismo tirón puede aparecer en varias líneas. La app distingue los cambios de cámara de las actualizaciones de fps y cuenta una sola vez cada medición. Una antena sin identificar solo aporta mediciones de señal cuando el sistema las ofrece. Nunca se utiliza para elegir la dirección de las cámaras.
 
 La Box confirma la cámara principal del PiP al enviar el cuadro codificado al receptor local. Si faltan informes de video durante más de 3,5 segundos, la app avisa que faltan mediciones. Un silencio del control no demuestra que el directo esté detenido.
 
@@ -102,7 +110,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Al actualizar se guarda completa la versión que tenías. Si la nueva te falla, regresa a ella con el mismo archivo, sin internet y con tus ajustes:
 
-    sudo sh tq-link-1.5.8.sh regresar
+    sudo sh tq-link-1.5.9.sh regresar
 
 Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
 
@@ -110,7 +118,7 @@ Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva,
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.5.8.sh quitar
+    sudo sh tq-link-1.5.9.sh quitar
 
 ## Ver qué hace
 

@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.8'
+VERSION = '1.5.9'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -866,6 +866,17 @@ class Cameras:
     def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air):
         self.nmcli, self.stats, self.band, self.air = nmcli, stats, band, air
         self.next, self.nets, self.before = float('-inf'), [], None
+        self.radios = []
+
+    def signals(self, levels='/proc/net/wireless'):
+        """Sin nombre o dirección en NetworkManager aún puede haber señal en el kernel.
+        Solo para el registro. No añadir redes sin identificar a las opciones de conexión."""
+        try:
+            with open(levels) as f:
+                devices = [line.partition(':')[0].strip() for line in f if ':' in line][:4]
+            return [dict(ghz=self.band(dev), **self.air(dev)) for dev in devices]
+        except (OSError, ValueError, OverflowError):
+            return []
 
     def wifis(self):
         found = []
@@ -901,9 +912,13 @@ class Cameras:
     def read(self, now, video=True):
         if now >= self.next:
             self.next = now + 15
-            self.nets = self.wifis()
+            try:
+                self.nets = self.wifis()
+            except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
+                self.nets = []
+            self.radios = [] if self.nets else self.signals()
         if not video:
-            return {'redes': self.nets}
+            return {'redes': self.nets, 'radios': self.radios}
         return {'redes': self.nets, 'puerto': self.PORT, 'ruta': '%s/%s' % (self.APP, self.NAME), **self.video(now)}
 
 
@@ -1177,6 +1192,25 @@ def ms():
     return time.monotonic() * 1000
 
 
+class Pauses:
+    """Mayor intervalo de al menos medio segundo sin una imagen nueva en los últimos 10 s.
+    Se conserva al reanudarse el video, aunque ocurra entre dos informes del teléfono."""
+    def __init__(self):
+        self.last = None
+        self.recent = collections.deque(maxlen=24)
+
+    def advance(self, now, active=True):
+        if self.last is not None and now - self.last >= 500:
+            self.recent.append((now, now - self.last))
+        self.last = now if active else None
+
+    def peak(self, now):
+        while self.recent and now - self.recent[0][0] >= 10000:
+            self.recent.popleft()
+        age = now - self.last if self.last is not None else 0
+        return round(max(max((n for _, n in self.recent), default=0), age if age >= 500 else 0))
+
+
 class Camera:
     """Lo que llega con una llave: una DJI, el dron, OBS…"""
     def __init__(self, key, kind):
@@ -1197,6 +1231,7 @@ class Camera:
         self.floor, self.worst, self.half = None, [0] * 10, (float('-inf'), 0, float('inf'))
         self.missed = [0] * 10
         self.received = self.keyframe = float('-inf')    # antes de esperar el búfer
+        self.arrivals, self.playback = Pauses(), Pauses()
         self.video = self.sound = self.hold = float('-inf')
         self.line.clear()
         self.queued = 0
@@ -1214,6 +1249,7 @@ class Camera:
         # encabezados con los de la nueva ni vaciar varios segundos de video.
         if self.line[-1][1] != 0:
             self.line.append((self.line[-1][0], 0, b''))
+        self.arrivals = Pauses()
         self.offset = self.lag = self.good = self.floor = None
         self.last, self.least = float('-inf'), float('inf')
         self.since = self.turn = ms()
@@ -1535,7 +1571,7 @@ class Gst:
             f.restype, f.argtypes = back, args
         self.g.gst_init(None, None)
         self.v.gst_video_resampler_method_get_type()
-        self.kinds = {k: self.v.gst_video_format_from_string(k.encode()) for k in ('NV12', 'NV21', 'AYUV')}
+        self.kinds = {k: self.v.gst_video_format_from_string(k.encode()) for k in ('NV12', 'NV21', 'I420', 'AYUV')}
         self.makers = {}
 
     def has(self, name):
@@ -1776,6 +1812,8 @@ class Mixer:
         self.late = self.made = self.fresh = self.asked = self.written = 0
         self.painted, self.sent = None, -1
         self.submitted = collections.deque(maxlen=90)
+        self.big_frame = self.small_frame = None
+        self.big_gaps, self.small_gaps = Pauses(), Pauses()
         self.small = self.incoming_small = 0
         self.protect = False
         self.slow = self.smooth = 0
@@ -2007,12 +2045,12 @@ class Mixer:
 
     def convert(self, image, target, crop=False, fill=True):
         """Copia una imagen en otra, del tamaño y con los colores de la otra. Con varios núcleos a la vez."""
-        key = (image.raw[:8], image.w, image.h, target.raw[:8], target.w, target.h, crop)
+        for a, b in ((8, 12), (40, 56), (64, 72)):      # conservar también en las imágenes intermedias que se reutilizan
+            target.raw[a:b] = image.raw[a:b]
+        key = (image.raw[:12], image.raw[40:56], image.raw[64:72], image.w, image.h, target.raw[:8], target.w, target.h, crop)
         mine = self.tools.setdefault(threading.get_ident(), {})        # cada hilo con los suyos: nadie suelta uno que otro está usando
         tool = mine.pop(key, None)
         if not tool:
-            for a, b in ((8, 12), (40, 56), (64, 72)):      # los mismos colores y la misma velocidad: aquí solo se achica
-                target.raw[a:b] = image.raw[a:b]
             conf = 'GstVideoConverter, GstVideoConverter.threads=(uint)4, GstVideoConverter.resampler-method=(GstVideoResamplerMethod)linear'
             box = '%s-x=(int)%d', '%s-y=(int)%d', '%s-width=(int)%d', '%s-height=(int)%d'
             wide, tall = (min(image.w, round(image.h * target.w / target.h / 2) * 2), image.h) if crop else (image.w, image.h)
@@ -2063,8 +2101,26 @@ class Mixer:
         room = bytearray(4 * w * h)
         small = Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(room)))
         source = shot.image()
+        # En 1080p al 30 % convertir y escalar juntos tardaba ~40 ms en la Box.
+        # Reducir en el formato original permite usar el escalador de planos.
+        # Solo se añade transparencia a los píxeles del tamaño final.
+        key = source.kind, source.w, source.h, w, h, form
+        if kit.get('scale') != key:
+            kit.update(scale=key, mid=None, pixels=None)
+            if source.kind in ('NV12', 'NV21', 'I420') and 2 * w * h <= source.w * source.h:
+                mid = Image(g, source.kind, w, h)
+                kit['pixels'] = bytearray(mid.size)
+                kit['mid'] = mid.at(c.addressof(c.c_char.from_buffer(kit['pixels'])))
         with g.view(shot.buffer, source):
-            self.convert(source, small, crop=form != 'original')
+            if kit['mid'] is not None:
+                try:
+                    self.convert(source, kit['mid'], crop=form != 'original')
+                    self.convert(kit['mid'], small)
+                except RuntimeError:
+                    # Otra versión de GStreamer puede admitir solo la conversión directa.
+                    kit['mid'] = kit['pixels'] = None
+            if kit['mid'] is None:
+                self.convert(source, small, crop=form != 'original')
         room[::4] = kit['mask']
         if border:
             self.blend(small, kit['top'])
@@ -2104,7 +2160,6 @@ class Mixer:
                     if not self.stamp:
                         self.fade = float('-inf') if clock - self.swap < 0.5 else clock
                     self.stamp = small
-                    self.small += 1
                 # Al cambiar de cámara se deja la toma anterior unos cuadros, hasta tener las dos nuevas.
                 # Si la cámara que acaba de perder señal pasa al recuadro, no frenar
                 # la nueva principal un cuarto de segundo esperando a la que se fue.
@@ -2112,7 +2167,6 @@ class Mixer:
                 big = None if hold or not main else main.take('grande', target if self.again else float('inf'), self.STEP)
                 if big:
                     self.clean = big
-                    self.fresh += 1
                     # La hora de salida sigue a la de la cámara, de a poquito para que el ritmo no se note.
                     old = min(max(target - big.at, 0), self.PATIENCE[0] + self.STEP)
                     self.drift += min(max(old - self.drift, -4), 4) if self.again else old - self.drift
@@ -2139,12 +2193,24 @@ class Mixer:
             send = g.g.gst_buffer_copy_region(self.again, 15, 0, 2 ** 64 - 1)
             with self.turn:
                 self.spent['junta'].append(time.perf_counter() - began)
-                self.submitted.append((at, clean.gen, stamp.gen if stamp and clear > 0 else 0))
+                self.submitted.append((at, (clean.gen, clean.at), (stamp.gen, stamp.at) if stamp and clear > 0 else None))
                 self.made += 1
             big = small = clean = stamp = None
             self.out.push(g.stamp(send, int(at * 1e6)))
 
     # --- Lo que sale ---
+
+    def progress(self, main, small, now):
+        """Contar imágenes nuevas en los cuadros codificados, sin retener sus píxeles.
+        Mover el recuadro o repetir la toma anterior no renueva su imagen."""
+        if main != self.big_frame:
+            self.big_frame = main
+            self.fresh += 1
+            self.big_gaps.advance(now)
+        if small != self.small_frame:
+            self.small_frame = small
+            self.small += int(small is not None)
+            self.small_gaps.advance(now, small is not None)
 
     def pull(self):
         """Saca lo ya mezclado."""
@@ -2168,7 +2234,9 @@ class Mixer:
                     continue
                 while len(self.submitted) > 1 and self.submitted[1][0] <= pts + 1 and pts <= self.submitted[-1][0] + 1:
                     self.submitted.popleft()
-                at, main, generation = self.submitted.popleft()
+                at, big, small = self.submitted.popleft()
+                self.progress(big, small, ms())
+                main, generation = big[0], small[0] if small else 0
                 # Confirmar el par que salió del codificador, incluso si se repitió el
                 # cuadro anterior mientras se preparaba el primer cuadro de la nueva toma.
                 changed = self.painted != (main, generation)
@@ -2214,6 +2282,7 @@ class Mixer:
                                  leidos=[round(e.decoded / passed) for e in self.eyes],
                                  calor=heat(), llega=[round(e.late) for e in self.eyes])
                     state.update(entradaChica=round(self.incoming_small / passed, 1), protege=self.protect,
+                                 pausaGrandeMs=self.big_gaps.peak(ms()), pausaChicaMs=self.small_gaps.peak(ms()),
                                  leidosChica=state['leidos'][self.inset] if self.inset >= 0 else None)
                     self.budget(state)
                     self.written = self.fresh = self.small = self.incoming_small = 0
@@ -2610,6 +2679,7 @@ class Inset:
             self.beat = self.since = self.waiting = now
         if 'fps' not in m:
             return
+        self.state['muestraPip'] = int(now)
         if not self.avc:
             return
         # No comparar segundos sueltos: una ráfaga al final de uno sale al principio del siguiente.
@@ -2689,6 +2759,9 @@ class Inset:
         weak = (how == 'prepara' and self.link is not None and len(self.rates) >= 3
                 and max(y for _, _, y in list(self.rates)[-3:]) <= 10)
         return {**self.conf, 'estado': how, 'mal': self.wrong if how == 'falla' else None,
+                'muestraPip': self.state.get('muestraPip') if self.link else None,
+                'pausaGrandeMs': self.state.get('pausaGrandeMs') if self.link else None,
+                'pausaChicaMs': self.state.get('pausaChicaMs') if self.link else None,
                 'entradaChica': self.state.get('entradaChica') if self.link else None,
                 'leidosChica': self.state.get('leidosChica') if self.link else None,
                 'protege': self.state.get('protege') if self.link else None,
@@ -2813,6 +2886,7 @@ class Studio:
         if timed:
             if kind == 9:
                 camera.received = now
+                camera.arrivals.advance(now)
                 if body[0] >> 4 == 1:
                     camera.keyframe = now
             at = camera.clock(ts, now) + camera.wait + camera.extra
@@ -2839,6 +2913,7 @@ class Studio:
     def play(self, camera, kind, at, body):
         if kind == 0:   # aquí termina la parte guardada de la conexión anterior
             self.inset.discontinuity(camera)
+            camera.playback = Pauses()
             camera.avc = camera.aac = camera.still = camera.wrong = camera.gop = None
             camera.video = camera.sound = float('-inf')
             if self.air is camera:
@@ -2954,6 +3029,11 @@ class Studio:
         if not camera.avc:
             return
         key = body[0] >> 4 == 1
+        # La vigilancia solo corre una vez por segundo. Un corte de 1,6 s
+        # puede activar el respaldo y terminar entre dos de esas revisiones.
+        if now - max(camera.video, camera.hold) >= self.FREEZE:
+            camera.good = None
+        camera.playback.advance(now)
         camera.video = now
         camera.count[0] += 1
         if key:
@@ -3290,6 +3370,8 @@ class Studio:
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason,
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
+                              'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,
+                              'pausaBuferMs': c.playback.peak(now) if c.there() else None,
                               'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong} for c in self.cameras.values() if c.link or now - max(c.video, c.since) < 60000][:12]}
 
 
