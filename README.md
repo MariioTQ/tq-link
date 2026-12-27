@@ -75,6 +75,8 @@ En la app abre **Inicio → Acomodar recuadro → Copiar diagnóstico del recuad
 
 Desde la 1.6.0 la Box lleva su propia bitácora: qué cámara entró o se cortó y por qué, cuándo entró o salió el recuadro y cuánto tardaba, y si se reinició de golpe. La guarda aunque ningún teléfono esté viendo y aunque se vaya la luz, y se la cuenta a la app al conectarse. Aparece en **Registro del PiP** y en el diagnóstico. No lleva nombres de teléfonos, direcciones ni llaves.
 
+Mientras transmites, el registro lleva también cuánto sube la Box a internet por cada tipo de red. Si un tirón coincide con una bajada de la subida y las dos imágenes siguen parejas en el mezclador, vino de la conexión y no del recuadro.
+
 La versión 1.5.9 permite distinguir tres momentos de una pausa de al menos medio segundo.
 
 - **Al recibir** mide cuánto pasó entre imágenes de la cámara al llegar a la Box. Si la conexión sigue abierta el contador de cortes puede quedar en cero.

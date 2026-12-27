@@ -798,6 +798,30 @@ class Bitacora(unittest.TestCase):
                     f.write(bad)
                 self.assertEqual(len(tq.Diary(folder).rows), 0, bad)
 
+    def test_upload_reaches_the_phone_without_kick_feed(self):
+        """Lo que sube a internet se mide aunque nunca hayas conectado Kick Feed."""
+        class Nets:
+            live, list, next, bad = True, [{'n': 'WiFi', 'ti': 'wifi', 'u': True, 'm': 3.1}, {'n': 'Moto de X', 'ti': 'moblink', 'u': True, 'm': 1.0}], 0, False
+
+            def read(self, now, carried):
+                if self.bad:
+                    raise OSError('sin ip')
+
+        async def body(folder):
+            nets, server = Nets(), tq.Server(folder)
+            server.cameras = {'redes': [], 'puerto': 1935, 'ruta': 'publish/live'}
+            feed = types.SimpleNamespace(load=lambda: None, step=lambda *a: self.fail('sin Kick Feed'), fail=lambda now: None)
+            with unittest.mock.patch.object(tq, 'Nets', lambda: nets), unittest.mock.patch.object(tq, 'log', lambda *a: None):
+                task = asyncio.ensure_future(tq.tell(server, feed))
+                await asyncio.sleep(0.3)
+                self.assertEqual(server.about_cameras()['subida'], [('wifi', 3.1), ('moblink', 1.0)])
+                nets.bad = True
+                await asyncio.sleep(1.1)
+                self.assertNotIn('subida', server.about_cameras())
+                task.cancel()
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
+
     def test_a_full_card_is_not_a_problem(self):
         d = tq.Diary('/no/existe')
         d.add('algo')

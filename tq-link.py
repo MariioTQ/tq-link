@@ -551,6 +551,7 @@ class Server:
         self.eyes = float('-inf')   # hasta cuándo está abierto el panel de Kick Feed
         self.cameras = None   # lo que se le cuenta a la app para prender las DJI (ver Cameras)
         self.diary = None     # lo que ha pasado (ver Diary)
+        self.upload = None    # lo que sube a internet por cada red mientras transmites: [(tipo, Mbps)]
         self.video = None     # el proceso que recibe las cámaras (ver Video)
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
@@ -562,7 +563,7 @@ class Server:
         extra = self.video.message() if self.video else {}
         # Con la entrada propia abierta, no saber a qué WiFi está conectada la Box no impide decir qué cámaras llegan.
         base = {'redes': []} if self.cameras is None and extra else self.cameras
-        return None if base is None or extra is None else {**base, **extra, 'version': VERSION}
+        return None if base is None or extra is None else {**base, **extra, 'version': VERSION, **({'subida': self.upload} if self.upload else {})}
 
     def tell_cameras(self):
         for phone in self.phones.values():
@@ -3997,13 +3998,16 @@ async def tell(server, feed):
     loop, nets = asyncio.get_running_loop(), Nets()
 
     def beat(report, carried, now):
-        if not feed.load():
-            return
         try:
             nets.read(now, carried)
+            # También para el diagnóstico: así se distingue un tirón del recuadro de una bajada de tu internet.
+            server.upload = [(x['ti'], x['m']) for x in nets.list] + [
+                ('telefono', t['mbps']) for t in report['telefonos'] if t['sumando']] if nets.live else None
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
-            nets.next = now + 15
+            nets.next, server.upload = now + 15, None
             log('Redes: %s' % type(e).__name__)
+        if not feed.load():
+            return
         feed.step(summary(report, nets.list, nets.live), now, report['viendo'])
     while True:
         try:
