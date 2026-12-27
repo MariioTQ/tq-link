@@ -451,6 +451,39 @@ class Air(unittest.TestCase):
         self.assertEqual(rig.air(), A)
         self.check(rig)
 
+    def test_slow_but_progressing_dji_stays_connected(self):
+        rig = Rig(aire=A)
+        camera = rig.cam(A)
+        rig.run(3)
+        camera.on = False
+        for n in range(200):
+            # Sólo 5 fps durante 40 s, pero llegan cuadros completos.
+            header = b'\x17' if n % 10 == 0 else b'\x27'
+            rig.put(camera, 9, int(rig.now - camera.t0), header + b'\1\0\0\0' + bytes(50))
+            rig.run(0.2)
+        self.assertFalse(camera.link.transport.closed)
+        self.assertEqual(rig.s.report()['entradas'][0]['cortes'], 0)
+
+    def test_reconnect_grace_and_last_disconnect(self):
+        rig = Rig(aire=A)
+        camera = rig.cam(A)
+        rig.run(3)
+        rig.s.leave(camera.link)
+        camera.on = False
+        rig.run(1)
+        def report():
+            return rig.s.report()['entradas'][0]
+        self.assertEqual((report()['corte'], report()['cortes'], report()['iniciando']), ('desconexion', 1, False))
+        camera = rig.cam(A)
+        camera.on = False
+        rig.run(3)
+        self.assertTrue(report()['iniciando'])
+        camera.on = True
+        rig.run(2)
+        self.assertTrue(report()['ok'])
+        self.assertFalse(report()['iniciando'])
+        self.assertEqual(report()['cortes'], 1)
+
     def test_weak_dji_is_reconnected_but_not_the_drone(self):
         rig = Rig()
         for key in (A, DRON):
@@ -803,6 +836,32 @@ class Insets(unittest.TestCase):
         self.assertFalse(inset.painted())
         inset.news({'pintado': inset.slots[B].gen}, r.now)
         self.assertEqual(self.state(r), 'va')
+
+    def test_steady_output_cannot_hide_a_frozen_camera(self):
+        for big in (True, False):
+            r = self.on()
+            inset = r.s.inset
+            for _ in range(3):
+                inset.news({'pide': 30, 'fps': 30, 'sale': 30, 'atraso': 20, 'junta': 1,
+                            'nuevos': 0 if big else 30, 'pequena': 15 if big else 0, 'leidos': [30, 30, 0],
+                            'llega': [0, 0, 0], 'calor': None}, r.now)
+            self.assertFalse(inset.live)
+            self.assertEqual(self.who(r), (A, None))
+            self.assertEqual(inset.wrong, 'imagen principal detenida' if big else 'sin imagen secundaria')
+            r.run(7)
+            self.assertEqual((self.state(r), r.mixers[-1].size), ('va', [1280, 720]))
+            self.assertTrue(r.s.report()['recuadro']['intentos'])
+
+    def test_mix_does_not_start_on_repeats(self):
+        r = Rig(aire=A, registrada=True, tipos={A: 'dji', B: 'dji'}, recuadro={'on': True, 'k': B})
+        r.cam(A), r.cam(B)
+        r.run(0.5)
+        r.s.inset.motion.append((0, 15))
+        r.run(4)
+        self.assertEqual(self.who(r), (A, None))
+        r.s.inset.motion.append((29, 15))
+        r.run(3)
+        self.assertEqual(self.who(r), (A, B))
 
     def test_the_mixer_fails(self):
         for how in ('gone', 'stuck', 'slow', 'error'):

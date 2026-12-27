@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import weakref
 
 from test_video import tq
 
@@ -48,6 +49,24 @@ def verify(config, frame, main):
             raise AssertionError('Color equivocado en %d,%d: %r' % (x, y, rgb[start:start + 3]))
 
 
+class LimitedMixer(tq.Mixer):
+    """Imita un decodificador que no entrega otro cuadro hasta recuperar uno de los tres prestados."""
+    def decoder(self, *args):
+        line = super().decoder(*args)
+        pull, in_use = line.pull, weakref.WeakSet()
+
+        def read(timeout):
+            if len(in_use) >= 3:
+                time.sleep(0.002)
+                return None
+            frame = pull(timeout)
+            if frame:
+                in_use.add(frame)
+            return frame
+        line.pull = read
+        return line
+
+
 async def trial(mode, cameras):
     # Par privado en lugar del socket de systemd. El proceso real no cambia sus permisos.
     parent, child = socket.socketpair()
@@ -63,20 +82,23 @@ async def trial(mode, cameras):
         send(b'J', 0, 0, json.dumps(values).encode())
 
     async def feed():
-        order(lienzo=[1280, 720], latencia=250, modo=mode)
+        order(lienzo=[1280, 720], latencia=65, modo=mode)
         for i, (config, _) in enumerate(cameras):
             send(b'C', i, i + 1, config)
         start = time.monotonic()
-        for n in range(138):
+        for n in range(195):
             await asyncio.sleep(max(0, start + n / 30 - time.monotonic()))
-            if n in (0, 69):
-                order(**{**tq.Inset.START, 'main': n // 69, 'inset': 1 - n // 69})
+            if n in (0, 120):
+                order(**{**tq.Inset.START, 'main': n // 120, 'inset': 1 - n // 120})
             for i, (_, frames) in enumerate(cameras):
+                if i == 0 and 30 <= n < 90:
+                    continue  # la grande se detiene dos segundos y vuelve en un cuadro completo
                 send(b'V', i, 1000 * (start + n / 30), frames[n % len(frames)])
             await writer.drain()
 
     async def receive():
         config, painted, examples = None, 0, {}
+        samples = []
         while len(examples) < 2:
             kind, _, _, n = tq.PIECE.unpack(await reader.readexactly(tq.PIECE.size))
             body = await reader.readexactly(n)
@@ -84,11 +106,15 @@ async def trial(mode, cameras):
                 info = json.loads(body)
                 if 'error' in info:
                     raise RuntimeError(info)
-                painted = info.get('pintado', 0)
+                painted = info.get('pintado', painted)
+                if 'sale' in info:
+                    samples.append(info)
             elif kind == b'C':
                 config = body
             elif kind == b'V' and painted:
                 examples[painted] = config, body
+        if not any(m['nuevos'] < 6 and m['pequena'] >= 8 and m['sale'] >= 23 for m in samples):
+            raise AssertionError('La pausa de la grande detuvo la salida o el recuadro: %r' % samples)
         return examples
 
     try:
@@ -106,7 +132,7 @@ async def trial(mode, cameras):
 
 if __name__ == '__main__':
     if len(sys.argv) == 2:
-        tq.Mixer(socket.socket(fileno=int(sys.argv[1]))).run()
+        LimitedMixer(socket.socket(fileno=int(sys.argv[1]))).run()
     else:
         signals = source('red', '1920x1080'), source('blue', '1280x720')
         for way in tq.Inset.WAYS:
