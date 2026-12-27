@@ -95,6 +95,35 @@ class Installer(unittest.TestCase):
         self.assertIn('más reciente', out)
         self.assertEqual(read(bin), newer)
 
+    def test_goes_back_to_the_previous_one(self):
+        names = 'bin', 'unit', 'mdns', 'inset', 'door'
+        code, out = self.sh('regresar')
+        self.assertEqual((code, any(map(os.path.exists, self.files()))), (1, False))
+        self.assertIn('No hay una versión anterior', out)
+        self.assertEqual(self.sh()[0], 0)
+        new = [read(f) for f in self.files()]
+        old = [b"VERSION = '1.0.0'\nprint(1)\n", *(b'# de antes: %s\n' % n.encode() for n in names[1:])]
+        for f, body in zip(self.files(), old):
+            with open(f, 'wb') as g:
+                g.write(body)
+        for _ in range(2):              # instalar dos veces la misma no pierde la anterior
+            self.assertEqual(self.sh()[0], 0)
+            self.assertEqual([read(f) for f in self.files()], new)
+        code, out = self.sh(ACTIVE='3')
+        self.assertEqual(code, 1)
+        self.assertIn('regresar', out)
+        ajustes = os.path.join(self.dir, 'var/lib/private/tq-link/camaras.json')
+        with open(ajustes, 'w') as g:
+            g.write('mis ajustes')
+        code, out = self.sh('regresar')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([read(f) for f in self.files()], old)
+        self.assertEqual(read(ajustes), b'mis ajustes')
+        self.assertEqual(self.sh()[0], 0)           # y otra vez para adelante
+        self.assertEqual([read(f) for f in self.files()], new)
+        self.assertEqual(self.sh('quitar')[0], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'usr/local/lib/tq-link')))
+
     def test_refuses_before_touching(self):
         self.assertEqual(self.sh(WHO='1000')[0], 1)
         self.assertEqual(self.sh('otra')[0], 1)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Instala TQ Link en BELABOX. Todo va dentro de este archivo: no descarga nada.
 #   sudo sh install.sh          instala o actualiza
+#   sudo sh install.sh regresar   vuelve a la versión que tenías antes de esta, con tus mismos ajustes
 #   sudo sh install.sh quitar   lo retira y deja BELABOX como estaba
 set -eu
 bin=/usr/local/bin/tq-link
@@ -8,6 +9,7 @@ unit=/etc/systemd/system/tq-link.service
 mdns=/etc/avahi/services/tq-link.service
 inset=/etc/systemd/system/tq-recuadro.service
 door=/etc/systemd/system/tq-recuadro.socket
+saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
 
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
@@ -16,12 +18,21 @@ if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
   rm -f "$bin" "$unit" "$mdns" "$inset" "$door"
-  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro
+  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro "$saved"
   systemctl daemon-reload
   echo "TQ Link se quitó."
   exit 0
 fi
-[ $# = 0 ] || { echo "Opción desconocida: $1"; exit 1; }
+back=
+if [ "${1:-}" = regresar ]; then
+  back=1
+  for x in bin unit mdns inset door; do
+    [ -s "$saved/$x" ] || { echo "No hay una versión anterior guardada. No se cambió nada."; exit 1; }
+  done
+elif [ $# != 0 ]; then
+  echo "Opción desconocida: $1"
+  exit 1
+fi
 
 # Se revisa todo antes de tocar algo.
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || { echo "Falta Python 3.8 o posterior."; exit 1; }
@@ -3819,10 +3830,11 @@ TriggerLimitIntervalSec=0
 [Install]
 WantedBy=sockets.target
 FIN_DE_LA_ENTRADA
+[ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
 python3 -I -B "$tmp/bin" --version > /dev/null
 
 # No pisar una versión más reciente con un instalador guardado en el teléfono.
-if [ -f "$bin" ]; then
+if [ -f "$bin" ] && [ -z "$back" ]; then
   python3 -I -B -c '
 import re, sys
 def version(path):
@@ -3834,6 +3846,18 @@ def version(path):
 if version(sys.argv[1]) > version(sys.argv[2]):
     sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
 ' "$bin" "$tmp/bin"
+fi
+# Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
+guardar() {
+  mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
+    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" &&
+    cp "$tmp/old/unit" "$tmp/old/mdns" "$tmp/old/inset" "$tmp/old/door" "$saved/" && cp "$tmp/old/bin" "$saved/bin"
+}
+salida() {
+  [ -n "$back" ] || [ ! -s "$saved/bin" ] || echo "Para volver a la versión que tenías: sudo sh $([ -f "$0" ] && echo "$0" || echo install.sh) regresar"
+}
+if [ -f "$bin" ] && ! cmp -s "$bin" "$tmp/bin"; then
+  guardar 2>/dev/null || echo "OJO: no se pudo guardar la versión anterior."
 fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
@@ -3869,6 +3893,7 @@ socket.create_connection(("127.0.0.1", 1937), 2).close()
     if [ "$n" -ge 8 ]; then
       echo "OJO: TQ Link no confirmó la entrada de varias cámaras en el puerto 1937."
       journalctl -u tq-link -n 15 --no-pager -o cat
+      salida
       exit 1
     fi
     n=$((n + 1))
@@ -3879,5 +3904,6 @@ socket.create_connection(("127.0.0.1", 1937), 2).close()
 else
   echo "TQ Link no arrancó. Esto dice:"
   journalctl -u tq-link -n 15 --no-pager -o cat
+  salida
   exit 1
 fi

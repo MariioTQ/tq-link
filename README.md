@@ -94,6 +94,14 @@ Desde la 1.4.0, en Kick Feed también hay un control de TQ Link: prende y apaga 
 
 Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a internet, lo que se le manda también cuenta en ese WiFi, igual que en el panel de BELABOX. Con TQ Link eso ya se descuenta.
 
+## Volver a la versión anterior
+
+Al actualizar se guarda completa la versión que tenías. Si la nueva te falla, regresa a ella con el mismo archivo, sin internet y con tus ajustes:
+
+    sudo sh tq-link-1.5.7.sh regresar
+
+Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
+
 ## Quitar
 
 Con el instalador de esta versión en la Box, ejecuta:
