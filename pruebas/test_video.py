@@ -1,4 +1,5 @@
 """Pruebas de la entrada de varias cámaras. El reloj se simula para probar horas enteras en un momento."""
+import collections
 import asyncio
 import importlib.util
 import json
@@ -657,6 +658,59 @@ class AirWithBuffer(Air):
             s.waits = {key: 500 for key in (A, B, DRON)}
         tq.Studio.__init__ = init
         self.addCleanup(setattr, tq.Studio, '__init__', start)
+
+
+class Paces(unittest.TestCase):
+    """Los cuadros ya preparados esperan su hora dentro del mezclador."""
+    STEP = 1000 / 30
+
+    def show(self, frames, most, seconds=20):
+        """frames: (hora del cuadro, a qué hora quedó listo). Regresa qué cuadro salió en cada tic."""
+        eye, shown, frames = tq.Eye(0), [], collections.deque(frames)
+        for n in range(int(seconds * 30)):
+            now = n * self.STEP
+            while frames and frames[0][1] <= now:
+                at, came = frames.popleft()
+                x = tq.Ready(at, 'chica', None, None, eye)
+                eye.plan(came - at - 65 + 6, most)
+                eye.row.append(x)
+            x = eye.take('chica', now - 65, self.STEP)
+            shown.append(x.at if x else None)
+        return shown
+
+    def test_every_frame_once(self):
+        """30 por segundo entran, 30 salen: aunque su hora caiga justo entre dos tics y venga redondeada."""
+        for phase in (0, 8, 16.6, 25, 33):
+            shown = self.show([(round(n * self.STEP + phase), n * self.STEP + phase + 12 + n % 3 * 9) for n in range(600)], 350)[30:-30]
+            self.assertGreaterEqual(len([x for x in shown if x is not None]), len(shown) - 2, phase)
+            good = [x for x in shown if x is not None]
+            self.assertLess(max(b - a for a, b in zip(good, good[1:])), 40, phase)
+
+    def test_bunches_come_out_even(self):
+        """El WiFi los entrega de cinco en cinco. Antes solo salía el último de cada montón."""
+        frames = [(n * self.STEP, (n // 5 * 5 + 5) * self.STEP) for n in range(600)]
+        shown = self.show(frames, 350)[60:-30]
+        self.assertGreater(len([x for x in shown if x is not None]), 0.97 * len(shown))
+        self.assertEqual(sorted(x for x in shown if x is not None), [x for x in shown if x is not None])
+
+    def test_the_wait_has_a_limit(self):
+        eye = tq.Eye(0)
+        eye.plan(4000, 350)
+        self.assertEqual(eye.slack, 350)
+        for _ in range(400):
+            eye.plan(-20, 66)
+        self.assertEqual(eye.slack, 0)
+
+    def test_the_old_shape_is_dropped(self):
+        eye = tq.Eye(0)
+        for at, shape in ((0, 'chica'), (33, 'chica'), (66, 'grande')):
+            eye.row.append(tq.Ready(at, shape, None, None, eye))
+        self.assertEqual((eye.take('grande', 70, self.STEP).at, len(eye.row)), (66, 0))
+
+    def test_a_faster_camera(self):
+        shown = [x for x in self.show([(n * 1000 / 60, n * 1000 / 60 + 15) for n in range(1200)], 350) if x is not None][60:-30]
+        self.assertLess(max(b - a for a, b in zip(shown, shown[1:])), 70)
+        self.assertGreater(len(shown), 480)
 
 
 class Insets(unittest.TestCase):

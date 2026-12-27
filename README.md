@@ -4,7 +4,7 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para esta versión de prueba **1.5.5**, abre **Ajustes → Actualizar Belabox a 1.5.5 → Copiar comando** en TQ Link 0.6.153. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
+Para esta versión de prueba **1.5.6**, abre **Ajustes → Actualizar Belabox a 1.5.6 → Copiar comando** en TQ Link 0.6.154. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
 
 Si trabajas desde esta rama, también puedes copiar su `install.sh` a la Box y ejecutar `sudo sh install.sh`. La versión de `main` es anterior y carece del recuadro.
 
@@ -59,7 +59,7 @@ Con dos cámaras conectadas, en Inicio prende **Recuadro**: una va en grande y l
 Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuida tu transmisión:
 
 - Las imágenes se juntan en un programa aparte (`tq-recuadro`), que solo existe mientras hay recuadro. No cambia el codificador ni los archivos de BELABOX.
-- El video espera el búfer elegido antes de entrar al mezclador. Después de decodificar, sólo se guarda la imagen más reciente de cada cámara. El programa apunta a 30 cuadros por segundo y actualiza la ventana pequeña hasta 15 veces por segundo. Si se pausa la grande, la chica puede seguir moviéndose.
+- El video espera el búfer elegido antes de entrar al mezclador. Cada cuadro se copia en cuanto sale del chip y se muestra una vez, a su hora: la grande y la chica van las dos hasta a 30 cuadros por segundo, aunque el WiFi los entregue a brincos. Si a tu Belabox le cuesta achicar la imagen, la chica baja sola y la grande sigue igual. Si se pausa la grande, la chica sigue moviéndose.
 - Primero se prueba `copia` con un lienzo de 720p o 1080p según la cámara principal al abrir. El modo alternativo `chip` pide la reducción al chip y usa un lienzo de 720p. Ambos usan un decodificador por cámara. La tercera sigue llegando comprimida y se prepara al elegirla.
 - Mientras se prepara, sigue la cámara directa. Se comprueban la salida, las imágenes nuevas y el dibujo de la segunda cámara antes de entrar con un cuadro completo. Si se atasca la mezcla, vuelve la cámara directa.
 - Si falta la imagen pequeña, se oculta y vuelve al recuperarse. Si se corta la principal y está activo el respaldo, puede entrar otra cámara. Sin señal de ninguna cámara, a los 20 segundos se da paso a la pantalla de espera.
@@ -69,7 +69,7 @@ Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuid
 
 En la app abre **Inicio → Acomodar recuadro → Copiar diagnóstico del recuadro**. El informe indica si cada conexión de video sigue abierta, cuánto tiempo ha pasado desde el último cuadro y el último motivo de corte registrado. Una desconexión por sí sola no identifica su causa. La medición de retraso de entrada en la tarjeta de cada cámara es el peor valor reciente, no necesariamente el retraso actual.
 
-En la medición del mezclador, «entrada» cuenta lo que recibió de la cámara principal, «nueva» cuenta cuántas imágenes distintas tomó de esa cámara, «chica» indica cuántas veces actualizó el recuadro y «salida» cuenta los cuadros codificados, incluidos los repetidos. Si falta la entrada de una cámara, comprueba primero que se vean las dos por separado.
+En la medición del mezclador, «entrada» cuenta lo que recibió de la cámara principal, «nueva» cuenta cuántas imágenes distintas tomó de esa cámara, «chica» cuenta cuántas imágenes distintas mostró el recuadro, «achica» es lo que tarda en prepararlas y «salida» cuenta los cuadros codificados, incluidos los repetidos. Si falta la entrada de una cámara, comprueba primero que se vean las dos por separado.
 
 Para abrir el chip de video, ese programa corre como root, pero encerrado: sin red, sin permisos especiales, sin poder escribir en el sistema y sin ver otros aparatos. No se cambia ningún permiso de BELABOX. Para ver qué dice:
 
@@ -97,7 +97,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.5.5.sh quitar
+    sudo sh tq-link-1.5.6.sh quitar
 
 ## Ver qué hace
 

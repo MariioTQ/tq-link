@@ -113,7 +113,7 @@ async def trial(mode, cameras):
                 config = body
             elif kind == b'V' and painted:
                 examples[painted] = config, body
-        if not any(m['nuevos'] < 6 and m['pequena'] >= 8 and m['sale'] >= 23 for m in samples):
+        if not any(m['nuevos'] < 6 and m['pequena'] >= 24 and m['sale'] >= 23 for m in samples):
             raise AssertionError('La pausa de la grande detuvo la salida o el recuadro: %r' % samples)
         return examples
 

@@ -66,7 +66,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.5'
+VERSION = '1.5.6'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1701,36 +1701,70 @@ def fast_cores():
         pass
 
 
+class Ready:
+    """Una imagen ya preparada en memoria propia: el cuadro grande limpio, o el chiquito con su forma y su borde."""
+    def __init__(self, at, shape, image, room, eye, spare=None):
+        self.at, self.shape, self.image, self.room, self.spare = at, shape, image, room, spare
+        self.who, self.gen = eye.i, eye.gen
+
+    def __del__(self):
+        if self.spare is not None:
+            self.spare.append((self.image, self.room))      # su memoria sirve para otra
+
+
 class Eye:
     """El búfer de red ya lo hace Studio con video comprimido.
-    El chip presta pocos cuadros. Aquí sólo se retiene el más reciente."""
+    El chip presta pocos cuadros: aquí solo se retiene el más reciente. Los demás se copian en cuanto salen y esperan su hora en `row`."""
     def __init__(self, i):
         self.i, self.inbox, self.queued = i, queue.Queue(180), 0
         self.line, self.gen, self.ready = None, 0, 0
-        self.latest, self.serial = None, 0
+        self.latest = None
+        self.row, self.over, self.slack, self.rest = collections.deque(maxlen=14), collections.deque(maxlen=150), 0, 0
         self.last = self.late = self.decoded = 0
-        self.pending, self.since = 0, 0
+        self.pending, self.since, self.born = 0, 0, 0
         self.came = collections.deque(maxlen=200)
+
+    def plan(self, late, most):
+        """Cuánto más se le espera para que salga pareja, según lo peor de los últimos cinco segundos. Sube de golpe y baja de a poco."""
+        self.over.append(late)
+        goal = min(max(max(self.over), 0), most)
+        self.slack = goal if goal > self.slack else max(goal, min(self.slack, most) - 2)
+
+    def take(self, shape, target, step):
+        """El cuadro que toca. Cada uno sale una vez y en orden; solo se salta alguno si ya se juntó más de un cuadro de atraso."""
+        found, target = None, target - self.slack
+        while self.row:
+            x = self.row[0]
+            if x.shape == shape:
+                if x.at > (target - step if found else target + step / 2):
+                    break
+                found = x
+            self.row.popleft()
+        return found
 
 
 class Mixer:
     """Una decodificación por cámara y un reloj independiente para la salida.
-    Las imágenes originales son de sólo lectura. Se dibuja en memoria propia.
+    Las imágenes originales son de sólo lectura. Cada una se copia al salir del chip (la grande) o se achica (la del recuadro),
+    y espera su hora en memoria propia: así ninguna de las dos pierde cuadros aunque lleguen disparejos.
     J configura, C empieza una sesión, V y G llevan video y X retira una cámara.
     Si falla este proceso, Studio vuelve a la cámara directa."""
     GLIDE, FADE = 0.24, 0.15
+    PATIENCE = 185, 350         # lo más que se espera por un WiFi disparejo, en milisegundos: a la grande y a la chica
     STEP = 1000 / 30
 
     def __init__(self, sock):
         self.sock, self.lock, self.turn = sock, threading.Lock(), threading.Condition()
         self.main, self.inset, self.look, self.trip, self.fade = -1, -1, None, None, 0
         self.eyes = [Eye(i) for i in range(Inset.SLOTS)]
-        self.tools, self.stamp, self.shape = {}, None, None
+        self.tools, self.clean, self.stamp, self.shape = {}, None, None, None
+        self.spare, self.swap = collections.deque(maxlen=5), float('-inf')
+        self.drift = 0      # cuánto más vieja es la grande que se ve; con eso se marca su hora, para que la voz le quede
         self.late = self.made = self.fresh = self.asked = self.written = 0
-        self.painted = None
+        self.painted, self.sent = None, -1
         self.submitted = collections.deque(maxlen=90)
-        self.revision = 0
-        self.spent = {'junta': [], 'achica': []}
+        self.small = 0          # chiquitas distintas que se dibujaron
+        self.spent = {'junta': [], 'copia': [], 'achica': []}
         self.crew = concurrent.futures.ThreadPoolExecutor(4)
 
     def say(self, kind, body, at=0.0):
@@ -1804,8 +1838,10 @@ class Mixer:
     def reset(self, eye, gen=0, line=None):
         with self.turn:
             old = eye.line
-            eye.line, eye.gen, eye.ready = line, gen, 0
-            eye.latest = None
+            eye.line, eye.gen, eye.ready, eye.born = line, gen, 0, ms()
+            eye.latest, eye.slack, eye.rest = None, 0, 0
+            eye.row.clear()
+            eye.over.clear()
             eye.pending = eye.since = eye.late = eye.last = eye.decoded = 0
             eye.came.clear()
             if eye.i == self.inset:
@@ -1858,23 +1894,59 @@ class Mixer:
                 self.feed(eye, at, body, kind == b'G')
 
     def watch(self, eye, line):
-        """Reemplaza el cuadro anterior sin esperar al reloj ni al codificador."""
+        try:
+            self.prepare(eye, line)
+        finally:        # cada conexión estrena hilo: que no deje atrás sus herramientas
+            for tool in self.tools.pop(threading.get_ident(), {}).values():
+                self.gst.v.gst_video_converter_free(tool)
+
+    def prepare(self, eye, line):
+        """Prepara cada cuadro en cuanto sale del chip. Si no alcanza, la propia fila tira los viejos."""
+        kit = {}
         while line.on:
             shot = line.pull(0.2)
-            if not shot:
-                continue
             with self.turn:
                 if eye.line is not line:
                     return
-                eye.latest, eye.ready, eye.pending = shot, eye.gen, 0
-                eye.serial += 1
-                eye.decoded += 1
-                if eye.i == self.main:
-                    match = min(eye.came, key=lambda pair: abs(pair[0] - shot.at), default=None)
-                    if match and abs(match[0] - shot.at) < 2:
-                        self.late = max(self.late, ms() - self.base - match[1])
+                if shot:
+                    eye.latest, eye.pending = shot, 0
+                    eye.decoded += 1
+                    if eye.i == self.main:
+                        match = min(eye.came, key=lambda pair: abs(pair[0] - shot.at), default=None)
+                        if match and abs(match[0] - shot.at) < 2:
+                            self.late = max(self.late, ms() - self.base - match[1])
+                # Con la cámara detenida, un cambio de lugar o de forma se prepara con su último cuadro.
+                again, shape = not shot, self.wants(eye)
+                shot = shot or eye.latest
+                shown = self.clean if shape == 'grande' else self.stamp
+                idle = again and (eye.row or shown and (shown.who, shown.gen, shown.shape) == (eye.i, eye.gen, shape))
+                if not shape or idle or not shot or not again and ms() < eye.rest:
+                    if shot and not again:
+                        eye.ready = eye.gen
+                        self.turn.notify_all()
+                    del shot
+                    continue
+            began = time.perf_counter()
+            made = self.plate(eye, shot) if shape == 'grande' else self.shrink(eye, shot, shape, kit)
+            spent = time.perf_counter() - began
+            with self.turn:
+                if eye.line is not line:
+                    return
+                now = ms() - self.base
+                made.at = min(shot.at, now + 100)       # con un reloj raro tampoco se queda esperando
+                self.spent['copia' if shape == 'grande' else 'achica'].append(spent)
+                if shape != 'grande' and spent * 1000 > self.STEP / 2:
+                    eye.rest = ms() + spent * 1000      # si achicar cuesta mucho, la chica cede y la grande no lo nota
+                if not again and ms() - eye.born > 1500:        # al empezar llega junto lo que estaba guardado: eso no cuenta
+                    eye.plan(now - made.at - self.wait + 6, self.PATIENCE[shape != 'grande'])
+                eye.row.append(made)
+                eye.ready = eye.gen
                 self.turn.notify_all()
-            del shot
+            del shot, made
+
+    def wants(self, eye):
+        """Qué hay que preparar de esta cámara: la grande, la chica con su forma, o nada."""
+        return 'grande' if eye.i == self.main else self.shape if eye.i == self.inset else None
 
     # --- Quién va dónde ---
 
@@ -1884,6 +1956,8 @@ class Mixer:
         spot, now = (x + w / 2, y + h / 2), time.monotonic()
         # Se desliza si solo lo moviste. Si cambia de cámara o de forma, aparece en su lugar.
         same = m['inset'] == self.inset and look == self.look and self.trip
+        if m['main'] != self.main and self.clean:
+            self.swap = now     # se cambian las dos juntas, sin que se vea a medias
         if m['inset'] != self.inset:
             self.stamp = None
         if not self.trip or spot != self.trip[1] or not same:
@@ -1935,55 +2009,39 @@ class Mixer:
         if not all([j.result() for j in jobs]):
             raise RuntimeError('no se pudo dibujar el recuadro')
 
-    def shrink(self):
-        """Prepara el recuadro: chiquito, con su forma y su borde. Va por su lado: si se atrasa, la imagen grande no lo espera."""
-        c, g, last, shape = self.gst.c, self.gst, None, None
-        due = 0
-        while True:
-            with self.turn:
-                while True:
-                    eye = self.eyes[self.inset] if self.inset >= 0 else None
-                    label = (eye.gen, eye.serial, self.shape) if eye else None
-                    if eye and eye.latest and (last != label or not self.stamp):
-                        wait = due - ms()
-                        if wait <= 0:
-                            shot, who, gen, wanted, last = eye.latest, eye.i, eye.gen, self.shape, label
-                            break
-                        self.turn.wait(wait / 1000)
-                    else:
-                        self.turn.wait()
-            # 15 actualizaciones por segundo bastan para el recuadro. Al cambiar
-            # de cámara la grande sigue recibiendo todos los cuadros.
-            due = ms() + 2 * self.STEP
-            began = time.perf_counter()
-            form, rounded, border, w, h = wanted
-            if wanted != shape:
-                shape = wanted
-                mask = b''.join(outline(form, rounded, 0, w, h))
-                ring = bytearray(frame_of(form, rounded, w, h)) if border else None
-                top = ring and Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(ring)))
-            # La mezcla puede seguir usando la imagen anterior mientras se
-            # prepara ésta. No reutilizar su memoria hasta que la suelte.
-            pixels = bytearray(4 * w * h)
-            small = Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(pixels)))
-            image = shot.image()
-            with g.view(shot.buffer, image):
-                self.convert(image, small, crop=form != 'original')
-            shot = None
-            pixels[::4] = mask
-            if border:
-                self.blend(small, top)
-            with self.turn:
-                if who == self.inset and gen == eye.gen and wanted == self.shape:
-                    if not self.stamp or self.stamp[0] != who:
-                        self.fade = time.monotonic()
-                    self.revision += 1
-                    self.stamp = who, small, pixels, gen, self.revision
-                self.spent['achica'].append(time.perf_counter() - began)
+    def plate(self, eye, shot):
+        """La grande, del tamaño de la salida y en memoria propia. El cuadro del chip se suelta enseguida."""
+        try:
+            image, room = self.spare.pop()
+        except IndexError:
+            image = Image(self.gst, self.kind, *self.size)
+            room = bytearray(image.size)
+            image.at(self.gst.c.addressof(self.gst.c.c_char.from_buffer(room)))
+        source = shot.image()
+        with self.gst.view(shot.buffer, source):
+            self.convert(source, image)
+        return Ready(0, 'grande', image, room, eye, self.spare)
+
+    def shrink(self, eye, shot, shape, kit):
+        """El recuadro: chiquito, con su forma y su borde."""
+        c, g, (form, rounded, border, w, h) = self.gst.c, self.gst, shape
+        if kit.get('shape') != shape:
+            ring = bytearray(frame_of(form, rounded, w, h)) if border else None
+            kit.update(shape=shape, mask=b''.join(outline(form, rounded, 0, w, h)), ring=ring,
+                       top=ring and Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(ring))))
+        room = bytearray(4 * w * h)
+        small = Image(g, 'AYUV', w, h).at(c.addressof(c.c_char.from_buffer(room)))
+        source = shot.image()
+        with g.view(shot.buffer, source):
+            self.convert(source, small, crop=form != 'original')
+        room[::4] = kit['mask']
+        if border:
+            self.blend(small, kit['top'])
+        return Ready(0, shape, small, room, eye)
 
     def paint(self, canvas, stamp, spot, clear):
         """Dibuja el recuadro. Solo se tocan los puntos que ocupa."""
-        small, (w, h) = stamp[1], self.size
+        small, (w, h) = stamp.image, self.size
         x, y = round((spot[0] * w / 100 - small.w / 2) / 2) * 2, round((spot[1] * h / 100 - small.h / 2) / 2) * 2
         a, b, c, d = max(x, 0), max(y, 0), min(x + small.w, w), min(y + small.h, h)
         if c - a < 2 or d - b < 2:
@@ -1993,15 +2051,13 @@ class Mixer:
 
     def mix(self):
         """El reloj de salida no depende de los saltos del reloj de ninguna cámara.
-        Cada tic toma la última imagen disponible de cada una. No intenta sacar
-        una ráfaga atrasada ni se detiene la chica si se congela la grande."""
-        g, due, previous, previous_main = self.gst, None, None, None
+        En cada tic sale el cuadro que le toca a cada una. Si una se detiene, se queda su último y la otra sigue."""
+        g, due, previous = self.gst, None, None
         while True:
             with self.turn:
                 while True:
                     now = ms() - self.base
-                    main = self.eyes[self.main] if self.main >= 0 else None
-                    if not self.again and not (main and main.latest):
+                    if not self.again and not (self.main >= 0 and any(x.shape == 'grande' for x in self.eyes[self.main].row)):
                         self.turn.wait()
                     elif due is not None and now < due:
                         self.turn.wait((due - now) / 1000)
@@ -2010,37 +2066,50 @@ class Mixer:
                 # Si nos atrasamos más de un periodo, saltar esos tics.
                 if due is None or now - due >= self.STEP:
                     due = now
-                at, due = max(0, due - self.wait), due + self.STEP
-                shot = main.latest if main else None
-                label = (main.gen, main.serial) if shot else None
-                stamp = self.stamp if self.inset >= 0 else None
-                spot = self.here(time.monotonic()) if stamp else None
-                clear = min(max((time.monotonic() - self.fade) / self.FADE, 0), 1) if stamp else 0
-                mark = (label, (stamp[3], stamp[4]) if stamp else None, spot, clear)
+                target, due, clock = due - self.wait, due + self.STEP, time.monotonic()
+                main, inset = (self.eyes[i] if i >= 0 else None for i in (self.main, self.inset))
+                small = inset and inset.take(self.shape, target, self.STEP)
+                if small:
+                    if not self.stamp:
+                        self.fade = float('-inf') if clock - self.swap < 0.5 else clock
+                    self.stamp = small
+                    self.small += 1
+                # Al cambiar de cámara se deja la toma anterior unos cuadros, hasta tener las dos nuevas.
+                hold = self.clean and inset and not self.stamp and clock - self.swap < 0.25
+                big = None if hold or not main else main.take('grande', target if self.again else float('inf'), self.STEP)
+                if big:
+                    self.clean = big
+                    self.fresh += 1
+                    # La hora de salida sigue a la de la cámara, de a poquito para que el ritmo no se note.
+                    old = min(max(target - big.at, 0), self.PATIENCE[0] + self.STEP)
+                    self.drift += min(max(old - self.drift, -4), 4) if self.again else old - self.drift
+                at = self.sent = max(target - self.drift, self.sent + 1)
+                clean, stamp = self.clean, self.stamp if inset else None
+                hold = self.again and (hold or not main or clean.who != main.i)
+                spot = self.here(clock) if stamp else None
+                clear = min(max((clock - self.fade) / self.FADE, 0), 1) if stamp else 0
+                mark = previous if hold else (clean, stamp, spot, clear)
             began = time.perf_counter()
-            if shot and previous != mark:
-                image, target = shot.image(), Image(g, self.kind, *self.size)
+            if previous != mark:
+                target = Image(g, self.kind, *self.size)
                 canvas = g.g.gst_buffer_new_allocate(None, target.size, None)
-                with g.view(shot.buffer, image), g.view(canvas, target, True):
-                    self.convert(image, target)
+                with g.view(canvas, target, True):
+                    g.c.memmove(target.data[0], clean.image.data[0], target.size)
                     if stamp:
                         self.paint(target, stamp, spot, clear)
                 if self.again:
                     g.g.gst_mini_object_unref(self.again)
                 self.again, previous = canvas, mark
-            shot = None
+            _, stamp, _, clear = mark
             # El cuadro saliente tiene sus propias marcas de tiempo. La memoria de
             # los píxeles se comparte en lectura, nunca se modifica tras enviarla.
             send = g.g.gst_buffer_copy_region(self.again, 15, 0, 2 ** 64 - 1)
             with self.turn:
                 self.spent['junta'].append(time.perf_counter() - began)
-                self.submitted.append((at, stamp[3] if stamp and clear > 0 and label else 0))
-            self.out.push(g.stamp(send, int(at * 1e6)))
-            with self.turn:
+                self.submitted.append((at, stamp.gen if stamp and clear > 0 else 0))
                 self.made += 1
-                if label and label != previous_main:
-                    self.fresh += 1
-                    previous_main = label
+            big = small = clean = stamp = None
+            self.out.push(g.stamp(send, int(at * 1e6)))
 
     # --- Lo que sale ---
 
@@ -2095,10 +2164,10 @@ class Mixer:
                     spent = {k: round(1000 * sum(v) / len(v), 1) if v else 0 for k, v in self.spent.items()}
                     state.update(spent, fps=round(self.made / passed, 1), pide=round(self.asked / passed, 1),
                                  sale=round(self.written / passed, 1), atraso=round(self.late),
-                                 nuevos=round(self.fresh / passed, 1), pequena=round(len(self.spent['achica']) / passed),
+                                 nuevos=round(self.fresh / passed, 1), pequena=round(self.small / passed),
                                  leidos=[round(e.decoded / passed) for e in self.eyes],
                                  calor=heat(), llega=[round(e.late) for e in self.eyes])
-                    self.written = self.fresh = 0
+                    self.written = self.fresh = self.small = 0
                     for e in self.eyes:
                         e.late = e.decoded = 0
                     told, self.made, self.asked, self.late, self.spent = time.monotonic(), 0, 0, 0, {k: [] for k in self.spent}
@@ -2113,7 +2182,7 @@ class Mixer:
         fast_cores()
         self.again = self.diary = None
         self.guard(self.build, json.loads(self.hear(n)))
-        for job in (self.pull, self.pace, self.mix, self.shrink, *((self.serve, x) for x in self.eyes)):
+        for job in (self.pull, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
             threading.Thread(target=self.guard, args=job if isinstance(job, tuple) else (job,), daemon=True).start()
         while True:
             kind, i, at, n = PIECE.unpack(self.hear(PIECE.size))
@@ -2436,9 +2505,9 @@ class Inset:
             return self.WAYS[self.way] + (' · ' + s['nota'] if s.get('nota') else '')
         if 'nuevos' in s:
             return ('%s · %dp · entrada %d · nueva %d · chica %d · salida %d fps'
-                    ' · decodifica %d ms · mezcla %s ms%s%s') % (
+                    ' · decodifica %d ms · mezcla %s ms · achica %s ms%s%s') % (
                 self.WAYS[self.way], self.height, round(s['pide']), round(s['nuevos']), s['pequena'],
-                round(s['sale']), s['atraso'], s['junta'],
+                round(s['sale']), s['atraso'], round(s['junta'] + s.get('copia', 0), 1), s.get('achica', '?'),
                 ' · entrada tardía %d ms' % max(s['llega']) if max(s['llega']) >= 100 else '',
                 ' · %d °C' % s['calor'] if s.get('calor') else '')
         late = [(name, s['llega'][self.laid[k]]) for name, k in (('grande', 'main'), ('chica', 'inset')) if self.laid and s.get('llega') and self.laid[k] >= 0]
@@ -2741,7 +2810,8 @@ class Studio:
         if self.inset.link and (self.inset.live or camera is not self.air):
             # La directa ya sabe ponerse al día cuando viene siempre atrasada. Con el recuadro nadie más lo haría, y se quedaría fija.
             much = camera.always(now - at, now)
-            if much > (1000 if camera is self.air or camera is self.talker else 300):
+            # A la grande se le mueven juntas imagen y voz en cuanto se nota: la mezcla sale siempre a su hora y su voz se adelantaría.
+            if much > (200 if camera is self.air else 1000 if camera is self.talker else 300):
                 if much > 1000:
                     log('%s viene %d ms tarde: se acomoda' % (camera.key.split('-', 1)[-1], much))
                 camera.push(much)
