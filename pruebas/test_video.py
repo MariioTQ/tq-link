@@ -222,7 +222,7 @@ class Air(unittest.TestCase):
         rig.cam(A), rig.cam(B)
         rig.run(2)
         rig.s.order({'apagadas': [B]})
-        self.assertIsNone(rig.s.report()['elegida'])   # el teléfono no debe leer que «vuelve» la que apagaste
+        self.assertEqual(rig.s.report()['elegida'], A)   # el teléfono no debe leer que «vuelve» la que apagaste
         rig.run(2)
         self.assertEqual((rig.air(), rig.s.report()['elegida']), (A, A))
 
@@ -665,6 +665,80 @@ class Stability(unittest.TestCase):
         r.s.order({'aire': B})
         r.run(2)
         self.assertEqual(r.air(), B)
+
+    def three(self, order=(A, B, DRON), first=(DRON, B, A), **kw):
+        """La lista del teléfono va en un orden y las cámaras se conectan en otro."""
+        r = Rig(aire=A, tipos={k: 'fly' if k == DRON else 'dji' for k in order}, registrada=True, **kw)
+        for k in first:
+            r.cam(k, audio=k != DRON)
+        r.run(4)
+        self.assertEqual(r.air(), A)
+        return r
+
+    def test_the_next_one_follows_the_phone_list(self):
+        for order, off, expected in (((A, B, DRON), [A], B), ((A, DRON, B), [A], DRON), ((B, DRON, A), [A], B), ((A, B, DRON), [A, B], DRON)):
+            r = self.three(order)
+            r.s.order({'apagadas': off})
+            r.run(2)
+            self.assertEqual((r.air(), r.s.chosen, r.closed), (expected, expected, 0))
+        r = self.three()                       # si se corta sola, la de respaldo es la misma que anuncia la app
+        r.cams[A].on = False
+        r.s.leave(r.cams[A].link)
+        r.run(4)
+        self.assertEqual((r.air(), r.s.chosen), (B, A))
+
+    def test_the_phone_says_which_one_comes_in(self):
+        r = self.three()
+        r.s.order({'apagadas': [A], 'aire': DRON})
+        r.run(2)
+        self.assertEqual((r.air(), r.s.chosen, r.closed), (DRON, DRON, 0))
+
+    def test_turning_off_with_spare_disabled_brings_nobody(self):
+        r = self.three(respaldo=False)
+        r.s.order({'apagadas': [A]})
+        self.assertEqual(r.closed, 1)          # tu pantalla de espera entra de una vez, no la última imagen
+        self.assertFalse(r.run(30))
+        self.assertIsNone(r.air())
+        self.assertFalse(any(e['oye'] for e in r.s.report()['entradas']))
+        kept = r.s.report()['elegida']
+        again = tq.Studio()                    # y tampoco entra otra si se reinicia el proceso de video
+        again.order({'token': T[:-1], 'registrada': True, 'tipos': {A: 'dji', B: 'dji'}, 'apagadas': [A], 'aire': kept, 'respaldo': False})
+        self.assertEqual(again.chosen, A)
+        r.s.order({'aire': B})
+        r.run(2)
+        self.assertEqual(r.air(), B)
+
+    def test_with_nobody_else_on_the_next_to_arrive_goes_on_air(self):
+        r = Rig(aire=A, respaldo=False, tipos={A: 'dji', B: 'dji'}, registrada=True, apagadas=[B])
+        r.cam(A)
+        r.run(4)
+        r.s.order({'apagadas': [A, B]})
+        self.assertEqual((r.closed, r.s.chosen), (1, None))
+        r.s.order({'apagadas': [A]})
+        r.cam(B)
+        r.run(4)
+        self.assertEqual(r.air(), B)
+
+    def test_asking_for_one_that_is_gone_does_not_cut_the_good_one(self):
+        for before in (True, False):           # se fue antes de que la pidieras, o justo después
+            r = self.three(respaldo=False)
+            start = len(r.out)
+            if not before:
+                r.s.order({'aire': B})
+            r.cams[B].on = False
+            r.s.leave(r.cams[B].link)
+            if before:
+                r.run(2)
+                r.s.order({'aire': B})
+            r.run(15)
+            r.s.leave(r.cams[A].link)          # y la buena se reconecta mientras tanto: tiene que volver a verse
+            r.cam(A)
+            r.run(30)
+            self.assertEqual((r.air(), r.closed), (A, 0))
+            Air.check(self, r, start, gap=1200)
+            r.cam(B)
+            r.run(3)
+            self.assertEqual(r.air(), B)
 
     def test_reconnect_preserves_queue_and_starts_at_keyframe(self):
         r = Rig(aire=A, buferes={A: 5000})

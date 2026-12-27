@@ -56,7 +56,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.4.3'
+VERSION = '1.4.4'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1510,12 +1510,16 @@ class Studio:
     def usable(self, now):
         return [c for c in self.cameras.values() if c.alive(now) and c.key not in self.off]
 
+    def following(self, ready, key):
+        """La que sigue de esa en la lista del teléfono: la misma que anuncia la app, sin importar cuál se conectó primero."""
+        order = list(self.kinds)
+        here = order.index(key) if key in order else -1
+        return min(ready, key=lambda c: (order.index(c.key) - here - 1) % len(order) if c.key in order else len(order), default=None)
+
     def want(self, now):
         """La que debe verse: la que elegiste, o la de respaldo mientras vuelve."""
         ready = self.usable(now)
         mine = self.cameras.get(self.chosen)
-        if self.chosen in self.off:
-            self.chosen = mine = None
         if mine in ready:
             # Después de un corte se espera a que venga pareja, para no andar brincando entre las dos.
             if self.air in (None, mine) or self.air not in ready or self.picked or (mine.good and now - mine.good > self.BACK):
@@ -1523,9 +1527,11 @@ class Studio:
             return self.air
         if not ready:
             return None
+        if self.picked and self.air in ready:
+            return self.air               # pediste una que ya no llega: la que va bien no se corta por eso
         if self.chosen and not self.spare:
             return None
-        best = self.air if self.air in ready else ready[0]
+        best = self.air if self.air in ready else self.following(ready, self.chosen)
         if not self.chosen:
             self.chosen = best.key
         return best
@@ -1537,7 +1543,7 @@ class Studio:
         fixed = self.cameras.get(self.voice)
         if can(fixed):
             return fixed
-        if not self.spare and self.chosen and self.air and not self.air.alive(now):
+        if not self.spare and self.chosen and not (self.air and self.air.alive(now)):
             return None  # una cámara de respaldo deshabilitada tampoco presta su voz
         if can(self.air) and self.air.kind != 'fly':
             return self.air
@@ -1663,8 +1669,6 @@ class Studio:
                 if self.air is c:
                     self.air = self.frozen = None
                     self.cut = True
-                    if self.out and not self.usable(ms()):
-                        self.out.close()
         if 'buferes' in m:
             self.waits = m['buferes']
             for c in self.cameras.values():
@@ -1674,10 +1678,17 @@ class Studio:
         if 'voz' in m:
             self.voice = m['voz']
         if 'aire' in m:
-            self.chosen = m['aire']
+            self.chosen = m['aire'] if m['aire'] and ('token' in m or self.known(m['aire'])) else None
             self.picked = bool(self.chosen and (not self.air or self.air.key != self.chosen))
         if self.chosen and not self.known(self.chosen):
-            self.chosen = None
+            # Apagaste la elegida. Con respaldo entra la que sigue. Sin él no entra ninguna hasta que tú digas,
+            # salvo que no hubiera otra prendida: entonces va la próxima que prendas.
+            if self.spare or not any(k not in self.off and k != self.chosen for k in self.kinds):
+                best = self.following(self.usable(ms()), self.chosen)
+                self.chosen = best.key if best else None
+            self.picked = False
+        if 'apagadas' in m and self.out and self.out.on and not self.air and not self.want(ms()):
+            self.out.close()              # no queda nada que mostrar: tu pantalla de espera entra ya, no la última imagen
         if self.voice and self.registered and self.voice not in self.kinds:
             self.voice = None
         if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
