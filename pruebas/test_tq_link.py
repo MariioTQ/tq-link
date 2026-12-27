@@ -173,6 +173,115 @@ class Feed(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class Panel(unittest.TestCase):
+    """Lo que llega de Kick Feed → TQ Link, sin red: [lines] hace de Ably."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.file, self.sent, self.did = os.path.join(self.dir.name, 'kickfeed'), [], []
+        with open(self.file, 'w') as f:
+            f.write('a' * 36)
+        self.server = 5_000_000.0   # la hora de Kick Feed no se parece a la de la Box
+        self.orders_channel = 'tqlk'
+
+        def send(url, message, auth=None, timeout=5):
+            self.sent.append((url, message))
+            return 200, {'ok': True, 'token': 'T', 'exp': (self.server + 3600) * 1000, 'now': self.server * 1000, 'c': 'tqlb',
+                         'o': self.orders_channel} if url == tq.KICKFEED else {}
+        self.feed = tq.KickFeed(self.file, send)
+
+    def order(self, id='0' * 12, at=0, name='cmd', **d):
+        return ['id: x', 'event: message', 'data: ' + json.dumps({'name': name, 'data': json.dumps(dict(d, id=id, at=(self.server + at) * 1000))}), '']
+
+    def hear(self, lines, act=None):
+        self.urls = []
+
+        def stream(url):
+            self.urls.append(url)
+            yield from lines
+        self.orders = tq.Orders(self.feed, act or (lambda d: self.did.append(d) or (True, 'Listo')), stream)
+        return self.orders.turn()
+
+    def acks(self):
+        return [json.loads(m['data']) for u, m in self.sent if m.get('name') == 'ack']
+
+    def test_order(self):
+        self.assertEqual(self.hear([':heartbeat', ''] + self.order(c='vin', on=True)), 1)
+        self.assertEqual((self.did[0]['c'], self.did[0]['on']), ('vin', True))
+        self.assertEqual(self.acks(), [{'id': '0' * 12, 'ok': True, 't': 'Listo'}])
+        self.assertTrue(self.feed.hurry)   # y luego luego cuenta cómo quedó
+        self.assertIn('channels=tqlk&accessToken=T', self.urls[0])
+
+    def test_repeated_is_done_once_but_answered_twice(self):
+        self.hear(self.order(c='tel') * 2)
+        self.assertEqual((len(self.did), len(self.acks())), (1, 2))
+
+    def test_ignored(self):
+        self.hear(self.order(at=-90, c='tel') + self.order(at=90, c='tel') + self.order(id='../x', c='tel') + self.order(name='st', c='tel') +
+                  ['data: {', '', 'data: []', '', 'data: {"name":"cmd","data":"5"}', ''])
+        self.assertEqual((self.did, self.acks()), ([], []))
+
+    def test_stops_obeying(self):
+        def lines():
+            yield from self.order(c='tel')
+            tq.link('quitar', self.dir.name)
+            yield from self.order(id='1' * 12, c='tel')
+        self.hear(lines())
+        self.assertEqual(len(self.did), 1)
+        self.assertEqual(self.orders.turn(), 5)   # ya ni se conecta
+
+    def test_waits(self):
+        self.orders_channel = None
+        self.assertEqual(self.hear([]), 300)   # un servidor de antes
+        self.feed.orders = 'tqlk'
+        self.assertEqual([self.orders.turn() for _ in range(8)], [2, 4, 8, 16, 32, 60, 60, 60])
+        self.assertEqual({u.split('/sse')[0] for u in self.urls}, set(tq.LISTEN))
+        self.assertGreater(self.hear(['event: error', 'data: {"code":40142}', '']), 1)
+        self.assertIsNone(self.feed.token)     # permiso vencido: pide otro
+
+    def test_real_connection(self):
+        import http.server
+        import threading
+        body = ''.join(x + '\n' for x in self.order(c='vin', on=False)).encode()
+
+        class Ably(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        with http.server.HTTPServer(('127.0.0.1', 0), Ably) as web:
+            threading.Thread(target=web.handle_request, daemon=True).start()
+            self.assertEqual(list(tq.stream('http://127.0.0.1:%d/sse' % web.server_port)), body.decode().split('\n')[:-1])
+
+    def test_faster_while_you_watch(self):
+        message = {'live': False, 'r': [], 'p': []}
+        for watched, count in ((True, 30), (False, 1)):
+            self.sent.clear()
+            self.feed.last = float('-inf')
+            for i in range(60):
+                self.feed.step(message, i, watched)
+            self.assertEqual(sum(m.get('name') == 'st' for _, m in self.sent), count)
+
+    def test_video_on_air(self):
+        """Con varias cámaras, a Kick Feed se le cuenta la que se ve."""
+        s = tq.Server(self.dir.name, 0)
+        self.assertIsNone(s.incoming())
+        s.cameras = {'kbps': 6000, 'alto': 1080, 'fps': 30}
+        self.assertEqual(s.incoming(), {'kbps': 6000, 'alto': 1080, 'fps': 30})
+        s.video = type('V', (), {'state': {'aire': 'b', 'entradas': [{'k': 'a', 'kbps': 1, 'alto': 2, 'fps': 3}, {'k': 'b', 'kbps': 4000, 'alto': 720, 'fps': 30}]}})()
+        self.assertEqual(s.incoming(), {'kbps': 4000, 'alto': 720, 'fps': 30})
+        s.video.state['aire'] = None
+        self.assertEqual(s.incoming(), {'kbps': 0, 'alto': 0, 'fps': 0})
+
+    def test_cams(self):
+        self.assertIsNone(tq.cams(None))
+        self.assertEqual(tq.cams([{'i': 'ab12', 'n': '<b>Pocket\n', 'on': 1, 's': 5, 'l': 'x', 'b': 300}, {'i': 'AA:BB:CC'}, 7]),
+                         [{'i': 'ab12', 'n': 'b Pocket', 'on': False, 's': '', 'l': '', 'b': None}])
+
+
 class Networks(unittest.TestCase):
     def test_all(self):
         with tempfile.TemporaryDirectory() as root:
@@ -318,6 +427,102 @@ class Live(unittest.TestCase):
         self.assertEqual(server.open, 0)
 
     @run
+    async def test_orders_from_kick_feed(self, server, port, folder):
+        id, key = 'tql-panel-12345678', 'K' * 32
+        server.book.add(id, 'Poco', key)
+
+        async def join():
+            r, w = await asyncio.open_connection('127.0.0.1', port)
+            w.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: a\r\n\r\n')
+            await r.readuntil(b'\r\n\r\n')
+
+            async def receive():
+                size = (await r.readexactly(2))[1]
+                if size == 126:
+                    size = struct.unpack('!H', await r.readexactly(2))[0]
+                return json.loads(await r.readexactly(size))
+
+            def send(m):
+                data = json.dumps(m).encode()
+                w.write(struct.pack('!BBH', 0x81, 0x80 | 126, len(data)) + bytes(4) + data)
+            hello = (await receive())['hello']['authentication']
+            send({'identify': {'id': id, 'name': 'Poco', 'tqLink': 'n' * 32, 'authentication': tq.answer(key, hello['salt'], hello['challenge'])}})
+            me = tq.Envelope(key, hello['challenge'], 'n' * 32, main=False)
+            return w, me, receive, send, me.read(await receive())['identified']['result']
+        w, me, receive, send, result = await join()
+        self.assertIn('ok', result)
+        asked, cam = [], {'i': 'ab12cd', 'n': 'Pocket 3', 'on': False, 's': 'Apagada', 'l': '', 'b': 80}
+        knows = [True]
+
+        async def app():
+            while True:
+                q = me.read(await receive()).get('request')
+                if not q:
+                    continue
+                op, data = next(iter(q['data'].items()))
+                asked.append(op)
+                if op == 'camera' and knows[0]:
+                    cam['on'] = data['on']
+                    a = {'camera': {'ok': data['i'] == cam['i'], 't': 'Prendiendo Pocket 3'}}
+                else:
+                    a = {'status': {'batteryPercentage': 70, 'tqCams': [cam]}} if op == 'status' else {}
+                send(me.wrap({'response': {'id': q['id'], 'data': a, 'result': {'ok' if a else 'unknownRequest': {}}}}))
+        task = asyncio.ensure_future(app())
+        await asyncio.sleep(1.3)
+        now = lambda: tq.summary(server.report())
+        p = now()['p'][0]
+        self.assertEqual((p['i'], p['off'], p['cams'][0]['n']), (tq.tag(id), False, 'Pocket 3'))
+        self.assertNotIn(id, json.dumps(now()))   # su identificación de verdad no sale
+        json.dumps(now(), allow_nan=False)
+        # Prender y apagar la cámara
+        order = lambda **d: server.order(dict(d, p=tq.tag(id)))
+        self.assertEqual(await order(c='cam', i='ab12cd', on=True), (True, 'Prendiendo Pocket 3'))
+        await asyncio.sleep(1.2)
+        self.assertTrue(now()['p'][0]['cams'][0]['on'])
+        knows[0] = False
+        ok, text = await order(c='cam', i='ab12cd', on=False)
+        self.assertEqual((ok, 'Actualiza TQ Link en Poco' in text), (False, True))
+        # Con el panel abierto se le pregunta más seguido
+        asked.clear()
+        await server.order({'c': 'mon', 's': 70})
+        await asyncio.sleep(4.5)
+        self.assertGreaterEqual(asked.count('status'), 2)
+        await server.order({'c': 'mon', 's': 0})
+        self.assertFalse(server.report()['viendo'])
+        # Dejar de usar sus datos: se quita su red, pero sigue conectado
+        tun = server.paths[id].tun
+        self.assertTrue((await order(c='tel', on=False))[0])
+        self.assertTrue(tun.closed)
+        await asyncio.sleep(1.2)
+        p = now()['p'][0]
+        self.assertEqual((p['on'], p['off'], p['s'], server.paths), (True, True, False, {}))
+        # Aunque se desconecte y regrese, sigue apagado
+        task.cancel()
+        w.close()
+        await asyncio.sleep(.3)
+        w, me, receive, send, result = await join()
+        self.assertEqual(('ok' in result, server.paths), (True, {}))
+        task = asyncio.ensure_future(app())
+        self.assertTrue((await order(c='tel', on=True))[0])
+        self.assertFalse(server.paths[id].tun.closed)
+        # Vincular a otro, sin reiniciar la Box
+        server.until = 0
+        self.assertEqual(now()['vin'], 0)
+        await server.order({'c': 'vin', 'on': True})
+        self.assertTrue(server.auto() and 590 < now()['vin'] <= 600)
+        await server.order({'c': 'vin', 'on': False})
+        self.assertFalse(server.auto())
+        # Olvidarlo
+        self.assertTrue((await order(c='olv'))[0])
+        self.assertEqual((now()['p'], server.paths, tq.Book(folder).phones), ([], {}, {}))
+        task.cancel()
+        w.close()
+        await asyncio.sleep(1.2)
+        # Órdenes que no se entienden
+        self.assertFalse((await order(c='tel', on=False))[0])
+        self.assertFalse((await server.order({'c': 'borrar'}))[0])
+
+    @run
     async def test_cameras_order(self, server, port, folder):
         """Con un teléfono hecho aquí: recibe a qué WiFi mandar la cámara, y solo si la quiere se le avisa seguido."""
         server.book.add('tql-camara-1234', 'Poco', 'K' * 32)
@@ -415,16 +620,20 @@ class Live(unittest.TestCase):
         self.assertEqual(server.paths, {})
         while 'cameras' not in await op():
             pass
-        self.assertEqual((server.report()['telefonos'], server.carried()), ([], {}))
+        # En Kick Feed sale para prender sus cámaras, pero como uno que no suma. Y no se le puede crear una red que nadie usa.
+        tel = lambda: [server.report()['telefonos'][0][k] for k in ('conectado', 'apagado', 'sumando', 'red')]
+        self.assertEqual((tel(), server.carried()), ([True, True, False, None], {}))
+        ok, text = await server.order({'c': 'tel', 'on': True, 'p': tq.tag(id)})
+        self.assertEqual((ok, 'solo maneja las cámaras' in text, server.paths), (False, True, {}))
         # Empieza a compartir: entra como siempre y saca a la otra conexión
         w2, _ = await enter(False)
         await asyncio.sleep(0.2)
         self.assertEqual((list(server.paths), server.phones[id].solo, server.gone), ([id], False, {}))
-        self.assertTrue(server.report()['telefonos'][0]['conectado'])
+        self.assertEqual(tel()[:2], [True, False])
         # Deja de compartir y sigue con las cámaras: su red se quita sola
         w3, op = await enter(True)
         await asyncio.sleep(0.2)
-        self.assertFalse(server.report()['telefonos'][0]['conectado'])
+        self.assertEqual(tel()[:3], [True, True, False])
         server.gone[id] -= tq.GRACE + 1
         await asyncio.sleep(1.3)
         self.assertEqual((server.paths, list(server.phones)), ({}, [id]))

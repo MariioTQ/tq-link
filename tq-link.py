@@ -26,10 +26,11 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -39,6 +40,8 @@ REGISTER = (b'\x92\x00', b'\x92\x01')
 GRACE = 15
 KICKFEED = 'https://kick-feed-mariotq.vercel.app/api/tql'
 ABLY = ('https://rest.ably.io', 'https://main.realtime.ably.net')
+LISTEN = ('https://realtime.ably.io', 'https://main.realtime.ably.net')
+PAIRING = 600
 DATA = '/var/lib/tq-link'
 # Grupo 14 (RFC 3526). El acuerdo de clave usa Diffie-Hellman, así que la clave nunca viaja por el WiFi.
 PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD'
@@ -272,6 +275,13 @@ class Book:
         self.phones[id] = {'nombre': name, 'clave': key}
         for old in list(self.phones)[:-32]:
             del self.phones[old]
+        self.save()
+
+    def forget(self, id):
+        if self.phones.pop(id, None):
+            self.save()
+
+    def save(self):
         temp = self.file + '.tmp'
         with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
             json.dump(self.phones, f, ensure_ascii=False, indent=2)
@@ -329,12 +339,35 @@ class Socket:
                 self.frame(10, data)
 
 
+def tag(id):
+    """Con qué se nombra un teléfono fuera de la Box: no sirve para hacerse pasar por él."""
+    return hashlib.sha256(('tq-link|' + id).encode()).hexdigest()[:10]
+
+
+def line(text, size):
+    return re.sub(r'[\x00-\x1f<>]', ' ', text).strip()[:size] if isinstance(text, str) else ''
+
+
+def cams(found):
+    """Las DJI que cuenta un teléfono. None = su app todavía no las cuenta."""
+    if not isinstance(found, list):
+        return None
+    out = []
+    for c in found[:6]:
+        if isinstance(c, dict) and re.fullmatch('[a-f0-9]{4,20}', str(c.get('i'))):
+            b = c.get('b')
+            out.append({'i': c['i'], 'n': line(c.get('n'), 30) or 'Cámara DJI', 'on': c.get('on') is True, 's': line(c.get('s'), 40),
+                        'l': c['l'] if c.get('l') in ('ok', 'voy', 'ojo', 'mal') else '', 'b': b if type(b) is int and 0 <= b <= 100 else None})
+    return out
+
+
 class Phone:
     def __init__(self, server, ws, own, peer, id, name, control, solo=False):
         self.server, self.ws, self.own, self.peer = server, ws, own, peer
         self.solo = solo   # solo maneja las cámaras: no presta sus datos, así que no tiene red en la Box
         self.id, self.name, self.control = id, name, control
         self.seq, self.asked, self.info = 0, {}, {}
+        self.waiting = {}   # lo que se pidió desde Kick Feed y espera respuesta: número → futuro
         self.goal = self.tunnel = None
         self.next = self.status = self.cameras = float('-inf')
         self.controls = False   # ya mandó su lista de cámaras: es una app que maneja varias
@@ -348,6 +381,17 @@ class Phone:
         self.asked = {k: v for k, v in self.asked.items() if v != op}
         self.asked[self.seq] = op
         self.send({'request': {'id': self.seq, 'data': {op: data}}})
+        return self.seq
+
+    async def request(self, op, data, seconds=5):
+        """Pide algo y espera la respuesta. None si no contestó o si su app todavía no conoce esa orden."""
+        future = asyncio.get_running_loop().create_future()
+        seq = self.ask(op, data)
+        self.waiting[seq] = future
+        try:
+            return await asyncio.wait_for(future, seconds)
+        finally:
+            self.waiting.pop(seq, None)
 
     def stop(self):
         if self.goal:
@@ -358,13 +402,13 @@ class Phone:
 
     def update(self, path):
         now = time.monotonic()
-        if now - self.status > 15:
+        if now - self.status >= (2 if self.server.watched() else 15):
             self.status = now
             self.ask('status', {})
         if now - self.cameras >= (1.5 if self.wants else 15):
             self.tell_cameras()
-        if self.solo:
-            return
+        if self.solo or not path:
+            return   # sin red: solo maneja las cámaras, o lo apagaste desde Kick Feed
         dest = path.dest()
         if dest != self.goal and self.goal:
             path.drop()
@@ -394,12 +438,17 @@ class Phone:
         r = message.get('response') or {}
         op = self.asked.pop(r.get('id'), None)
         data = (r.get('data') or {}).get(op) if 'ok' in (r.get('result') or {}) else None
+        future = self.waiting.get(r.get('id'))
+        if future and not future.done():
+            future.set_result(data)
         if op == 'status' and isinstance(data, dict):
             self.info = data
+            if self.id in self.server.seen:
+                self.server.seen[self.id]['info'] = data
         elif op == 'cameras':
             # Una app anterior no conoce esta orden y no contesta nada: se queda en False.
             self.wants = isinstance(data, dict) and data.get('on') is True
-        elif op == 'startTunnel' and self.goal and isinstance(data, dict):
+        elif op == 'startTunnel' and self.goal and path and isinstance(data, dict):
             port = data.get('port')
             if isinstance(port, int) and 0 < port < 65536 and path.dest() == self.goal:
                 self.tunnel = port
@@ -412,6 +461,8 @@ class Server:
         self.book, self.make, self.status, self.folder = Book(folder), tun, status, folder
         self.phones, self.paths, self.gone, self.open = {}, {}, {}, 0
         self.seen = {}   # los de esta encendida, aunque ya no estén: id → {nombre, info, datos}
+        self.off = set()   # los que apagaste desde Kick Feed. Al reiniciar la Box vuelven a sumar todos
+        self.eyes = float('-inf')   # hasta cuándo está abierto el panel de Kick Feed
         self.cameras = None   # lo que se le cuenta a la app para prender las DJI (ver Cameras)
         self.video = None     # el proceso que recibe las cámaras (ver Video)
         self.until = float('inf') if window < 0 else time.monotonic() + window
@@ -430,6 +481,9 @@ class Server:
         for phone in self.phones.values():
             if phone.controls:
                 phone.tell_cameras()
+
+    def watched(self):
+        return time.monotonic() < self.eyes
 
     async def serve(self, reader, writer):
         phone = None
@@ -456,7 +510,8 @@ class Server:
             if phone and self.phones.get(phone.id) is phone:
                 del self.phones[phone.id]
                 if not phone.solo:
-                    self.paths[phone.id].drop()
+                    if phone.id in self.paths:
+                        self.paths[phone.id].drop()
                     self.gone[phone.id] = time.monotonic()
                 log('%s se desconectó' % phone.name)
 
@@ -497,32 +552,99 @@ class Server:
             if id in self.paths:   # dejó de prestar sus datos: su red se quita como si se hubiera ido
                 self.paths[id].drop()
                 self.gone.setdefault(id, time.monotonic())
-            return self.welcome(phone, old, 'para manejar las cámaras')
-        if id not in self.paths:
-            used = {p.slot for p in self.paths.values()}
-            free = [n for n in range(1, LIMIT + 1) if n not in used]
-            if not free:
-                raise ValueError('ya hay %d teléfonos' % LIMIT)
-            try:
-                path = Path(self.make(free[0], name))
-            except (OSError, RuntimeError) as e:
-                log('No se pudo crear la red de %s: %s' % (name, e))
-                raise ValueError('sin red')
-            path.slot = free[0]
-            self.paths[id] = path
-        self.paths[id].drop()
-        self.gone.pop(id, None)
+        else:
+            if id not in self.off:
+                self.plug(id, name)
+                self.paths[id].drop()
+            self.gone.pop(id, None)
         phone.info = self.seen.get(id, {}).get('info', {})
         self.seen[id] = {'nombre': name, 'info': phone.info, 'datos': self.seen.get(id, {}).get('datos', 0)}
-        return self.welcome(phone, old, 'como %s' % self.paths[id].tun.dev)
-
-    def welcome(self, phone, old, how):
-        self.phones[phone.id] = phone
+        self.phones[id] = phone
         if old:
             old.ws.writer.close()
         phone.send({'identified': {'result': {'ok': {}}}})
-        log('%s conectado %s' % (phone.name, how))
+        log('%s conectado %s' % (name, 'para manejar las cámaras' if phone.solo else 'como ' + self.paths[id].tun.dev if id in self.paths
+                                 else 'sin sumar: lo apagaste desde Kick Feed'))
         return phone
+
+    def plug(self, id, name):
+        """Le crea su red a un teléfono, si no la tiene."""
+        if id in self.paths:
+            return
+        used = {p.slot for p in self.paths.values()}
+        free = [n for n in range(1, LIMIT + 1) if n not in used]
+        if not free:
+            raise ValueError('ya hay %d teléfonos' % LIMIT)
+        try:
+            path = Path(self.make(free[0], name))
+        except (OSError, RuntimeError) as e:
+            log('No se pudo crear la red de %s: %s' % (name, e))
+            raise ValueError('sin red')
+        path.slot = free[0]
+        self.paths[id] = path
+
+    def unplug(self, id):
+        path = self.paths.pop(id, None)
+        if path:
+            self.seen[id]['datos'] += path.up + path.down
+            path.close()
+
+    # ---- Lo que se pide desde Kick Feed. Regresa (bien, texto) ----
+
+    async def order(self, d):
+        now, c, on = time.monotonic(), d.get('c'), d.get('on')
+        if c == 'mon':
+            s = d.get('s')
+            self.eyes = now + max(0, min(180, s)) if isinstance(s, (int, float)) else now
+            return True, ''
+        if c == 'vin' and isinstance(on, bool):
+            self.until = now + PAIRING if on else now
+            log('Kick Feed %s los teléfonos nuevos' % ('deja entrar a' if on else 'ya no deja entrar a'))
+            return True, 'Abre TQ Link en el teléfono y toca Buscar mi BELABOX' if on else 'Ya no entran teléfonos nuevos'
+        id = next((x for x in self.seen if tag(x) == d.get('p')), None)
+        if not id:
+            return False, 'Ese teléfono ya no está en tu BELABOX'
+        name, phone = self.seen[id]['nombre'], self.phones.get(id)
+        if c == 'tel' and isinstance(on, bool):
+            if on:
+                self.off.discard(id)
+                if phone and phone.solo:
+                    return False, '%s solo maneja las cámaras. Para que sume, prende la conexión en TQ Link, en ese teléfono' % name
+                if phone:
+                    try:
+                        self.plug(id, name)
+                    except ValueError as e:
+                        self.off.add(id)
+                        return False, 'No pude prender %s: %s' % (name, e)
+            else:
+                self.off.add(id)
+                if phone:
+                    phone.stop()
+                self.unplug(id)
+            log('Kick Feed %s %s' % ('prendió' if on else 'apagó', name))
+            return True, '%s ya puede sumar' % name if on else '%s ya no suma' % name
+        if c == 'olv':
+            self.unplug(id)
+            self.book.forget(id)
+            self.off.discard(id)
+            for d in (self.phones, self.gone, self.seen):
+                d.pop(id, None)
+            if phone:
+                phone.ws.writer.close()
+            log('Kick Feed olvidó %s' % name)
+            return True, 'Tu BELABOX olvidó %s' % name
+        if c == 'cam' and isinstance(on, bool):
+            if not phone:
+                return False, '%s está desconectado: él prende la cámara' % name
+            try:
+                r = await phone.request('camera', {'i': str(d.get('i') or '')[:20], 'on': on})
+            except asyncio.TimeoutError:
+                return False, '%s no contestó' % name
+            phone.status = float('-inf')   # que cuente luego luego cómo quedó
+            if not isinstance(r, dict):
+                return False, 'Actualiza TQ Link en %s para prender sus cámaras desde aquí' % name
+            return r.get('ok') is True, line(r.get('t'), 120) or ('Listo' if r.get('ok') is True else 'No se pudo')
+        return False, 'Tu BELABOX no conoce esa orden: actualiza TQ Link'
 
     @staticmethod
     def who(m, expected=None):
@@ -535,29 +657,37 @@ class Server:
         now = time.monotonic()
         for id, phone in self.phones.items():
             phone.update(self.paths.get(id))
-            if not phone.solo:
+            if id in self.seen:
                 self.seen[id]['info'] = phone.info
         for path in self.paths.values():
             path.measure()
         for id in [k for k, t in self.gone.items() if now - t > GRACE]:
             del self.gone[id]
-            path = self.paths.pop(id)
-            self.seen[id]['datos'] += path.up + path.down
-            path.close()
+            self.unplug(id)
+
+    def incoming(self):
+        """El video que se ve ahora, para Kick Feed."""
+        state = self.video.state if self.video else self.cameras
+        if not state:
+            return None
+        shown = next((e for e in state['entradas'] if e['k'] == state['aire']), {}) if 'entradas' in state else state
+        return {k: shown.get(k, 0) for k in ('kbps', 'alto', 'fps')}
 
     def report(self):
         """Para otros programas de la Box, como el puente con Kick Feed. Sin claves ni direcciones."""
         now, phones = time.monotonic(), []
         for id, seen in self.seen.items():
             path, info, phone = self.paths.get(id), seen['info'], self.phones.get(id)
-            phones.append({'red': path.tun.dev if path else None, 'nombre': seen['nombre'],
-                           'conectado': bool(phone and not phone.solo),
+            phones.append({'id': tag(id), 'camaras': cams(info.get('tqCams')), 'red': path.tun.dev if path else None, 'nombre': seen['nombre'],
+                           # El que solo maneja las cámaras tampoco suma: para Kick Feed es uno apagado, con sus cámaras a la mano.
+                           'conectado': bool(phone), 'apagado': id in self.off or bool(phone and phone.solo),
                            'sumando': bool(path and path.phone and path.dest() and now - path.heard < 5),
                            'mbps': round(path.rate * 8 / 1e6, 1) if path else 0,
                            'datos': seen['datos'] + (path.up + path.down if path else 0),
                            'bateria': info.get('batteryPercentage'), 'temperatura': info.get('tempDeci'),
                            'compania': str(info.get('tqOp') or '')[:20] or None, 'senal': info.get('tqSg'), 'tipo': info.get('tqGen')})
-        return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones,
+        return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones, 'viendo': self.watched(),
+                'vincular': round(min(86400, max(0, self.until - now))), 'video': self.incoming(),
                 'pid': os.getpid(), 'entradaVideo': Studio.PORT if self.video and self.video.state else None,
                 'transmitiendo': any(p.dest() for p in self.paths.values())}
 
@@ -565,7 +695,7 @@ class Server:
         """Lo que se manda a los teléfonos por cada dirección de la Box: {dirección: bytes por segundo}."""
         out = {}
         for id, phone in self.phones.items():
-            if not phone.solo:
+            if not phone.solo and id in self.paths:
                 out[phone.own] = out.get(phone.own, 0) + self.paths[id].rate
         return out
 
@@ -2591,21 +2721,29 @@ def post(url, message, auth=None, timeout=5):
 
 def summary(report, nets=(), live=False):
     """Lo mismo que el reporte, con nombres cortos: es lo que sale a internet."""
-    return {'v': report['version'], 'live': report['transmitiendo'] or live, 'r': list(nets), 'p': [
-        {'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
+    video = report.get('video')
+    return {'v': report['version'], 'ct': 1, 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
+            'vi': {'k': video['kbps'], 'h': video['alto'], 'f': video['fps']} if video else None, 'p': [
+        {'i': t.get('id'), 'off': t.get('apagado', False), 'cams': t.get('camaras'), 'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
          'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
         for t in report['telefonos'][-8:]]}
 
 
 class KickFeed:
-    """Manda el estado de las redes a Kick Feed. Su token solo sirve para eso."""
+    """Manda el estado de las redes a Kick Feed y recibe lo que pides ahí. Su token solo sirve para eso."""
     def __init__(self, file, send=post):
         self.file, self.post = file, send
         self.stamp = self.key = self.token = self.channel = None
         self.expires = self.last = self.wait = float('-inf')
         self.shape, self.fails = None, 0
+        self.orders, self.ahead, self.hurry = None, 0, False
+        self.lock = threading.RLock()   # lo usan dos hilos: el que cuenta y el que escucha
 
     def load(self):
+        with self.lock:
+            return self.read()
+
+    def read(self):
         try:
             stamp = os.stat(self.file).st_mtime_ns
         except OSError:
@@ -2623,37 +2761,148 @@ class KickFeed:
         """Segundos entre avisos: pocos mientras transmites, casi ninguno si no hay nada conectado."""
         return 5 if message['live'] else 60 if message['r'] or any(p['on'] for p in message['p']) else 1800
 
-    def step(self, message, now):
-        """Un intento. Corre fuera del hilo que mueve el video."""
-        if not self.load() or now < self.wait:
-            return
-        shape = [message['live']] + [(p['n'], p['on'], p['s']) for p in message['p']] + [(r['n'], r['u']) for r in message['r']]
-        if now - self.last < (3 if shape != self.shape else self.pace(message)):
-            return
-        if not self.token or now > self.expires:
+    def step(self, message, now, watched=False):
+        """Un intento. Corre fuera del hilo que mueve el video. Con el panel de Kick Feed abierto se cuenta cada 2 s."""
+        with self.lock:
+            if not self.load() or now < self.wait:
+                return
+            shape = [message['live'], message.get('vin', 0) > 0] + [(r['n'], r['u']) for r in message['r']] + [
+                (p['n'], p['on'], p['s'], p.get('off'), [(c['i'], c['on'], c['s']) for c in p.get('cams') or []]) for p in message['p']]
+            if not self.hurry and now - self.last < min(2 if watched else 1800, 3 if shape != self.shape else self.pace(message)):
+                return
+            if not self.permit(now):
+                return
+            if self.publish('st', message):
+                self.last, self.shape, self.fails, self.hurry = now, shape, 0, False
+            else:
+                self.fail(now)
+
+    def permit(self, now):
+        """Con el token de la Box se pide un permiso de 1 h para contar cómo va y para oír las órdenes."""
+        with self.lock:
+            if self.token and now <= self.expires:
+                return True
+            if not self.load() or now < self.wait:
+                return False
             code, r = self.post(KICKFEED, {'bx': self.key, 'a': 'rt', 'v': VERSION})
             if code == 403:
                 log('Kick Feed no reconoce este token. Cópialo de nuevo.')
                 self.key = None   # no se insiste hasta que lo cambien
-                return
+                return False
             if code != 200 or not r:
-                return self.fail(now)
-            self.token, self.channel = r['token'], r['c']
+                self.fail(now)
+                return False
+            self.token, self.channel, self.orders = r['token'], r['c'], r.get('o')
             self.expires = now + max(60, (r['exp'] - r['now']) / 1000 - 120)
-        for host in ABLY:
-            code, _ = self.post('%s/channels/%s/messages' % (host, self.channel), {'name': 'st', 'data': json.dumps(message, ensure_ascii=False)}, self.token)
-            if 200 <= code < 300:
-                self.last, self.shape, self.fails = now, shape, 0
-                return
-            if code in (401, 403):
-                self.token = None
-            if 400 <= code < 500:
-                break
-        self.fail(now)
+            self.ahead = r['now'] / 1000 - now   # la hora de Kick Feed: el reloj de la Box puede estar mal
+            return True
+
+    def publish(self, name, message):
+        with self.lock:
+            for host in ABLY:
+                code, _ = self.post('%s/channels/%s/messages' % (host, self.channel), {'name': name, 'data': json.dumps(message, ensure_ascii=False)}, self.token)
+                if 200 <= code < 300:
+                    return True
+                if code in (401, 403):
+                    self.token = None
+                if 400 <= code < 500:
+                    break
+            return False
 
     def fail(self, now):
         self.fails += 1
         self.wait = now + min(120, 3 * 2 ** min(self.fails, 6))
+
+
+def stream(url):
+    """Renglones que llegan por una conexión que se queda abierta. Ably dice «sigo aquí» cada 15 s."""
+    request = urllib.request.Request(url, headers={'Accept': 'text/event-stream', 'User-Agent': 'tq-link/' + VERSION})
+    with urllib.request.urlopen(request, timeout=35) as r:
+        for text in r:
+            yield text.decode('utf-8', 'replace').rstrip('\r\n')
+
+
+class Orders:
+    """Lo que pides en Kick Feed → TQ Link. Solo tu servidor de Kick Feed puede publicar en ese canal, con tu clave.
+    Corre en su propio hilo: [act] hace la orden en el hilo del video y regresa (bien, texto)."""
+    FRESH = 60
+
+    def __init__(self, feed, act, stream=stream):
+        self.feed, self.act, self.stream = feed, act, stream
+        self.done, self.fails, self.host = {}, 0, 0
+
+    def run(self):
+        while True:
+            time.sleep(self.turn())
+
+    def turn(self):
+        """Una conexión completa. Regresa cuántos segundos esperar para la siguiente."""
+        try:
+            if not self.feed.load():
+                return 5
+            if not self.feed.permit(time.monotonic()):
+                return 10
+            if not self.feed.orders:
+                return 300   # tu servidor todavía no manda órdenes
+            if self.listen():
+                self.fails = 0
+                return 1
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (401, 403):
+                with self.feed.lock:
+                    self.feed.token = None
+        except Exception as e:   # nada de aquí puede tumbar la transmisión
+            if not isinstance(e, (OSError, ValueError)):
+                log('Órdenes: %s' % type(e).__name__)
+        self.fails += 1
+        self.host += 1
+        return min(60, 2 ** min(self.fails, 6))
+
+    def listen(self):
+        token = self.feed.token
+        url = '%s/sse?v=1.2&heartbeats=true&channels=%s&accessToken=%s' % (
+            LISTEN[self.host % len(LISTEN)], urllib.parse.quote(self.feed.orders, safe=''), urllib.parse.quote(token, safe=''))
+        kind, data, heard = '', [], False
+        for text in self.stream(url):
+            heard = True
+            # Quitaste Kick Feed, cambiaste el token o el permiso está por vencer: se deja de obedecer.
+            if not self.feed.load() or self.feed.token != token or time.monotonic() > self.feed.expires:
+                return True
+            if text.startswith('event:'):
+                kind = text[6:].strip()
+            elif text.startswith('data:'):
+                data.append(text[5:].strip())
+            elif not text:
+                if kind == 'error':
+                    with self.feed.lock:
+                        self.feed.token = None
+                    return False
+                if data:
+                    self.receive('\n'.join(data))
+                kind, data = '', []
+        return heard
+
+    def receive(self, text):
+        try:
+            message = json.loads(text)
+            d = message['data']
+            d = json.loads(d) if isinstance(d, str) else d
+            if message.get('name') != 'cmd' or not re.fullmatch('[a-f0-9]{12}', d['id']) or \
+                    abs(d['at'] / 1000 - self.feed.ahead - time.monotonic()) > self.FRESH:
+                return
+        except (ValueError, KeyError, TypeError):
+            return
+        id = d['id']
+        if id not in self.done:
+            self.done[id] = self.act(d)
+            for old in list(self.done)[:-40]:
+                del self.done[old]
+        # Kick Feed repite la orden si no le llegó la respuesta: no se hace dos veces, solo se le contesta otra vez.
+        ok, answer = self.done[id]
+        if d.get('c') != 'mon':
+            self.feed.publish('ack', {'id': id, 'ok': ok, 't': answer})
+        self.feed.hurry = True
 
 
 async def tell(server, feed):
@@ -2667,7 +2916,7 @@ async def tell(server, feed):
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
             nets.next = now + 15
             log('Redes: %s' % type(e).__name__)
-        feed.step(summary(report, nets.list, nets.live), now)
+        feed.step(summary(report, nets.list, nets.live), now, report['viendo'])
     while True:
         try:
             await loop.run_in_executor(None, beat, server.report(), server.carried(), time.monotonic())
@@ -2718,7 +2967,10 @@ async def main(a):
     server.video.told = server.tell_cameras
     video = asyncio.ensure_future(server.video.run())
     cameras = asyncio.ensure_future(watch(server, Cameras()))
-    feed = asyncio.ensure_future(tell(server, KickFeed(os.path.join(server.folder, 'kickfeed'))))
+    kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
+    feed = asyncio.ensure_future(tell(server, kickfeed))
+    orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))
+    threading.Thread(target=orders.run, daemon=True).start()
     try:
         await stop.wait()
     finally:
