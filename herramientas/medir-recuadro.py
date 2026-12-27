@@ -2,7 +2,7 @@
 """¿Aguanta esta BELABOX dos imágenes a la vez, una grande y otra en un recuadro?
 
 Solo mide. No instala, no cambia permisos, no toca BELABOX ni TQ Link, y borra sus videos de prueba al terminar.
-    sudo python3 medir-recuadro.py          unos 3 minutos, fuera del directo
+    sudo python3 medir-recuadro.py          cerca de un minuto, fuera del directo
 Usa la misma biblioteca de video que BELABOX (GStreamer) sin gst-launch ni gst-inspect, que en la Box no vienen.
 """
 import ctypes as c
@@ -18,7 +18,7 @@ import time
 PC = os.environ.get('TQ_PC')     # para ensayar este archivo en una PC sin piezas de Rockchip: ahí sus números no dicen nada
 DECO = 'avdec_h264' if PC else 'mppvideodec'
 H265 = 'videoconvert ! x265enc speed-preset=ultrafast' if PC else 'mpph265enc zero-copy-pkt=0 qp-max=51 gop=60'
-CUADROS, SEGUNDOS = (300, 5) if PC else (1500, 50)
+CUADROS = 300 if PC else 750      # 25 s de video: basta para saber si alcanza. El calor de un directo largo se mide aparte
 PIEZAS = [DECO, H265.split(' ! ')[-1].split()[0], 'compositor', 'rtmpsrc', 'flvdemux', 'flvmux', 'h264parse', 'h265parse', 'videotestsrc', 'videorate', 'textoverlay']
 
 
@@ -174,10 +174,10 @@ def medir(folder, env):
     if not best:
         sys.exit('RESULTADO: no pudo mezclar.')
     before = cpu()
-    r = pedir(env, 'correr', mezcla('true', small if rga > plain else ''), SEGUNDOS + 40)
+    r = pedir(env, 'correr', mezcla('true', small if rga > plain else ''), CUADROS // 30 + 40)
     after = cpu()
     busy = 100 - 100 * (after[1] - before[1]) / max(after[0] - before[0], 1)
-    late = 0 if 'error' in r else r['s'] - SEGUNDOS * CUADROS / (SEGUNDOS * 30)
+    late = 0 if 'error' in r else r['s'] - CUADROS / 30
     print('5 A velocidad real, %d s: %s · procesador %d %%' % (CUADROS // 30, r.get('error') or ('parejo' if late < 2 else '%.0f s de retraso' % late), busy))
     print('Temperatura al terminar: %d °C' % calor())
     good = 'error' not in r and late < 2
