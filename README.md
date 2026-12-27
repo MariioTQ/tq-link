@@ -4,9 +4,20 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Entra a tu BELABOX por SSH (`ssh user@belabox.local`) y pega:
+Versión de prueba 1.4.3. Descarga el archivo **install.sh de esta versión**. La rama `main` aún puede tener una versión anterior. Haz la instalación fuera del directo.
 
-    wget -q -O - https://raw.githubusercontent.com/MariioTQ/tq-link/main/install.sh | sudo sh
+Desde la carpeta donde lo descargaste, copia el instalador y entra por SSH:
+
+    scp install.sh user@belabox.local:install.sh
+    ssh user@belabox.local
+
+En la Box ejecuta:
+
+    sudo sh install.sh
+
+Confirma que indica **1.4.3** y que recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
+
+    sudo journalctl -u tq-link -n 50 --no-pager
 
 La contraseña la muestra BELABOX en su panel, en los ajustes de desarrollador.
 
@@ -40,9 +51,11 @@ En **Ajustes** de cada cámara eliges:
 **Qué pasa cuando algo falla:**
 
 - Si se corta la cámara que va al aire, entra otra que esté conectada y, cuando la primera vuelve y lleva 5 segundos pareja, regresa sola. Se puede apagar en la app.
-- Si no hay otra, se queda fija la última imagen. BELABOX no se detiene.
+- Si no hay otra, se queda fijo el último cuadro completo. Puede ser ligeramente anterior a lo último que viste. BELABOX no se detiene.
 - Si en 20 segundos no volvió ninguna, se suelta la señal para que en OBS entre tu pantalla de espera.
 - El sonido sale de la cámara al aire, o de la que tú fijes. El dron nunca se usa solo como micrófono.
+
+Apagar una entrada la desconecta en cuanto la Box recibe la orden. Si el teléfono pierde la conexión, detén también el envío en el dispositivo y revisa la salida en OBS. Para el dron o una voz fija conviene empezar con el mismo búfer en todas y comprobar la sincronía con una palmada.
 
 Las cámaras entran por el puerto 1937 con una llave propia de tu Box: otro equipo del mismo WiFi no puede meterse sin ella. TQ Link junta todo en una sola señal continua y se la pasa a BELABOX por su RTMP de siempre (puerto 1935). Si ya mandas otra cosa directo a ese puerto, TQ Link no se la quita: te avisa.
 
@@ -60,7 +73,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 ## Quitar
 
-    wget -q -O - https://raw.githubusercontent.com/MariioTQ/tq-link/main/install.sh | sudo sh -s quitar
+    sudo sh install.sh quitar
 
 ## Ver qué hace
 

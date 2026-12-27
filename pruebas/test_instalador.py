@@ -29,7 +29,7 @@ class Installer(unittest.TestCase):
         self.stub('id', 'echo ${WHO:-0}')
         self.stub('sleep', ':')
         self.stub('journalctl', 'echo motivo')
-        self.stub('python3', 'case "$2" in *create_connection*) exit ${ENTRY:-0};; esac\nexec "%s" "$@"' % sys.executable.replace('\\', '/'))
+        self.stub('python3', 'case "$*" in *create_connection*) exit ${ENTRY:-0};; esac\nexec "%s" "$@"' % sys.executable.replace('\\', '/'))
         if not shutil.which('install', path=os.path.dirname(SH)):   # el sh de Git para Windows no lo trae
             self.stub('install', 'while [ $# -gt 2 ]; do shift; done\ncp "$1" "$2"')
         for x in ('usr/bin/ip', 'usr/sbin/avahi-daemon'):
@@ -78,10 +78,21 @@ class Installer(unittest.TestCase):
 
     def test_says_if_the_cameras_have_no_way_in(self):
         code, out = self.sh(ENTRY='1')
-        self.assertEqual(code, 0, out)
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("está listo", out)
         self.assertIn('OJO', out)
         self.assertIn('motivo', out)
         self.assertNotIn('Ya recibe varias', out)
+
+    def test_does_not_downgrade(self):
+        bin = self.files()[0]
+        newer = b"VERSION = '1.12.0'\n"
+        with open(bin, 'wb') as f:
+            f.write(newer)
+        code, out = self.sh()
+        self.assertNotEqual(code, 0)
+        self.assertIn('más reciente', out)
+        self.assertEqual(read(bin), newer)
 
     def test_refuses_before_touching(self):
         self.assertEqual(self.sh(WHO='1000')[0], 1)

@@ -56,7 +56,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.4.2'
+VERSION = '1.4.3'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -585,6 +585,7 @@ class Server:
                            'bateria': info.get('batteryPercentage'), 'temperatura': info.get('tempDeci'),
                            'compania': str(info.get('tqOp') or '')[:20] or None, 'senal': info.get('tqSg'), 'tipo': info.get('tqGen')})
         return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones,
+                'pid': os.getpid(), 'entradaVideo': Studio.PORT if self.video and self.video.state else None,
                 'transmitiendo': any(p.dest() for p in self.paths.values())}
 
     def carried(self):
@@ -865,6 +866,7 @@ class Chunks:
 
     def __init__(self):
         self.buf, self.size, self.streams = bytearray(), 128, {}
+        self.pending = 0  # suma de los mensajes en curso, incluso entre canales distintos
 
     def feed(self, data):
         """Los mensajes que ya quedaron completos: [(tipo, hora en ms, datos)]."""
@@ -907,17 +909,18 @@ class Chunks:
                     # Pasadas 4 h 39 min unos equipos repiten la hora en cada trozo y otros no: se lee si de verdad viene.
                     if end - p < 4:
                         break
-                    if int.from_bytes(buf[p:p + 4], 'big') == delta:
+                    if s.body is None or int.from_bytes(buf[p:p + 4], 'big') == delta:
                         p += 4
                 if s.body is None:
                     ts += delta
-            if size > self.MOST or (kind != 9 and size > 1 << 20):
+            if (s.body is None and size > self.MOST - self.pending) or (kind != 9 and size > 1 << 20):
                 raise ValueError('mensaje enorme')
             missing = size - len(s.body or b'')
             n = min(missing, self.size)
             if end - p < n:
                 break
             if s.body is None:
+                self.pending += size
                 s.body = bytearray()
             s.ts, s.delta, s.size, s.kind, s.long = ts, delta, size, kind, long
             s.body += buf[p:p + n]
@@ -934,11 +937,13 @@ class Chunks:
             if missing:
                 continue
             body, s.body = bytes(s.body), None
+            self.pending -= size
             if kind == 1 and size == 4:
                 self.size = max(1, int.from_bytes(body, 'big') & 0x7FFFFFFF)
             elif kind == 2 and size == 4:
                 other = self.streams.get(int.from_bytes(body, 'big'))
-                if other:
+                if other and other.body is not None:
+                    self.pending -= other.size
                     other.body = None
             else:
                 found.append((kind, ts, body))
@@ -1033,9 +1038,23 @@ class Camera:
         self.last, self.least = float('-inf'), float('inf')
         self.video = self.sound = self.hold = float('-inf')
         self.line.clear()
+        self.queued = 0
         self.good = None             # desde cuándo llega bien, sin interrupciones
         self.count = [0, 0]          # cuadros y bytes de este segundo
         self.fps = self.kbps = 0.0
+
+    def reconnect(self):
+        if not self.line:
+            self.start()
+            return
+        # Lo ya recibido aún pertenece a la conexión anterior. No mezclar sus
+        # encabezados con los de la nueva ni vaciar varios segundos de video.
+        if self.line[-1][1] != 0:
+            self.line.append((self.line[-1][0], 0, b''))
+        self.offset = self.lag = self.good = None
+        self.last, self.least = float('-inf'), float('inf')
+        self.since = self.turn = ms()
+        self.late = self.slow = 0
 
     def clock(self, ts, now):
         """Hora de la cámara → hora de aquí. El cuadro que menos tardó en llegar dice cuál es la diferencia."""
@@ -1140,7 +1159,8 @@ class Incoming(asyncio.Protocol):
             self.control(4, b'\0\x07' + body[2:6])
         elif kind in (5, 6) and len(body) >= 4:
             n = struct.unpack_from('!I', body)[0]
-            self.window = max(128, n if kind == 5 else min(n, self.window))
+            if n:
+                self.window = max(128, n if kind == 5 else min(n, self.window))
         elif kind == 20 or kind == 17 and body:
             self.command(unamf(body if kind == 20 else body[1:]))
 
@@ -1148,7 +1168,7 @@ class Incoming(asyncio.Protocol):
         v += [None] * (4 - len(v))
         name, n = v[0], v[1] or 0
         if name == 'connect':
-            self.app = str((v[2] or {}).get('app') or '')
+            self.app = str(v[2].get('app') or '') if isinstance(v[2], dict) else ''
             self.control(5, struct.pack('!I', 2500000))
             self.control(6, struct.pack('!IB', 2500000, 2))
             self.control(1, struct.pack('!I', 4096))
@@ -1241,12 +1261,15 @@ class Studio:
     · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
     · Si la del aire se corta, deja fija su última imagen y, si hay otra, la pone. BELABOX no llega a notarlo.
     · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
+    # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=256M.
+    QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
 
     def __init__(self, out=('127.0.0.1', 1935)):
         self.target, self.links, self.cameras = out, [], {}
         self.token, self.kinds, self.off, self.waits = None, {}, set(), {}
         self.alarm = lambda at: None      # pide que se llame a flow() a esa hora
+        self.registered = False
         self.chosen = self.voice = None
         self.spare = True
         self.refused = self.measured = float('-inf')
@@ -1256,7 +1279,8 @@ class Studio:
     # --- Entradas ---
 
     def known(self, key):
-        return bool(self.token and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key))
+        return bool(self.token and key not in self.off and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key)
+                    and (not self.registered or key in self.kinds or key == self.token + '-cam'))
 
     def kind(self, key):
         tail = key.split('-', 1)[-1]
@@ -1289,12 +1313,12 @@ class Studio:
             self.silent(link)
         # La misma llave otra vez: la cámara se reconectó y la conexión anterior se quedó colgada. Vale la nueva.
         old, still = camera.link, camera.still
-        camera.start()
+        camera.reconnect()
         camera.kind, camera.link, link.camera, camera.wait = self.kind(key), link, camera, self.waits.get(key, 0)
         if old:
             old.camera = None
             old.transport.abort()
-        if self.air is camera:
+        if self.air is camera and not camera.line:
             self.cut = True
             self.frozen = still or self.frozen
         log('%s ya manda video' % key.split('-', 1)[-1])
@@ -1303,6 +1327,21 @@ class Studio:
 
     def take(self, camera, kind, ts, body):
         """Lo que llega espera el búfer de su cámara y sale a la hora que le toca: así un tropiezo del WiFi no se nota."""
+        if camera.key in self.off or not body:
+            return
+        # RTMP mejorado avc1 -> AVC clásico, que entiende el receptor local de BELABOX.
+        if kind == 9 and body[0] & 0x80 and body[1:5] == b'avc1':
+            frame, tag = bytes([(body[0] & 0x70) | 7]), body[0] & 15
+            if tag == 0:
+                body = frame + bytes(4) + body[5:]
+            elif tag == 1 and len(body) > 8:
+                body = frame + b'\x01' + body[5:]
+            elif tag == 3:
+                body = frame + b'\x01' + bytes(3) + body[5:]
+            else:
+                return
+        if (kind == 8 or body[1:2] == b'\0') and len(body) > 256 << 10:
+            raise ValueError('audio o encabezado demasiado grande')
         now = ms()
         camera.count[1] += len(body)
         # Los encabezados no traen buena hora: van detrás de lo último que llegó.
@@ -1313,11 +1352,26 @@ class Studio:
             at = camera.line[-1][0] if camera.line else now
         if not camera.line and at - now < 1:
             return self.play(camera, kind, at, body)
+        if (len(camera.line) >= self.FRAME_LIMIT or camera.queued + len(body) > self.QUEUE_LIMIT
+                or sum(c.queued for c in self.cameras.values()) + len(body) > self.TOTAL_LIMIT):
+            log('Búfer lleno: se reconecta solo la entrada afectada')
+            if camera.link:
+                link = camera.link
+                self.silent(link)
+                link.transport.abort()
+            return
+        camera.queued += len(body)
         camera.line.append((at, kind, body))
         if len(camera.line) == 1:
             self.alarm(at)
 
     def play(self, camera, kind, at, body):
+        if kind == 0:   # aquí termina la parte guardada de la conexión anterior
+            camera.avc = camera.aac = camera.still = camera.wrong = None
+            camera.video = camera.sound = float('-inf')
+            if self.air is camera:
+                self.cut = True
+            return
         (self.sound if kind == 8 else self.video)(camera, at, body)
 
     def flow(self):
@@ -1333,6 +1387,7 @@ class Studio:
     @staticmethod
     def next(camera):
         at, kind, body = camera.line.popleft()
+        camera.queued -= len(body)
         return kind, at, body
 
     def stretch(self, camera, wait):
@@ -1348,7 +1403,7 @@ class Studio:
                 if camera.line[0][0] > now:
                     break
                 kind, at, body = self.next(camera)
-                if body[1:2] == b'\0':
+                if kind == 0 or body[1:2] == b'\0':
                     self.play(camera, kind, at, body)
                 elif kind == 9 and camera is self.air:
                     self.cut = True       # falta un pedazo: sigue en el próximo cuadro completo
@@ -1363,6 +1418,10 @@ class Studio:
         if len(body) < 6 or body[1] > 1:
             return
         if body[1] == 0:
+            if camera.avc != body:
+                camera.still = None
+                if self.air is camera:
+                    self.cut = True
             camera.avc, camera.wrong = body, None
             try:
                 camera.width, camera.height = picture(body[5:])
@@ -1394,11 +1453,22 @@ class Studio:
         camera.lag = None
         if self.air is not camera:
             log('Al aire: %s' % camera.key.split('-', 1)[-1])
+        # Con tres fuentes el cuadro clave de otra cámara puede llegar primero.
+        # Solo se cumple la orden cuando ya sale la imagen que pidió el teléfono.
+        if camera.key == self.chosen:
+            self.picked = False
         self.air, self.cut = camera, False
         self.show(camera, at, body)
 
+    def metadata(self, camera, at):
+        self.dimensions = camera.width, camera.height
+        self.out.send(18, at, amf('@setDataFrame', 'onMetaData', {
+            'width': camera.width, 'height': camera.height, 'framerate': 30, 'videocodecid': 7, 'audiocodecid': 10}))
+
     def show(self, camera, at, body):
         if camera.avc != self.header:
+            if self.dimensions != (camera.width, camera.height):
+                self.metadata(camera, max(self.shown, 0))
             self.header = camera.avc
             self.out.send(9, max(self.shown, 0), camera.avc)
         self.shown = max(at - self.epoch, self.shown + 1)
@@ -1449,13 +1519,12 @@ class Studio:
         if mine in ready:
             # Después de un corte se espera a que venga pareja, para no andar brincando entre las dos.
             if self.air in (None, mine) or self.air not in ready or self.picked or (mine.good and now - mine.good > self.BACK):
-                self.picked = False
                 return mine
             return self.air
         if not ready:
-            return self.air if self.air and self.air.there() else None
+            return None
         if self.chosen and not self.spare:
-            return mine
+            return None
         best = self.air if self.air in ready else ready[0]
         if not self.chosen:
             self.chosen = best.key
@@ -1468,6 +1537,8 @@ class Studio:
         fixed = self.cameras.get(self.voice)
         if can(fixed):
             return fixed
+        if not self.spare and self.chosen and self.air and not self.air.alive(now):
+            return None  # una cámara de respaldo deshabilitada tampoco presta su voz
         if can(self.air) and self.air.kind != 'fly':
             return self.air
         if can(self.talker) and self.talker.kind != 'fly':
@@ -1482,11 +1553,12 @@ class Studio:
         camera = self.want(now)
         if not camera or not camera.still:
             return out.close()
+        if camera.key == self.chosen:
+            self.picked = False
         self.epoch, self.shown, self.heard = now, 0.0, 0.0
         self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, camera.still, now, now
         self.header, self.voiced, self.wrong = camera.avc, None, None
-        out.send(18, 0, amf('@setDataFrame', 'onMetaData', {
-            'width': camera.width, 'height': camera.height, 'framerate': 30, 'videocodecid': 7, 'audiocodecid': 10}))
+        self.metadata(camera, 0)
         out.send(9, 0, camera.avc)
         talker = self.talks(now)
         self.tone(talker.aac if talker else QUIET)
@@ -1509,7 +1581,7 @@ class Studio:
         now = ms()
         self.health(now)
         if not self.out:
-            return now >= self.again and bool(self.want(now)) and bool(self.usable(now))
+            return now >= self.again and self.want(now) is not None
         if not self.out.on:
             if now - self.out.since > 6000:
                 self.out.transport.abort()
@@ -1523,7 +1595,7 @@ class Studio:
             self.out.close()
             return False
         here = now - self.epoch
-        if quiet_for > self.FREEZE and here - self.shown > 200:
+        if self.frozen and quiet_for > self.FREEZE and here - self.shown > 200:
             self.cut = True
             self.shown = here
             self.out.send(9, here, self.frozen)
@@ -1545,7 +1617,14 @@ class Studio:
         if now - self.measured < 1000:
             return
         passed, self.measured = min((now - self.measured) / 1000, 60), now
-        for c in self.cameras.values():
+        for c in list(self.cameras.values()):
+            if not c.there():
+                # Para estadísticas basta con las medidas. La salida conserva
+                # por separado la única imagen necesaria durante un corte.
+                c.still = c.avc = c.aac = None
+                if now - c.video >= 60000:
+                    del self.cameras[c.key]
+                    continue
             c.second(now, passed)
             if c.kind != 'dji' or not c.link or now - c.since < 8000:
                 c.slow = 0
@@ -1564,8 +1643,28 @@ class Studio:
             self.token = m['token']
         if 'tipos' in m:
             self.kinds = m['tipos']
+            self.registered = m.get('registrada', True)
         if 'apagadas' in m:
             self.off = set(m['apagadas'])
+        if 'apagadas' in m or 'tipos' in m:
+            for key, c in list(self.cameras.items()):
+                if self.known(key):
+                    continue
+                # Apagar corta también lo que quedó en el búfer y cualquier
+                # último cuadro que se pudiera volver a emitir en una pausa.
+                if c.link:
+                    link = c.link
+                    self.silent(link)
+                    link.transport.abort()
+                c.start()
+                del self.cameras[key]
+                if self.talker is c:
+                    self.talker = None
+                if self.air is c:
+                    self.air = self.frozen = None
+                    self.cut = True
+                    if self.out and not self.usable(ms()):
+                        self.out.close()
         if 'buferes' in m:
             self.waits = m['buferes']
             for c in self.cameras.values():
@@ -1575,9 +1674,12 @@ class Studio:
         if 'voz' in m:
             self.voice = m['voz']
         if 'aire' in m:
-            self.chosen, self.picked = m['aire'], True
-        if self.chosen in self.off:
+            self.chosen = m['aire']
+            self.picked = bool(self.chosen and (not self.air or self.air.key != self.chosen))
+        if self.chosen and not self.known(self.chosen):
             self.chosen = None
+        if self.voice and self.registered and self.voice not in self.kinds:
+            self.voice = None
         if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
             self.cameras[m['soltar']].link.transport.abort()
 
@@ -1665,7 +1767,8 @@ class Video:
 
     def setup(self):
         cards = self.saved['lista']
-        return {'token': self.saved['token'], 'tipos': {k: c['t'] for k, c in cards.items()},
+        return {'token': self.saved['token'], 'registrada': self.saved.get('registrada', bool(cards)),
+                'tipos': {k: c['t'] for k, c in cards.items()},
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'respaldo': self.saved.get('respaldo', True)}
 
@@ -1686,8 +1789,9 @@ class Video:
                 if key and c.get('t') in ('dji', 'fly', 'rtmp'):
                     cards[key] = {'n': re.sub(r'[\x00-\x1f]', ' ', str(c.get('n') or 'Cámara')).strip()[:30], 't': c['t'],
                                   'on': c.get('on') is not False, 'b': wait if type(wait) is int and 0 <= wait <= Studio.WAIT else 0, 'de': phone}
+            self.saved['registrada'] = True
             self.saved['lista'] = dict(list(cards.items())[-24:])
-            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes')}
+            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'registrada')}
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])
@@ -1709,15 +1813,21 @@ class Video:
             self.told()
 
     def message(self):
-        """Lo que se le agrega a la orden «cameras». None si todavía no se sabe; vacío si no se pudo abrir y se sigue como antes."""
+        """Lo que se le agrega a la orden «cameras». Mientras arranca, espera. Si falla, avisa sin cambiar de puerto."""
         if not self.state:
-            return {} if self.broken else None
+            if not self.broken:
+                return None
+            # Un fallo del receptor no convierte esta Box en una de una sola cámara.
+            return {'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + self.saved['token'] + '-cam',
+                    'entradas': [], 'salida': 'averia', 'bufer': True}
         old = self.saved['token'] + '-cam'   # la llave para una app anterior, que solo maneja una cámara
         mine = next((e for e in self.state['entradas'] if e['k'] == old), {})
         names = self.saved['lista']
         return {**self.state, 'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + old,
                 **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')},
                 'entradas': [{**e, 'n': names.get(e['k'], {}).get('n')} for e in self.state['entradas']]}
+
+    HEARTBEAT = 8  # el hijo habla cada segundo, incluso sin cámaras
 
     async def run(self):
         fails = 0
@@ -1729,20 +1839,27 @@ class Video:
                 self.input = p.stdin
                 self.tell(self.setup())
                 while True:
-                    line = await p.stdout.readline()
+                    line = await asyncio.wait_for(p.stdout.readline(), self.HEARTBEAT)
                     if not line:
                         break
                     self.hear(json.loads(line))
+                    self.broken = False
+            except asyncio.TimeoutError:
+                log('Video: el receptor dejó de responder, reiniciando')
             except (OSError, ValueError, KeyError) as e:
                 log('Video: %s' % e)
             finally:
                 self.input = self.state = None
                 if p:
                     if p.returncode is None:
-                        p.kill()
+                        try:
+                            p.kill()
+                        except ProcessLookupError:
+                            pass
                     await p.wait()
             fails = 1 if time.monotonic() - began > 60 else fails + 1
-            self.broken = fails > 3
+            self.broken = True
+            self.told()
             log('El proceso de video se cerró. Se vuelve a abrir.')
             await asyncio.sleep(1 if fails < 4 else 15)
 
@@ -1752,7 +1869,7 @@ async def watch(server, cameras):
     while True:
         try:
             # Con la entrada propia ya no hace falta preguntarle al servidor de BELABOX cuánto le llega.
-            server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic(), not (server.video and server.video.state))
+            server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic(), server.video is None)
             wrong = None
         except (OSError, ValueError, subprocess.SubprocessError, xml.etree.ElementTree.ParseError) as e:
             server.cameras = {'redes': cameras.nets} if server.video and server.video.state else None   # sin datos, la app se guía solo por el Bluetooth
@@ -1982,6 +2099,20 @@ cat > "$tmp/mdns" <<'FIN_DEL_ANUNCIO'
 FIN_DEL_ANUNCIO
 python3 -I -B "$tmp/bin" --version > /dev/null
 
+# No pisar una versión más reciente con un instalador guardado en el teléfono.
+if [ -f "$bin" ]; then
+  python3 -I -B -c '
+import re, sys
+def version(path):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("VERSION = "):
+                return tuple(map(int, re.findall(r"[0-9]+", line)))
+    return ()
+if version(sys.argv[1]) > version(sys.argv[2]):
+    sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
+' "$bin" "$tmp/bin"
+fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
@@ -1990,15 +2121,32 @@ systemctl enable tq-link 2>/dev/null
 systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
-  echo "TQ Link $("$bin" --version) está listo."
+  # Un puerto ocupado por otro programa también acepta conexiones TCP.
+  # El hijo informa al servicio únicamente después de abrir su propio receptor.
+  video_listo() {
+    pid=$(systemctl show -p MainPID --value tq-link) || return 1
+    python3 -I -B -c '
+import json, os, socket, sys, time
+path = "/run/tq-link/estado.json"
+with open(path) as file:
+    state = json.load(file)
+if (state.get("pid") != int(sys.argv[1]) or state.get("entradaVideo") != 1937
+        or time.time() - os.stat(path).st_mtime > 4):
+    sys.exit(1)
+socket.create_connection(("127.0.0.1", 1937), 2).close()
+' "$pid" 2>/dev/null
+  }
   n=0
-  until python3 -c 'import socket; socket.create_connection(("127.0.0.1", 1937), 2)' 2>/dev/null || [ $n = 8 ]; do n=$((n + 1)); sleep 1; done
-  if [ $n = 8 ]; then
-    echo "OJO: no abrió la entrada de varias cámaras. Esto dice:"
-    journalctl -u tq-link -n 15 --no-pager -o cat
-  else
-    echo "Ya recibe varias cámaras a la vez."
-  fi
+  until video_listo; do
+    if [ "$n" -ge 8 ]; then
+      echo "OJO: TQ Link no confirmó la entrada de varias cámaras en el puerto 1937."
+      journalctl -u tq-link -n 15 --no-pager -o cat
+      exit 1
+    fi
+    n=$((n + 1))
+    sleep 1
+  done
+  echo "TQ Link $("$bin" --version) está listo. Ya recibe varias cámaras a la vez."
   echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"

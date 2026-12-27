@@ -621,5 +621,145 @@ class Whole(unittest.TestCase):
             asyncio.run(body(folder))
 
 
+class Stability(unittest.TestCase):
+    def test_third_camera_does_not_consume_manual_choice(self):
+        r = Rig(aire=A)
+        r.cam(A)
+        r.cam(B)
+        r.cam(DRON, audio=False)
+        r.run(1.4)
+        r.s.order({'aire': DRON})
+        r.run(1)
+        self.assertEqual(r.air(), DRON)
+        self.assertFalse(r.s.picked)
+        self.assertEqual(r.closed, 0)
+
+    def test_close_only_source_and_block_republication(self):
+        for key in (A, DRON):
+            r = Rig(aire=key, buferes={key: 1000}, tipos={key: 'fly' if key == DRON else 'dji'})
+            c = r.cam(key)
+            r.run(4)
+            self.assertEqual(r.air(), key)
+            r.s.order({'apagadas': [key]})
+            self.assertTrue(c.link.transport.closed)
+            self.assertIsNone(c.link.camera)
+            self.assertFalse(r.s.known(key))
+            self.assertFalse(r.s.known(T + 'otra'))
+            self.assertEqual(r.run(30), [])
+            self.assertIsNone(r.air())
+            r.s.order({'apagadas': []})
+            self.assertTrue(r.s.known(key))
+            r.s.order({'tipos': {}})
+            self.assertFalse(r.s.known(key))
+
+    def test_spare_disabled_stays_off_after_twenty_seconds(self):
+        r = Rig(aire=A, respaldo=False)
+        a = r.cam(A)
+        r.cam(B)
+        r.run(5)
+        a.on = False
+        r.s.leave(a.link)
+        r.run(21)
+        self.assertEqual((r.closed, r.air()), (1, None))
+        self.assertFalse(r.run(45))
+        r.s.order({'aire': B})
+        r.run(2)
+        self.assertEqual(r.air(), B)
+
+    def test_reconnect_preserves_queue_and_starts_at_keyframe(self):
+        r = Rig(aire=A, buferes={A: 5000})
+        a = r.cam(A)
+        r.run(9)
+        q = r.s.cameras[A]
+        self.assertGreater(q.queued, 0)
+        old = q.queued
+        r.s.leave(a.link)
+        r.cam(A)
+        self.assertGreaterEqual(q.queued, old)
+        start = len(r.out)
+        r.run(8)
+        self.assertEqual(r.closed, 0)
+        Air.check(self, r, start, gap=100)
+        self.assertEqual(q.queued, sum(len(b) for _, _, b in q.line))
+
+    def test_max_pending_and_abort(self):
+        c = tq.Chunks()
+        c.MOST = 256
+        part = tq.packet(6, 9, 1, bytes(200), size=128)[:140]
+        c.feed(part)
+        self.assertEqual(c.pending, 200)
+        with self.assertRaises(ValueError):
+            c.feed(tq.packet(7, 9, 1, bytes(100)))
+        c = tq.Chunks()
+        c.feed(part + tq.packet(2, 2, 0, struct.pack('!I', 6)))
+        self.assertEqual(c.pending, 0)
+
+    def test_queue_limit_only_affects_one_camera(self):
+        r = Rig(buferes={A: 2000})
+        a = r.cam(A)
+        b = r.cam(B)
+        r.s.QUEUE_LIMIT = 10000
+        r.run(2)
+        self.assertTrue(a.link.transport.closed)
+        self.assertFalse(b.link.transport.closed)
+        self.assertEqual(r.air(), B)
+
+    def test_enhanced_avc(self):
+        r = Rig()
+        l = tq.Incoming(r.s)
+        l.connection_made(Pipe())
+        r.s.publish(l, A)
+        l.take(9, 0, b'\x90avc1' + AVC[5:])
+        l.take(9, 0, b'\x93avc1data')
+        self.assertEqual(l.camera.avc, AVC)
+        self.assertEqual(l.camera.still, b'\x17\1\0\0\0data')
+        l.take(9, 1, b'\x91avc1\0\0\2test')
+        self.assertEqual(l.camera.still, b'\x17\1\0\0\2test')
+        self.assertTrue(l.camera.alive(r.now))
+
+    def test_failed_listener_never_offers_1935(self):
+        with tempfile.TemporaryDirectory() as folder:
+            server = tq.Server(folder)
+            server.video = tq.Video(folder)
+            server.cameras = {'redes': [], 'puerto': 1935, 'ruta': 'publish/live'}
+            server.video.broken = True
+            m = server.about_cameras()
+            self.assertEqual((m['puerto'], m['salida']), (1937, 'averia'))
+            self.assertTrue(m['llave'])
+            self.assertIsNone(server.report()['entradaVideo'])
+
+    def test_watchdog_restarts_silent_process(self):
+        from unittest.mock import patch
+        async def check(folder):
+            v = tq.Video(folder)
+            v.HEARTBEAT = .03
+            stopped = asyncio.Event()
+            class Child:
+                returncode = None
+                stdin = Pipe()
+                stdout = asyncio.StreamReader()
+                def kill(self):
+                    self.returncode = -9
+                    stopped.set()
+                async def wait(self):
+                    return self.returncode
+            children = []
+            async def spawn(*args, **kwargs):
+                children.append(Child())
+                return children[-1]
+            with patch.object(asyncio, 'create_subprocess_exec', spawn):
+                t = asyncio.create_task(v.run())
+                try:
+                    await asyncio.wait_for(stopped.wait(), 1)
+                    self.assertEqual(v.message()['salida'], 'averia')
+                    await asyncio.sleep(1.1)
+                    self.assertGreaterEqual(len(children), 2)
+                finally:
+                    t.cancel()
+                    await asyncio.gather(t, return_exceptions=True)
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(check(folder))
+
+
 if __name__ == '__main__':
     unittest.main()

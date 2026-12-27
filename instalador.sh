@@ -34,6 +34,20 @@ cat > "$tmp/mdns" <<'FIN_DEL_ANUNCIO'
 @@ANUNCIO@@FIN_DEL_ANUNCIO
 python3 -I -B "$tmp/bin" --version > /dev/null
 
+# No pisar una versión más reciente con un instalador guardado en el teléfono.
+if [ -f "$bin" ]; then
+  python3 -I -B -c '
+import re, sys
+def version(path):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("VERSION = "):
+                return tuple(map(int, re.findall(r"[0-9]+", line)))
+    return ()
+if version(sys.argv[1]) > version(sys.argv[2]):
+    sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
+' "$bin" "$tmp/bin"
+fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
@@ -42,15 +56,32 @@ systemctl enable tq-link 2>/dev/null
 systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
-  echo "TQ Link $("$bin" --version) está listo."
+  # Un puerto ocupado por otro programa también acepta conexiones TCP.
+  # El hijo informa al servicio únicamente después de abrir su propio receptor.
+  video_listo() {
+    pid=$(systemctl show -p MainPID --value tq-link) || return 1
+    python3 -I -B -c '
+import json, os, socket, sys, time
+path = "/run/tq-link/estado.json"
+with open(path) as file:
+    state = json.load(file)
+if (state.get("pid") != int(sys.argv[1]) or state.get("entradaVideo") != 1937
+        or time.time() - os.stat(path).st_mtime > 4):
+    sys.exit(1)
+socket.create_connection(("127.0.0.1", 1937), 2).close()
+' "$pid" 2>/dev/null
+  }
   n=0
-  until python3 -c 'import socket; socket.create_connection(("127.0.0.1", 1937), 2)' 2>/dev/null || [ $n = 8 ]; do n=$((n + 1)); sleep 1; done
-  if [ $n = 8 ]; then
-    echo "OJO: no abrió la entrada de varias cámaras. Esto dice:"
-    journalctl -u tq-link -n 15 --no-pager -o cat
-  else
-    echo "Ya recibe varias cámaras a la vez."
-  fi
+  until video_listo; do
+    if [ "$n" -ge 8 ]; then
+      echo "OJO: TQ Link no confirmó la entrada de varias cámaras en el puerto 1937."
+      journalctl -u tq-link -n 15 --no-pager -o cat
+      exit 1
+    fi
+    n=$((n + 1))
+    sleep 1
+  done
+  echo "TQ Link $("$bin" --version) está listo. Ya recibe varias cámaras a la vez."
   echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"
