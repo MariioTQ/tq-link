@@ -380,6 +380,59 @@ class Live(unittest.TestCase):
         w.close()
         await asyncio.sleep(0.2)
 
+    @run
+    async def test_only_for_cameras(self, server, port, folder):
+        """Un teléfono que no presta sus datos: habla de las cámaras, pero BELABOX no ve ninguna red suya."""
+        id, key = 'tql-camara-1234', 'K' * 32
+        server.book.add(id, 'Poco', key)
+        server.cameras = {'redes': [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True}]}
+
+        async def enter(solo):
+            r, w = await asyncio.open_connection('127.0.0.1', port)
+            w.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: a\r\n\r\n')
+            await r.readuntil(b'\r\n\r\n')
+
+            async def receive():
+                size = (await r.readexactly(2))[1]
+                if size == 126:
+                    size = struct.unpack('!H', await r.readexactly(2))[0]
+                return json.loads(await r.readexactly(size))
+            hello = (await receive())['hello']
+            self.assertIs(hello['tqAuto']['solo'], True)   # así sabe la app que esta Box lo permite
+            auth = hello['authentication']
+            m = {'id': id, 'name': 'Poco', 'tqLink': 'n' * 32, 'authentication': tq.answer(key, auth['salt'], auth['challenge'])}
+            data = json.dumps({'identify': {**m, **({'tqSolo': True} if solo else {})}}).encode()
+            w.write(struct.pack('!BBH', 0x81, 0x80 | 126, len(data)) + bytes(4) + data)
+            me = tq.Envelope(key, auth['challenge'], 'n' * 32, main=False)
+            self.assertIn('ok', me.read(await receive())['identified']['result'])
+            return w, lambda: receive_op(receive, me)
+
+        async def receive_op(receive, me):
+            return me.read(await asyncio.wait_for(receive(), 3))['request']['data']
+        w1, op = await enter(True)
+        self.assertEqual(server.paths, {})
+        while 'cameras' not in await op():
+            pass
+        self.assertEqual((server.report()['telefonos'], server.carried()), ([], {}))
+        # Empieza a compartir: entra como siempre y saca a la otra conexión
+        w2, _ = await enter(False)
+        await asyncio.sleep(0.2)
+        self.assertEqual((list(server.paths), server.phones[id].solo, server.gone), ([id], False, {}))
+        self.assertTrue(server.report()['telefonos'][0]['conectado'])
+        # Deja de compartir y sigue con las cámaras: su red se quita sola
+        w3, op = await enter(True)
+        await asyncio.sleep(0.2)
+        self.assertFalse(server.report()['telefonos'][0]['conectado'])
+        server.gone[id] -= tq.GRACE + 1
+        await asyncio.sleep(1.3)
+        self.assertEqual((server.paths, list(server.phones)), ({}, [id]))
+        while 'cameras' not in await op():
+            pass
+        for w in (w1, w2, w3):
+            w.close()
+        await asyncio.sleep(0.2)
+        self.assertEqual((server.phones, server.open), ({}, 0))
+
     @unittest.skipUnless(os.environ.get('TQ_APP'), 'necesita la app compilada')
     @run
     async def test_real_app(self, server, port, folder):

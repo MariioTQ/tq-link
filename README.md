@@ -28,7 +28,12 @@ Puedes tener varias cámaras conectadas a la vez y elegir en la app cuál sale a
 3. Conecta el teléfono a ese WiFi y abre TQ Link. En **Cámaras** toca **Agregar cámara DJI**.
 4. Escribe la clave del WiFi. Solo se pide una vez.
 
-Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regresa sola.
+Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regresa sola. No hace falta compartir tus datos: con el teléfono en ese WiFi la app ya sabe si llega el video.
+
+En **Ajustes** de cada cámara eliges:
+
+- **Resolución y Mbps** (de 1 a 20), con la cámara apagada. Es lo que va de la cámara a BELABOX; lo que sale a tu directo lo decide BELABOX. Los del dron se ponen en DJI Fly.
+- **Búfer** (de 0 a 5 segundos), cuando quieras. Guarda ese tanto de video antes de sacarlo: los tropiezos del WiFi más cortos que el búfer no se notan, a cambio de ese retraso. Si una cámara va adelantada de las otras, súbele el suyo.
 
 **Dron, OBS u otra cámara RTMP:** en **Cámaras** toca **Agregar dron o cámara RTMP**. La app te da la dirección (y un QR) para escribirla en DJI Fly. El control del dron debe estar en el mismo WiFi. Tiene que mandar H.264; con H.265 la app te avisa.
 

@@ -79,6 +79,7 @@ class Rig:
 
     def step(self):
         self.now += 10
+        self.s.flow()
         for c in self.cams.values():
             if not c.on:
                 continue
@@ -193,6 +194,10 @@ class Air(unittest.TestCase):
             at = [(now, ts) for now, k, ts, _ in rig.out[start:] if k == kind]
             self.assertTrue(all(a[1] <= b[1] for a, b in zip(at, at[1:])))
             self.assertLessEqual(max(b[0] - a[0] for a, b in zip(at, at[1:])), gap)
+        # Si falta un pedazo o cambia la cámara, sigue en un cuadro completo: si no, se vería con manchas.
+        frames = [(b[9], struct.unpack('!I', b[5:9])[0], b[0] == 0x17) for _, k, _, b in rig.out[start:] if k == 9 and b[1] == 1 and len(b) > 300]
+        for a, b in zip(frames, frames[1:]):
+            self.assertTrue(b[2] or b[:2] == (a[0], a[1] + 1), (a, b))
 
     def test_two_cameras(self):
         rig = Rig(aire=A)
@@ -419,6 +424,136 @@ class Air(unittest.TestCase):
         self.assertEqual([x.transport.closed for x in links[:3]], [False, True, False])   # cede la que no manda video
 
 
+class Buffer(unittest.TestCase):
+    """El búfer de cada cámara: absorbe los tropiezos del WiFi y empareja a unas con otras."""
+    check = Air.check
+
+    def delay(self, rig):
+        """Cuánto tarda en salir lo que ve la cámara del aire."""
+        frames = [(now, struct.unpack('!I', b[5:9])[0], b[9]) for now, k, _, b in rig.out if k == 9 and b[1] == 1 and len(b) > 300]
+        now, n, id = frames[-1]
+        return now - next(c for c in rig.cams.values() if c.id == id).t0 - n * 100 / 3
+
+    def test_stalls_do_not_show(self):
+        for wait, seen in ((0, True), (2000, False)):
+            rig = Rig(buferes={A: wait})
+            c = rig.cam(A)
+            rig.run(6)
+            start = len(rig.out)
+            for _ in range(5):                     # el WiFi se atora 1.4 s, llega todo de golpe, y otra vez
+                c.held = True
+                rig.run(1.4)
+                c.held = False
+                rig.run(2)
+            at = [now for now, k, _, _ in rig.out[start:] if k == 9]
+            self.assertEqual(max(b - a for a, b in zip(at, at[1:])) > 60, seen)
+            self.assertLess(abs(self.delay(rig) - wait), 40)
+            n = [struct.unpack('!I', b[5:9])[0] for _, k, _, b in rig.out[start:] if k == 9 and b[1] == 1]
+            self.assertEqual(n, list(range(n[0], n[0] + len(n))))   # sin perder ni un cuadro
+            self.check(rig, start)
+
+    def test_voice_and_picture_stay_together(self):
+        rig = Rig(buferes={A: 1500})
+        rig.cam(A)
+        for m, wait in (({}, 1500), ({'buferes': {A: 300}}, 300), ({'buferes': {A: 2500}}, 2500)):
+            rig.s.order(m)
+            rig.run(8)
+            _, _, ts, b = next(x for x in reversed(rig.out) if x[1] == 9 and len(x[3]) > 300)
+            _, _, heard, a = next(x for x in reversed(rig.out) if x[1] == 8 and len(x[3]) == 6)
+            self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:])[0] * 64 / 3)), 5)
+            self.assertLess(abs(self.delay(rig) - wait), 40)
+
+    def test_changed_while_on_air(self):
+        rig = Rig(aire=A, buferes={A: 500, B: 0})
+        rig.cam(A), rig.cam(B)
+        rig.run(5)
+        for wait in (3000, 5000, 1000, 0, 250):
+            rig.s.order({'buferes': {A: wait, B: 0}})
+            for _ in range(80):
+                rig.run(0.1)
+                self.assertIn(rig.air(), (A, None))   # moverle no mete a la de respaldo
+            self.assertEqual(rig.air(), A)
+            self.assertLess(abs(self.delay(rig) - wait), 40)
+        self.assertEqual(rig.closed, 0)
+        self.check(rig)
+
+    def test_what_was_waiting_still_comes_out(self):
+        """Se corta de verdad: primero sale lo que estaba en la fila y luego entra la otra, sin que se congele."""
+        rig = Rig(aire=A, buferes={A: 2000})
+        a = rig.cam(A)
+        rig.cam(B)
+        rig.run(6)
+        start = len(rig.out)
+        a.on = False
+        rig.s.leave(a.link)
+        rig.run(1.5)
+        self.assertEqual(rig.air(), A)
+        rig.run(2)
+        self.assertEqual(rig.air(), B)
+        self.check(rig, start, gap=1100)           # solo lo que tarda en llegar un cuadro completo de la otra
+        self.assertFalse(rig.s.cameras[A].line)
+
+    def test_junk_does_not_stop_it(self):
+        """Paquetes vacíos o dañados en la fila, y una cámara que brinca de hora: sigue saliendo."""
+        rig = Rig(aire=A, buferes={A: 1000})
+        a = rig.cam(A)
+        rig.run(4)
+        for wait in (3000, 100, 1000):
+            c = rig.s.cameras[A]
+            for kind, body in ((9, b'\x27'), (8, b'\xaf'), (9, b'\x27\2'), (9, b'\x57\0'), (8, b'\xaf\0')):
+                a.link.take(kind, 0, body)
+            rig.run(c.wait / 1000 - 0.3 if c.wait > 300 else 0)   # ya casi le toca a lo dañado
+            a.t0 -= 5e6                            # su reloj brinca más de una hora
+            a.n, a.a = a.n + 150000, a.a + 234375
+            rig.s.order({'buferes': {A: wait}})
+            rig.run(9)
+            self.assertEqual(rig.air(), A)
+            self.assertLess(len(rig.s.cameras[A].line), 400)
+            self.assertLess(rig.now - rig.out[-1][0], 100)
+
+    def test_late_one_does_not_pile_up(self):
+        """Una cámara que de pronto llega más tarde y a jalones entra con ese retraso, no con uno que va creciendo."""
+        rig = Rig(aire=A, buferes={A: 0, B: 500})
+        rig.cam(A)
+        b = rig.cam(B)
+        rig.run(4)
+        b.lag, b.held = 1500, True
+        rig.s.order({'aire': B})
+        for _ in range(20):
+            b.held = True
+            rig.run(0.7)
+            b.held = False
+            rig.run(0.05)
+        self.assertEqual(rig.air(), B)
+        b.held = False
+        rig.run(3)
+        self.assertLess(self.delay(rig), 3000)
+        self.check(rig)
+
+    def test_two_with_different_ones(self):
+        rig = Rig(aire=A, buferes={A: 200, DRON: 1800})
+        rig.cam(A), rig.cam(DRON, audio=False)
+        rig.run(5)
+        for key, wait in ((DRON, 1800), (A, 200), (DRON, 1800)):
+            rig.s.order({'aire': key})
+            rig.run(4)
+            self.assertEqual(rig.air(), key)
+            self.assertLess(abs(self.delay(rig) - wait), 40)
+        self.check(rig)
+
+
+class AirWithBuffer(Air):
+    """Todo lo de arriba, con medio segundo de búfer en cada cámara."""
+    def setUp(self):
+        start = tq.Studio.__init__
+
+        def init(s, *a):
+            start(s, *a)
+            s.waits = {key: 500 for key in (A, B, DRON)}
+        tq.Studio.__init__ = init
+        self.addCleanup(setattr, tq.Studio, '__init__', start)
+
+
 class Telling(unittest.TestCase):
     def test_says_it_when_the_picture_changes(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -452,7 +587,8 @@ class Whole(unittest.TestCase):
             m = video.message()
             self.assertEqual((m['puerto'], m['ruta'], m['llave'], m['kbps']), (1937, 'live/%s-cam' % token, token, 0))
             key = token + '-d0a1b2c'
-            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket\n3', 't': 'dji', 'on': True}, {'k': 'otra-cosa', 't': 'dji'}, {'k': token + '-dron', 'n': 'Mini 4 Pro', 't': 'fly'}]})
+            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket\n3', 't': 'dji', 'on': True, 'b': 700}, {'k': 'otra-cosa', 't': 'dji'}, {'k': token + '-dron', 'n': 'Mini 4 Pro', 't': 'fly', 'b': 99999}]})
+            self.assertEqual(video.setup()['buferes'], {key: 700, token + '-dron': 0})
             self.assertTrue(await until(lambda: told))
             ready, gone = asyncio.Event(), asyncio.Event()
 

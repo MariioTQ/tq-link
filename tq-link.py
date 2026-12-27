@@ -9,6 +9,7 @@ Solo se aceptan teléfonos nuevos durante los primeros minutos de encendida. Los
 import argparse
 import asyncio
 import base64
+import collections
 import fcntl
 import hashlib
 import hmac
@@ -26,7 +27,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -327,8 +328,9 @@ class Socket:
 
 
 class Phone:
-    def __init__(self, server, ws, own, peer, id, name, control):
+    def __init__(self, server, ws, own, peer, id, name, control, solo=False):
         self.server, self.ws, self.own, self.peer = server, ws, own, peer
+        self.solo = solo   # solo maneja las cámaras: no presta sus datos, así que no tiene red en la Box
         self.id, self.name, self.control = id, name, control
         self.seq, self.asked, self.info = 0, {}, {}
         self.goal = self.tunnel = None
@@ -359,6 +361,8 @@ class Phone:
             self.ask('status', {})
         if now - self.cameras >= (1.5 if self.wants else 15):
             self.tell_cameras()
+        if self.solo:
+            return
         dest = path.dest()
         if dest != self.goal and self.goal:
             path.drop()
@@ -438,7 +442,7 @@ class Server:
                     break
                 if self.phones.get(phone.id) is not phone:
                     break
-                phone.answer(phone.control.read(m), self.paths[phone.id])
+                phone.answer(phone.control.read(m), self.paths.get(phone.id))
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, KeyError,
                 TypeError, AttributeError, OSError):
             pass
@@ -447,8 +451,9 @@ class Server:
             writer.close()
             if phone and self.phones.get(phone.id) is phone:
                 del self.phones[phone.id]
-                self.paths[phone.id].drop()
-                self.gone[phone.id] = time.monotonic()
+                if not phone.solo:
+                    self.paths[phone.id].drop()
+                    self.gone[phone.id] = time.monotonic()
                 log('%s se desconectó' % phone.name)
 
     async def enter(self, ws, writer):
@@ -456,7 +461,7 @@ class Server:
         challenge, salt = b64(secrets.token_bytes(40)), b64(secrets.token_bytes(32))
         hello = {'apiVersion': '1.0', 'authentication': {'challenge': challenge, 'salt': salt}}
         secret, key, pending = secrets.randbits(256) | 1 << 255, None, None
-        hello['tqAuto'] = {'nombre': self.name, 'abierto': self.auto()}
+        hello['tqAuto'] = {'nombre': self.name, 'abierto': self.auto(), 'solo': True}
         if self.auto():
             hello['tqAuto']['pub'] = '%x' % pow(2, secret, PRIME)
         ws.send({'hello': hello})
@@ -482,8 +487,13 @@ class Server:
             log('%s vinculado en AUTO' % name)
         control = Envelope(key, challenge, nonce)
         own, peer = writer.get_extra_info('sockname')[0], writer.get_extra_info('peername')[0]
-        phone = Phone(self, ws, own, peer, id, name, control)
+        phone = Phone(self, ws, own, peer, id, name, control, i.get('tqSolo') is True)
         old = self.phones.get(id)
+        if phone.solo:
+            if id in self.paths:   # dejó de prestar sus datos: su red se quita como si se hubiera ido
+                self.paths[id].drop()
+                self.gone.setdefault(id, time.monotonic())
+            return self.welcome(phone, old, 'para manejar las cámaras')
         if id not in self.paths:
             used = {p.slot for p in self.paths.values()}
             free = [n for n in range(1, LIMIT + 1) if n not in used]
@@ -498,13 +508,16 @@ class Server:
             self.paths[id] = path
         self.paths[id].drop()
         self.gone.pop(id, None)
-        self.phones[id] = phone
         phone.info = self.seen.get(id, {}).get('info', {})
         self.seen[id] = {'nombre': name, 'info': phone.info, 'datos': self.seen.get(id, {}).get('datos', 0)}
+        return self.welcome(phone, old, 'como %s' % self.paths[id].tun.dev)
+
+    def welcome(self, phone, old, how):
+        self.phones[phone.id] = phone
         if old:
             old.ws.writer.close()
         phone.send({'identified': {'result': {'ok': {}}}})
-        log('%s conectado como %s' % (name, self.paths[id].tun.dev))
+        log('%s conectado %s' % (phone.name, how))
         return phone
 
     @staticmethod
@@ -517,8 +530,9 @@ class Server:
     def tick(self):
         now = time.monotonic()
         for id, phone in self.phones.items():
-            phone.update(self.paths[id])
-            self.seen[id]['info'] = phone.info
+            phone.update(self.paths.get(id))
+            if not phone.solo:
+                self.seen[id]['info'] = phone.info
         for path in self.paths.values():
             path.measure()
         for id in [k for k, t in self.gone.items() if now - t > GRACE]:
@@ -531,8 +545,9 @@ class Server:
         """Para otros programas de la Box, como el puente con Kick Feed. Sin claves ni direcciones."""
         now, phones = time.monotonic(), []
         for id, seen in self.seen.items():
-            path, info = self.paths.get(id), seen['info']
-            phones.append({'red': path.tun.dev if path else None, 'nombre': seen['nombre'], 'conectado': id in self.phones,
+            path, info, phone = self.paths.get(id), seen['info'], self.phones.get(id)
+            phones.append({'red': path.tun.dev if path else None, 'nombre': seen['nombre'],
+                           'conectado': bool(phone and not phone.solo),
                            'sumando': bool(path and path.phone and path.dest() and now - path.heard < 5),
                            'mbps': round(path.rate * 8 / 1e6, 1) if path else 0,
                            'datos': seen['datos'] + (path.up + path.down if path else 0),
@@ -545,7 +560,8 @@ class Server:
         """Lo que se manda a los teléfonos por cada dirección de la Box: {dirección: bytes por segundo}."""
         out = {}
         for id, phone in self.phones.items():
-            out[phone.own] = out.get(phone.own, 0) + self.paths[id].rate
+            if not phone.solo:
+                out[phone.own] = out.get(phone.own, 0) + self.paths[id].rate
         return out
 
     async def clock(self):
@@ -974,6 +990,8 @@ class Camera:
     """Lo que llega con una llave: una DJI, el dron, OBS…"""
     def __init__(self, key, kind):
         self.key, self.kind, self.link = key, kind, None
+        self.wait = 0                # su búfer, en milisegundos
+        self.line = collections.deque()   # lo que ya llegó y espera su hora: (hora, tipo, contenido)
         self.start()
 
     def start(self):
@@ -982,7 +1000,8 @@ class Camera:
         self.avc = self.aac = self.still = self.wrong = self.offset = self.lag = None
         self.width = self.height = self.late = self.slow = 0
         self.last, self.least = float('-inf'), float('inf')
-        self.video = self.sound = float('-inf')
+        self.video = self.sound = self.hold = float('-inf')
+        self.line.clear()
         self.good = None             # desde cuándo llega bien, sin interrupciones
         self.count = [0, 0]          # cuadros y bytes de este segundo
         self.fps = self.kbps = 0.0
@@ -1004,8 +1023,20 @@ class Camera:
             self.turn, self.least = now, float('inf')
         return ts + self.offset
 
+    def push(self, much):
+        """Recorre su hora, también la de lo que ya está en la fila."""
+        self.offset += much
+        self.move(much)
+
+    def move(self, much):
+        self.line = collections.deque((at + much, kind, body) for at, kind, body in self.line)
+
+    def there(self):
+        """Sigue conectada, o se acaba de ir y todavía queda algo suyo en la fila."""
+        return bool(self.link or self.line)
+
     def alive(self, now):
-        return bool(self.link and self.still and not self.wrong and now - self.video < 1500)
+        return bool(self.there() and self.still and not self.wrong and now - max(self.video, self.hold) < 1500)
 
     def second(self, now, passed):
         frames, size = self.count
@@ -1073,7 +1104,7 @@ class Incoming(asyncio.Protocol):
     def take(self, kind, ts, body):
         if kind in (8, 9):
             if self.camera and self.camera.link is self and body:
-                (self.studio.sound if kind == 8 else self.studio.video)(self.camera, ts, body)
+                self.studio.take(self.camera, kind, ts, body)
         elif kind == 4 and body[:2] == b'\0\x06':
             self.control(4, b'\0\x07' + body[2:6])
         elif kind in (5, 6) and len(body) >= 4:
@@ -1179,11 +1210,12 @@ class Studio:
     · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
     · Si la del aire se corta, deja fija su última imagen y, si hay otra, la pone. BELABOX no llega a notarlo.
     · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
-    PORT, HOLD, FREEZE, MUTE, BACK = 1937, 20000, 1500, 1000, 5000
+    PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
 
     def __init__(self, out=('127.0.0.1', 1935)):
         self.target, self.links, self.cameras = out, [], {}
-        self.token, self.kinds, self.off = None, {}, set()
+        self.token, self.kinds, self.off, self.waits = None, {}, set(), {}
+        self.alarm = lambda at: None      # pide que se llame a flow() a esa hora
         self.chosen = self.voice = None
         self.spare = True
         self.refused = self.measured = float('-inf')
@@ -1227,7 +1259,7 @@ class Studio:
         # La misma llave otra vez: la cámara se reconectó y la conexión anterior se quedó colgada. Vale la nueva.
         old, still = camera.link, camera.still
         camera.start()
-        camera.kind, camera.link, link.camera = self.kind(key), link, camera
+        camera.kind, camera.link, link.camera, camera.wait = self.kind(key), link, camera, self.waits.get(key, 0)
         if old:
             old.camera = None
             old.transport.abort()
@@ -1236,9 +1268,64 @@ class Studio:
             self.frozen = still or self.frozen
         log('%s ya manda video' % key.split('-', 1)[-1])
 
-    def video(self, camera, ts, body):
+    # --- La fila de cada cámara ---
+
+    def take(self, camera, kind, ts, body):
+        """Lo que llega espera el búfer de su cámara y sale a la hora que le toca: así un tropiezo del WiFi no se nota."""
         now = ms()
         camera.count[1] += len(body)
+        # Los encabezados no traen buena hora: van detrás de lo último que llegó.
+        timed = len(body) > 5 and body[0] & 0x8F == 7 and body[1] == 1 if kind == 9 else len(body) > 2 and body[0] >> 4 == 10 and body[1] != 0
+        if timed:
+            at = camera.clock(ts, now) + camera.wait
+        else:
+            at = camera.line[-1][0] if camera.line else now
+        if not camera.line and at - now < 1:
+            return self.play(camera, kind, at, body)
+        camera.line.append((at, kind, body))
+        if len(camera.line) == 1:
+            self.alarm(at)
+
+    def play(self, camera, kind, at, body):
+        (self.sound if kind == 8 else self.video)(camera, at, body)
+
+    def flow(self):
+        """Saca de cada fila lo que ya le toca. Regresa a qué hora sale lo siguiente."""
+        now, following = ms(), float('inf')
+        for camera in list(self.cameras.values()):
+            while camera.line and camera.line[0][0] - now < 1:
+                self.play(camera, *self.next(camera))
+            if camera.line:
+                following = min(following, camera.line[0][0])
+        return following
+
+    @staticmethod
+    def next(camera):
+        at, kind, body = camera.line.popleft()
+        return kind, at, body
+
+    def stretch(self, camera, wait):
+        """Le cambia el búfer sin desconectarla. Más largo: se detiene ese tanto. Más corto: se salta ese tanto."""
+        much, camera.wait, now = wait - camera.wait, wait, ms()
+        if not much or not camera.there():
+            return
+        camera.move(much)
+        if much > 0:
+            camera.hold = now + much      # no se cayó: la de respaldo no tiene por qué entrar
+        else:
+            for _ in range(len(camera.line)):
+                if camera.line[0][0] > now:
+                    break
+                kind, at, body = self.next(camera)
+                if body[1:2] == b'\0':
+                    self.play(camera, kind, at, body)
+                elif kind == 9 and camera is self.air:
+                    self.cut = True       # falta un pedazo: sigue en el próximo cuadro completo
+        if camera.line:
+            self.alarm(camera.line[0][0])
+
+    def video(self, camera, at, body):
+        now = ms()
         if body[0] & 0x80 or body[0] & 15 != 7:
             camera.wrong = 'h265' if body[0] & 15 == 12 or body[1:5] == b'hvc1' else 'formato'
             return
@@ -1253,7 +1340,7 @@ class Studio:
             return
         if not camera.avc:
             return
-        at, key = camera.clock(ts, now), body[0] >> 4 == 1
+        key = body[0] >> 4 == 1
         camera.video = now
         camera.count[0] += 1
         if key:
@@ -1271,8 +1358,8 @@ class Studio:
             if camera.lag is None or late < camera.lag - 200:
                 camera.lag = late
                 return
-            camera.offset += self.shown + 1 - (at - self.epoch)   # no es un atorón: así de atrasada viene siempre
-            at = camera.clock(ts, now)
+            camera.push(self.shown + 1 - (at - self.epoch))   # no es un atorón: así de atrasada viene siempre
+            at = self.epoch + self.shown + 1
         camera.lag = None
         if self.air is not camera:
             log('Al aire: %s' % camera.key.split('-', 1)[-1])
@@ -1287,17 +1374,15 @@ class Studio:
         self.real, self.frozen = ms(), camera.still
         self.out.send(9, self.shown, body)
 
-    def sound(self, camera, ts, body):
+    def sound(self, camera, at, body):
         if body[0] >> 4 != 10 or len(body) < 3:
             return
         now = ms()
-        camera.count[1] += len(body)
         if body[1] == 0:
             camera.aac = body if len(body) > 3 else None
             return
         if not camera.aac:
             return
-        at = camera.clock(ts, now)
         camera.sound = now
         if not (self.out and self.out.on) or camera is not self.talks(now):
             return
@@ -1306,7 +1391,7 @@ class Studio:
             camera.late += 1
             if camera.late < 100:
                 return
-            camera.offset += self.heard + 1 - at
+            camera.push(self.heard + 1 - at)
             at = self.heard + 1
         camera.late = 0
         self.talker = camera
@@ -1337,7 +1422,7 @@ class Studio:
                 return mine
             return self.air
         if not ready:
-            return self.air if self.air and self.air.link else None
+            return self.air if self.air and self.air.there() else None
         if self.chosen and not self.spare:
             return mine
         best = self.air if self.air in ready else ready[0]
@@ -1348,7 +1433,7 @@ class Studio:
     def talks(self, now):
         """De quién se oye: la que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
         def can(c):
-            return c and c.link and c.aac and now - c.sound < 1500 and c.key not in self.off
+            return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1500 and c.key not in self.off
         fixed = self.cameras.get(self.voice)
         if can(fixed):
             return fixed
@@ -1450,6 +1535,10 @@ class Studio:
             self.kinds = m['tipos']
         if 'apagadas' in m:
             self.off = set(m['apagadas'])
+        if 'buferes' in m:
+            self.waits = m['buferes']
+            for c in self.cameras.values():
+                self.stretch(c, self.waits.get(c.key, 0))
         if 'respaldo' in m:
             self.spare = bool(m['respaldo'])
         if 'voz' in m:
@@ -1472,7 +1561,7 @@ class Studio:
         talker = self.talks(now)
         shown, how = self.showing(now)
         return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'respaldo': self.spare,
-                'salida': how, 'rechazo': now - self.refused < 15000,
+                'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'oye': c is talker, 'mal': c.wrong} for c in self.cameras.values() if c.link or now - c.video < 60000][:8]}
@@ -1484,6 +1573,18 @@ async def studio(port=Studio.PORT):
     orders = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(orders), sys.stdin)
     s.order(json.loads(await orders.readline()))
+    bell = [None, float('inf')]
+
+    def alarm(at):
+        if at < bell[1]:
+            if bell[0]:
+                bell[0].cancel()
+            bell[:] = loop.call_later(max(at - ms(), 0) / 1000, ring), at
+
+    def ring():
+        bell[:] = None, float('inf')
+        alarm(s.flow())
+    s.alarm = alarm
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
 
     async def tick():
@@ -1534,7 +1635,7 @@ class Video:
     def setup(self):
         cards = self.saved['lista']
         return {'token': self.saved['token'], 'tipos': {k: c['t'] for k, c in cards.items()},
-                'apagadas': [k for k, c in cards.items() if not c['on']],
+                'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'respaldo': self.saved.get('respaldo', True)}
 
     def tell(self, m):
@@ -1550,12 +1651,12 @@ class Video:
         if isinstance(m.get('lista'), list):
             cards = {k: c for k, c in self.saved['lista'].items() if c.get('de') != phone}
             for c in m['lista'][:12]:
-                key = self.mine(c.get('k'))
+                key, wait = self.mine(c.get('k')), c.get('b')
                 if key and c.get('t') in ('dji', 'fly', 'rtmp'):
                     cards[key] = {'n': re.sub(r'[\x00-\x1f]', ' ', str(c.get('n') or 'Cámara')).strip()[:30], 't': c['t'],
-                                  'on': c.get('on') is not False, 'de': phone}
+                                  'on': c.get('on') is not False, 'b': wait if type(wait) is int and 0 <= wait <= Studio.WAIT else 0, 'de': phone}
             self.saved['lista'] = dict(list(cards.items())[-24:])
-            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas')}
+            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes')}
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])
