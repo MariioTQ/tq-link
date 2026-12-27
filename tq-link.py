@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.6'
+VERSION = '1.5.7'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -658,8 +658,12 @@ class Server:
 
     def tick(self):
         now = time.monotonic()
-        for id, phone in self.phones.items():
-            phone.update(self.paths.get(id))
+        for id, phone in list(self.phones.items()):
+            try:
+                phone.update(self.paths.get(id))
+            except Exception as e:      # lo de un teléfono no detiene a los demás: ese se conecta de nuevo
+                log('%s: %s: %s' % (phone.name, type(e).__name__, e))
+                phone.ws.writer.close()
             if id in self.seen:
                 self.seen[id]['info'] = phone.info
         for path in self.paths.values():
@@ -703,13 +707,22 @@ class Server:
         return out
 
     async def clock(self):
+        fails = 0
         while True:
-            self.tick()
-            if self.status:
-                temp = self.status + '.tmp'
-                with open(temp, 'w', encoding='utf-8') as f:
-                    json.dump(self.report(), f, ensure_ascii=False)
-                os.replace(temp, self.status)
+            try:
+                self.tick()
+                if self.status:
+                    temp = self.status + '.tmp'
+                    with open(temp, 'w', encoding='utf-8') as f:
+                        json.dump(self.report(), f, ensure_ascii=False)
+                    os.replace(temp, self.status)
+                fails = 0
+            except Exception as e:      # aquí se cuelga todo lo demás: solo se reinicia si de verdad no se compone
+                fails += 1
+                if fails == 1:
+                    log('Reloj: %s: %s' % (type(e).__name__, e))
+                if fails > 30 and not isinstance(e, OSError):
+                    raise
             await asyncio.sleep(1)
 
     def close(self):
@@ -1163,7 +1176,7 @@ class Camera:
         self.good = None             # desde cuándo llega bien, sin interrupciones
         self.count = [0, 0]          # cuadros y bytes de este segundo
         self.fps = self.kbps = 0.0
-        self.gop = None              # desde su último cuadro completo, solo con el recuadro prendido
+        self.gop = None              # todo desde su último cuadro completo: con eso entra sin esperar al siguiente
 
     def reconnect(self):
         self.received = self.keyframe = float('-inf')
@@ -1217,7 +1230,8 @@ class Camera:
 
     def push(self, much):
         """Recorre su hora, también la de lo que ya está en la fila."""
-        self.offset += much
+        if self.offset is not None:       # recién reconectada todavía no se sabe: lo de la fila es de la conexión anterior
+            self.offset += much
         self.move(much)
 
     def move(self, much):
@@ -2598,6 +2612,10 @@ class Studio:
         self.refused = self.measured = float('-inf')
         self.out = self.air = self.talker = None
         self.wrong, self.again, self.picked = None, float('-inf'), False
+        # Lo de la salida, por si llega una orden antes de que BELABOX la acepte por primera vez.
+        self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
+        self.epoch = self.shown = self.heard = 0.0
+        self.real = self.spoke = float('-inf')
         self.inset = Inset(self)
 
     # --- Entradas ---
@@ -2714,8 +2732,18 @@ class Studio:
         """Saca de cada fila lo que ya le toca. Regresa a qué hora sale lo siguiente."""
         now, following = ms(), float('inf')
         for camera in list(self.cameras.values()):
-            while camera.line and camera.line[0][0] - now < 1:
-                self.play(camera, *self.next(camera))
+            try:
+                while camera.line and camera.line[0][0] - now < 1:
+                    self.play(camera, *self.next(camera))
+            except Exception as e:        # lo raro de una cámara no detiene a las demás: solo esa se conecta de nuevo
+                log('%s: %s: %s' % (camera.key.split('-', 1)[-1], type(e).__name__, e))
+                if camera.link:
+                    link, camera.link.reason = camera.link, 'bufer'
+                    self.silent(link)
+                    link.transport.abort()
+                self.inset.discontinuity(camera)
+                camera.start()
+                self.cut = self.cut or camera is self.air
             if camera.line:
                 following = min(following, camera.line[0][0])
         return following
@@ -2735,15 +2763,20 @@ class Studio:
         if much > 0:
             camera.hold = now + much      # no se cayó: la de respaldo no tiene por qué entrar
         else:
-            for _ in range(len(camera.line)):
-                if camera.line[0][0] > now:
-                    break
-                kind, at, body = self.next(camera)
+            skipped = []
+            while camera.line and camera.line[0][0] <= now:
+                skipped.append(self.next(camera))
+            # De lo saltado se aprovecha desde el último cuadro completo: así la imagen brinca al presente sin quedarse quieta.
+            start = max((i for i, (kind, _, body) in enumerate(skipped) if kind == 9 and len(body) > 5 and body[0] >> 4 == 1 and body[1] == 1), default=0)
+            camera.lag = None
+            for i, (kind, at, body) in enumerate(skipped):
                 if kind == 0 or body[1:2] == b'\0':
+                    self.play(camera, kind, at, body)
+                elif kind == 9 and i >= start:
                     self.play(camera, kind, at, body)
                 elif kind == 9:
                     self.inset.discontinuity(camera)
-                    camera.gop = None     # falta un pedazo: sigue en el próximo cuadro completo
+                    camera.gop = None
                     self.cut = self.cut or camera is self.air
         if camera.line:
             self.alarm(camera.line[0][0])
@@ -2784,16 +2817,13 @@ class Studio:
                 camera.push(much)
                 camera.half = float('-inf'), 0, float('inf')
                 at += much
-        if self.inset.conf['on']:
-            if key:
-                camera.gop, camera.heavy = [], 0
-            if camera.gop is not None:
-                camera.gop.append((at, body))
-                camera.heavy += len(body)
-            self.inset.feed(camera, at, body, key)
-            if camera.gop and (len(camera.gop) > 600 or camera.heavy > 12 << 20):
-                camera.gop = None
-        else:
+        if key:
+            camera.gop, camera.heavy = [], 0
+        if camera.gop is not None:
+            camera.gop.append((at, body))
+            camera.heavy += len(body)
+        self.inset.feed(camera, at, body, key)
+        if camera.gop and (len(camera.gop) > 600 or camera.heavy > 8 << 20):
             camera.gop = None
         if not (self.out and self.out.on):
             return
@@ -2803,8 +2833,15 @@ class Studio:
             return
         if camera is self.air and not self.cut:
             return self.show(camera, at, body)
-        if not key or camera is not self.want(now):
+        if camera is not self.want(now):
             return
+        group = [(at, body)]
+        if not key:
+            # Con la imagen quieta no se espera al próximo cuadro completo, que puede tardar segundos:
+            # se sigue desde el último que ya llegó.
+            if not self.cut or not camera.gop or at - self.epoch < self.shown - 250:
+                return
+            group = list(camera.gop)
         # Entra (o regresa) en un cuadro completo y siempre después de lo último que salió. Lo que se quedó atorado en
         # el WiFi llega de golpe y ya es viejo: se salta hasta alcanzar el presente en lugar de arrastrar el retraso.
         if at - self.epoch < self.shown - 250:
@@ -2822,7 +2859,8 @@ class Studio:
         if camera.key == self.chosen:
             self.picked = False
         self.air, self.cut = camera, False
-        self.show(camera, at, body)
+        for at, body in group:
+            self.show(camera, at, body)
 
     def metadata(self, camera, at):
         self.dimensions = camera.width, camera.height
@@ -3115,16 +3153,26 @@ async def studio(port=Studio.PORT):
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
 
     async def tick():
-        said, seen = float('-inf'), None
+        said, seen, fails = float('-inf'), None, 0
         while True:
-            if s.tick():
-                await s.open()
-            if s.inset.tick(ms()):
-                asyncio.ensure_future(s.inset.open())
-            now = s.showing(ms())
-            if ms() - said > 1000 or now != seen:
-                said, seen = ms(), now
-                print(json.dumps(s.report()), flush=True)
+            try:
+                if s.tick():
+                    await s.open()
+                if s.inset.tick(ms()):
+                    asyncio.ensure_future(s.inset.open())
+                now = s.showing(ms())
+                if ms() - said > 1000 or now != seen:
+                    said, seen = ms(), now
+                    print(json.dumps(s.report()), flush=True)
+                fails = 0
+            except BrokenPipeError:
+                raise
+            except Exception as e:          # un tropiezo suelto no corta el directo. Si no se le quita en 3 s, se empieza de nuevo
+                fails += 1
+                if fails == 1:
+                    log('Reloj: %s: %s' % (type(e).__name__, e))
+                if fails > 30:
+                    raise
             await asyncio.sleep(0.1)
     ticking = asyncio.ensure_future(tick())
     ticking.add_done_callback(lambda _: orders.feed_eof())
@@ -3132,7 +3180,10 @@ async def studio(port=Studio.PORT):
         line = await orders.readline()
         if not line:
             break   # se cerró el programa principal (o falló el reloj): systemd o él lo vuelven a abrir
-        s.order(json.loads(line))
+        try:
+            s.order(json.loads(line))
+        except Exception as e:
+            log('Orden: %s: %s' % (type(e).__name__, e))
         print(json.dumps({**s.report(), 'orden': True}), flush=True)
     listener.close()
     if ticking.done():
@@ -3160,6 +3211,13 @@ class Video:
         with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
             json.dump(self.saved, f, ensure_ascii=False)
         os.replace(temp, self.file)
+
+    def keep(self):
+        """Guarda, y si no se puede (memoria llena o dañada) sigue con lo que ya sabe: un ajuste sin guardar no vale un corte."""
+        try:
+            self.save()
+        except OSError as e:
+            log('No se pudieron guardar tus cámaras: %s' % e)
 
     def setup(self):
         cards = self.saved['lista']
@@ -3204,16 +3262,16 @@ class Video:
         if self.mine(m.get('soltar')):
             order['soltar'] = m['soltar']
         if order:
-            self.save()
             self.tell(order)
+            self.keep()
 
     def hear(self, state):
         if state['elegida'] != self.saved.get('aire'):
             self.saved['aire'] = state['elegida']
-            self.save()
+            self.keep()
         if state['recuadro']['k'] != self.saved.get('recuadro', {}).get('k'):
             self.saved.setdefault('recuadro', {})['k'] = state['recuadro']['k']
-            self.save()
+            self.keep()
         before, self.state = self.state or {}, state
         # El teléfono acaba de pedir algo, o cambió lo que se ve: se le dice luego luego.
         if (state.pop('orden', False) or any(state[k] != before.get(k) for k in ('aire', 'salida'))
@@ -3246,16 +3304,26 @@ class Video:
                                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 self.input = p.stdin
                 self.tell(self.setup())
+                late = False
                 while True:
-                    line = await asyncio.wait_for(p.stdout.readline(), self.HEARTBEAT)
+                    try:
+                        line = await asyncio.wait_for(p.stdout.readline(), self.HEARTBEAT / 2 if late else self.HEARTBEAT)
+                    except asyncio.TimeoutError:
+                        if late:
+                            raise
+                        late = True         # pudo ser este programa el que se atoró: se le pregunta otra vez antes de cortar
+                        continue
                     if not line:
                         break
-                    self.hear(json.loads(line))
-                    self.broken = False
+                    late, self.broken = False, False
+                    try:
+                        self.hear(json.loads(line))
+                    except Exception as e:  # contarlo al teléfono o guardarlo puede fallar. El video no tiene la culpa
+                        log('Video: %s: %s' % (type(e).__name__, e))
             except asyncio.TimeoutError:
                 log('Video: el receptor dejó de responder, reiniciando')
-            except (OSError, ValueError, KeyError) as e:
-                log('Video: %s' % e)
+            except Exception as e:
+                log('Video: %s: %s' % (type(e).__name__, e))
             finally:
                 self.input = self.state = None
                 if p:
@@ -3267,8 +3335,11 @@ class Video:
                     await p.wait()
             fails = 1 if time.monotonic() - began > 60 else fails + 1
             self.broken = True
-            self.told()
             log('El proceso de video se cerró. Se vuelve a abrir.')
+            try:
+                self.told()
+            except Exception as e:
+                log('Video: %s: %s' % (type(e).__name__, e))
             await asyncio.sleep(1 if fails < 4 else 15)
 
 
@@ -3279,7 +3350,7 @@ async def watch(server, cameras):
             # Con la entrada propia ya no hace falta preguntarle al servidor de BELABOX cuánto le llega.
             server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic(), server.video is None)
             wrong = None
-        except (OSError, ValueError, subprocess.SubprocessError, xml.etree.ElementTree.ParseError) as e:
+        except Exception as e:
             server.cameras = {'redes': cameras.nets} if server.video and server.video.state else None   # sin datos, la app se guía solo por el Bluetooth
             if wrong != type(e):
                 wrong = type(e)
@@ -3505,7 +3576,7 @@ async def tell(server, feed):
     while True:
         try:
             await loop.run_in_executor(None, beat, server.report(), server.carried(), time.monotonic())
-        except (OSError, KeyError, TypeError, ValueError) as e:
+        except Exception as e:
             log('Kick Feed: %s' % type(e).__name__)
             feed.fail(time.monotonic())
         await asyncio.sleep(1)

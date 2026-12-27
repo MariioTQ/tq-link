@@ -166,7 +166,7 @@ class Rig:
             def send(self, kind, ts, body):
                 rig.out.append((rig.now, kind, ts, body))
         o = Out(self.s.begin, self.s.lost)
-        o.transport, o.on = Pipe(), True
+        o.transport, o.on, o.wrong = Pipe(), True, None
 
         def close():
             self.closed += 1
@@ -721,7 +721,6 @@ class Insets(unittest.TestCase):
             r.cam(c, gop=60, audio=c != DRON)
         r.run(3)
         self.assertEqual((r.air(), r.mixers), (A, []))    # apagado no abre nada
-        self.assertIsNone(r.s.cameras[A].gop)
         r.s.order({'recuadro': {'on': True, 'k': k}})
         r.run(4)
         self.assertEqual(self.state(r), 'va')
@@ -767,7 +766,6 @@ class Insets(unittest.TestCase):
         r.run(0.1)
         self.assertEqual((self.who(r), self.state(r), r.mixers[0].on), ((A, None), 'apagado', False))
         r.run(3)
-        self.assertIsNone(r.s.cameras[A].gop)
         self.smooth(r)
 
     def test_the_small_one_drops_and_returns(self):
@@ -1152,6 +1150,127 @@ class Whole(unittest.TestCase):
         real = REAL
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(body(folder))
+
+
+class Survives(unittest.TestCase):
+    """Lo que no es video no corta el video."""
+    def test_small_failures(self):
+        """Memoria llena, un teléfono que truena y órdenes sin sentido: el proceso de video sigue siendo el mismo."""
+        said = []
+
+        async def body(folder):
+            tq.ms, tq.log = REAL[0], lambda *a: said.append(' '.join(map(str, a)))
+            video, heard = tq.Video(folder), []
+
+            def full():
+                raise OSError(28, 'No queda espacio en el dispositivo')
+
+            def told():
+                heard.append(1)
+                raise TypeError('de prueba')
+            video.save, video.told = full, told
+            run = asyncio.ensure_future(video.run())
+            for _ in range(160):
+                await asyncio.sleep(0.05)
+                if video.state:
+                    break
+            key = video.saved['token'] + '-d0a1b2c'
+            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket 3', 't': 'dji'}], 'aire': key, 'recuadro': {'k': key}})
+            for bad in (b'basura\n', b'[]\n', b'{"aire": 5}\n', b'{"recuadro": 7}\n', b'{"buferes": 3}\n', b'{"tipos": null}\n'):
+                video.input.write(bad)
+            await asyncio.sleep(1.5)
+            self.assertEqual(video.state['elegida'], key)
+            self.assertGreater(len(heard), 1)
+            self.assertFalse(video.broken)
+            self.assertFalse([x for x in said if 'se cerró' in x], said)
+            self.assertTrue([x for x in said if 'No se pudieron guardar' in x])
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            await asyncio.sleep(0.05)
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
+
+
+class Resume(unittest.TestCase):
+    """Con la imagen quieta no se espera al próximo cuadro completo de la cámara: aquí manda uno cada ocho segundos."""
+    def longest(self, r, since):
+        """Lo más que estuvo la imagen sin un cuadro distinto. De paso revisa que nunca se vea con manchas."""
+        Air.check(self, r, since, gap=3500)
+        fresh, seen = [], None
+        for t, k, _, b in r.out[since:]:
+            if k == 9 and b[1] == 1 and b[5:10] != seen:
+                fresh.append(t)
+                seen = b[5:10]
+        return max(b - a for a, b in zip(fresh, fresh[1:]))
+
+    def rig(self, **order):
+        r = Rig(**{'aire': A, 'tipos': {A: 'dji', B: 'dji'}, 'registrada': True, **order})
+        for key in (A, B):
+            r.cam(key, gop=240)
+        r.run(3)
+        return r, len(r.out)
+
+    def test_orders_before_the_first_output(self):
+        """Cualquier ajuste antes de que BELABOX acepte la señal: el programa no se cae."""
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, buferes={A: 3000, B: 3000})
+        r.belabox = lambda: None
+        for key in (A, B):
+            r.cam(key, gop=240)
+        r.run(6)
+        for order in ({'buferes': {A: 0, B: 5000}}, {'aire': B}, {'recuadro': {'on': True, 'k': A}}, {'voz': A, 'solo': True}, {'apagadas': [B]}, {'apagadas': []}, {'buferes': {A: 500}}):
+            r.s.order(order)
+            r.run(1)
+
+    def test_reconnects_with_a_full_buffer(self):
+        """Lo guardado de la conexión anterior sigue saliendo mientras entra la nueva, aunque haya que recorrerle la hora."""
+        r, _ = self.rig(buferes={A: 3000})
+        r.run(3)
+        r.cam(A, gop=240)
+        self.assertIsNone(r.s.cameras[A].offset)
+        r.s.cameras[A].push(500)
+        r.run(6)
+        self.assertEqual((r.air(), r.closed), (A, 0))
+
+    def test_one_that_breaks_does_not_stop_the_rest(self):
+        r, since = self.rig(buferes={A: 500, B: 500})
+        real, bad = r.s.play, r.s.cameras[B]
+
+        def play(camera, *a):
+            if camera is bad and r.now > 1e6 + 5000:
+                raise TypeError('de prueba')
+            real(camera, *a)
+        r.s.play = play
+        r.run(4)
+        self.assertEqual((r.air(), bad.link, len(bad.line)), (A, None, 0))
+        self.assertLess(self.longest(r, since), 700)
+
+    def test_after_a_stumble(self):
+        r, since = self.rig(aire=A)
+        r.cams[B].on = False
+        r.s.leave(r.cams[B].link)
+        r.cams[A].held = True
+        r.run(3)
+        r.cams[A].held = False
+        r.run(1)
+        self.assertEqual(r.air(), A)
+        self.assertLess(self.longest(r, since), 3100)
+
+    def test_the_other_one_enters_at_once(self):
+        r, since = self.rig()
+        r.cams[A].held = True
+        r.run(2)
+        self.assertEqual(r.air(), B)
+        self.assertLess(self.longest(r, since), 1700)
+
+    def test_a_shorter_buffer(self):
+        for before, after in ((3000, 0), (500, 300)):
+            r, since = self.rig(buferes={A: before})
+            r.run(3)
+            since = len(r.out)
+            r.s.order({'buferes': {A: after}})
+            r.run(2)
+            self.assertLess(self.longest(r, since), 120)
+            self.assertLess(r.now - r.s.epoch - r.s.shown, after + 100)
 
 
 class Stability(unittest.TestCase):
