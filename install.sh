@@ -1272,6 +1272,7 @@ class Studio:
         self.registered = False
         self.chosen = self.voice = None
         self.spare = True
+        self.only = False                 # con un micrófono fijo: si falla, silencio en vez de otro
         self.refused = self.measured = float('-inf')
         self.out = self.air = self.talker = None
         self.wrong, self.again, self.picked = None, float('-inf'), False
@@ -1543,6 +1544,8 @@ class Studio:
         fixed = self.cameras.get(self.voice)
         if can(fixed):
             return fixed
+        if self.voice and self.only:
+            return None
         if not self.spare and self.chosen and not (self.air and self.air.alive(now)):
             return None  # una cámara de respaldo deshabilitada tampoco presta su voz
         if can(self.air) and self.air.kind != 'fly':
@@ -1677,6 +1680,8 @@ class Studio:
             self.spare = bool(m['respaldo'])
         if 'voz' in m:
             self.voice = m['voz']
+        if 'solo' in m:
+            self.only = bool(m['solo'])
         if 'aire' in m:
             self.chosen = m['aire'] if m['aire'] and ('token' in m or self.known(m['aire'])) else None
             self.picked = bool(self.chosen and (not self.air or self.air.key != self.chosen))
@@ -1704,7 +1709,7 @@ class Studio:
         now = ms()
         talker = self.talks(now)
         shown, how = self.showing(now)
-        return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'respaldo': self.spare,
+        return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
@@ -1781,7 +1786,8 @@ class Video:
         return {'token': self.saved['token'], 'registrada': self.saved.get('registrada', bool(cards)),
                 'tipos': {k: c['t'] for k, c in cards.items()},
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
-                'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'respaldo': self.saved.get('respaldo', True)}
+                'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
+                'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True)}
 
     def tell(self, m):
         if self.input:
@@ -1806,8 +1812,9 @@ class Video:
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])
-        if isinstance(m.get('respaldo'), bool):
-            self.saved['respaldo'] = order['respaldo'] = m['respaldo']
+        for name in ('respaldo', 'solo'):
+            if isinstance(m.get(name), bool):
+                self.saved[name] = order[name] = m[name]
         if self.mine(m.get('soltar')):
             order['soltar'] = m['soltar']
         if order:

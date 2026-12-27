@@ -48,7 +48,7 @@ En **Ajustes** de cada cámara eliges:
 - Si apagas tú la que está al aire, entra esa misma. Con «Si se corta, entra otra» apagado no entra ninguna: sale tu pantalla de espera hasta que elijas.
 - Si no hay otra, se queda fijo el último cuadro completo. Puede ser ligeramente anterior a lo último que viste. BELABOX no se detiene.
 - Si en 20 segundos no volvió ninguna, se suelta la señal para que en OBS entre tu pantalla de espera.
-- El sonido sale de la cámara al aire, o de la que tú fijes. Si el sonido de la fija no llega, se oye otra mientras vuelve y la app te avisa. El dron nunca se usa solo como micrófono.
+- El sonido sale de la cámara al aire, o de la que tú fijes. Si el sonido de la fija no llega, se oye otra mientras vuelve, o silencio si así lo pides. La app te dice cuál suena de verdad. El dron nunca se usa solo como micrófono.
 
 Apagar una entrada la desconecta en cuanto la Box recibe la orden. Si el teléfono pierde la conexión, detén también el envío en el dispositivo y revisa la salida en OBS. Para el dron o una voz fija conviene empezar con el mismo búfer en todas y comprobar la sincronía con una palmada.
 

@@ -708,6 +708,23 @@ class Stability(unittest.TestCase):
         r.run(2)
         self.assertEqual(r.air(), B)
 
+    def test_fixed_microphone_that_fails(self):
+        heard = lambda r: [e['k'] for e in r.s.report()['entradas'] if e['oye']]
+        for only, expected in ((False, [A]), (True, [])):
+            r = self.three(voz=B, solo=only)
+            self.assertEqual(heard(r), [B])
+            r.cams[B].audio = False            # sigue mandando video, ya no sonido
+            start = len(r.out)
+            r.run(4)
+            self.assertEqual((heard(r), r.air(), r.s.report()['solo']), (expected, A, only))
+            self.assertGreater(sum(k == 8 for _, k, _, _ in r.out[start:]), 100)   # nunca se queda sin pista de sonido
+            r.cams[B].audio = True
+            r.run(2)
+            self.assertEqual((heard(r), r.closed), ([B], 0))   # y regresa solo al que elegiste
+            r.s.order({'apagadas': [B]})
+            r.run(2)
+            self.assertEqual(heard(r), expected)
+
     def test_with_nobody_else_on_the_next_to_arrive_goes_on_air(self):
         r = Rig(aire=A, respaldo=False, tipos={A: 'dji', B: 'dji'}, registrada=True, apagadas=[B])
         r.cam(A)
