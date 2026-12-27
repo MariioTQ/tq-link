@@ -19,7 +19,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ProtectHome=yes
-MemoryMax=128M
+MemoryMax=256M
 Nice=-5
 
 [Install]

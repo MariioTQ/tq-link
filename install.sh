@@ -55,7 +55,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -76,7 +76,7 @@ PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020
 
 
 def log(*text):
-    print(*text, flush=True)
+    print(*text, file=sys.stderr, flush=True)
 
 
 # ---------- Paquetes ----------
@@ -362,6 +362,7 @@ class Phone:
         self.seq, self.asked, self.info = 0, {}, {}
         self.goal = self.tunnel = None
         self.next = self.status = self.cameras = float('-inf')
+        self.controls = False   # ya mandó su lista de cámaras: es una app que maneja varias
         self.wants = False   # tiene una cámara DJI prendida y necesita saber si llega su video
 
     def send(self, message):
@@ -385,9 +386,8 @@ class Phone:
         if now - self.status > 15:
             self.status = now
             self.ask('status', {})
-        if self.server.cameras and now - self.cameras >= (1.5 if self.wants else 15):
-            self.cameras = now
-            self.ask('cameras', self.server.cameras)
+        if now - self.cameras >= (1.5 if self.wants else 15):
+            self.tell_cameras()
         dest = path.dest()
         if dest != self.goal and self.goal:
             path.drop()
@@ -404,7 +404,16 @@ class Phone:
             self.goal, self.next = dest, now + 8
             self.ask('startTunnel', {'address': dest[0], 'port': dest[1]})
 
+    def tell_cameras(self):
+        m = self.server.about_cameras()
+        if m:
+            self.cameras = time.monotonic()
+            self.ask('cameras', m)
+
     def answer(self, message, path):
+        if self.server.video and isinstance(message.get('camaras'), dict):
+            self.controls = True
+            return self.server.video.ask(self.id, message['camaras'])
         r = message.get('response') or {}
         op = self.asked.pop(r.get('id'), None)
         data = (r.get('data') or {}).get(op) if 'ok' in (r.get('result') or {}) else None
@@ -427,11 +436,21 @@ class Server:
         self.phones, self.paths, self.gone, self.open = {}, {}, {}, 0
         self.seen = {}   # los de esta encendida, aunque ya no estén: id → {nombre, info, datos}
         self.cameras = None   # lo que se le cuenta a la app para prender las DJI (ver Cameras)
+        self.video = None     # el proceso que recibe las cámaras (ver Video)
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
 
     def auto(self):
         return time.monotonic() < self.until
+
+    def about_cameras(self):
+        extra = self.video.message() if self.video else {}
+        return None if self.cameras is None or extra is None else {**self.cameras, **extra}
+
+    def tell_cameras(self):
+        for phone in self.phones.values():
+            if phone.controls:
+                phone.tell_cameras()
 
     async def serve(self, reader, writer):
         phone = None
@@ -705,18 +724,922 @@ class Cameras:
         self.before = None if total is None else (now, total)
         return out
 
-    def read(self, now):
+    def read(self, now, video=True):
         if now >= self.next:
             self.next = now + 15
             self.nets = self.wifis()
+        if not video:
+            return {'redes': self.nets}
         return {'redes': self.nets, 'puerto': self.PORT, 'ruta': '%s/%s' % (self.APP, self.NAME), **self.video(now)}
+
+
+# ---------- Varias cámaras y el dron ----------
+#
+# Las cámaras ya no mandan directo al RTMP de BELABOX: entran aquí, cada una con su llave, y de aquí sale un solo
+# video hacia BELABOX. Así puede haber varias prendidas y se elige cuál va al aire sin que BELABOX note el cambio.
+# Corre en un proceso aparte para no quitarle tiempo a los teléfonos que suman sus datos.
+
+def amf(*values):
+    """Valores → AMF0, lo justo para los comandos de RTMP."""
+    out = bytearray()
+
+    def text(s):
+        s = s.encode()
+        out.extend(struct.pack('!H', len(s)) + s)
+
+    def put(v):
+        if v is None:
+            out.append(5)
+        elif isinstance(v, bool):
+            out.extend((1, v))
+        elif isinstance(v, (int, float)):
+            out.extend(b'\0' + struct.pack('!d', v))
+        elif isinstance(v, str):
+            out.append(2)
+            text(v)
+        else:
+            out.append(3)
+            for k, x in v.items():
+                text(k)
+                put(x)
+            out.extend(b'\0\0\x09')
+    for v in values:
+        put(v)
+    return bytes(out)
+
+
+def unamf(data):
+    """AMF0 → lista. Si algo no se entiende, la lista llega hasta ahí."""
+    data, pos, out = bytes(data), 0, []
+
+    def take(n):
+        nonlocal pos
+        if n > len(data) - pos:
+            raise ValueError('AMF incompleto')
+        pos += n
+        return data[pos - n:pos]
+
+    def text(size='!H'):
+        return take(struct.unpack(size, take(struct.calcsize(size)))[0]).decode('utf-8', 'replace')
+
+    def fields(level):
+        found = {}
+        while True:
+            name = text()
+            if not name and data[pos:pos + 1] == b'\x09':
+                take(1)
+                return found
+            found[name] = value(level + 1)
+
+    def value(level=0):
+        kind = take(1)[0]
+        if level > 16:
+            raise ValueError('AMF muy hondo')
+        if kind == 0:
+            return struct.unpack('!d', take(8))[0]
+        if kind == 1:
+            return take(1) != b'\0'
+        if kind == 2:
+            return text()
+        if kind == 3:
+            return fields(level)
+        if kind in (5, 6):
+            return None
+        if kind == 8:
+            take(4)
+            return fields(level)
+        if kind == 10:
+            return [value(level + 1) for _ in range(min(struct.unpack('!I', take(4))[0], 4096))]
+        if kind == 12:
+            return text('!I')
+        raise ValueError('AMF0 tipo %d' % kind)
+    while pos < len(data) and len(out) < 64:
+        try:
+            out.append(value())
+        except ValueError:
+            break
+    return out
+
+
+def packet(channel, kind, stream, body, ts=0, size=4096):
+    """Un mensaje RTMP ya partido en trozos."""
+    ts = int(ts) & 0xFFFFFFFF
+    late = struct.pack('!I', ts) if ts >= 0xFFFFFF else b''
+    head = bytes([channel]) + min(ts, 0xFFFFFF).to_bytes(3, 'big') + len(body).to_bytes(3, 'big') + bytes([kind]) + struct.pack('<I', stream) + late
+    if len(body) <= size:
+        return head + body
+    out = bytearray(head + body[:size])
+    for i in range(size, len(body), size):
+        out += bytes([0xC0 | channel]) + late + body[i:i + size]
+    return bytes(out)
+
+
+class Chunks:
+    """Arma los mensajes de una conexión RTMP a partir de sus trozos."""
+    MOST = 8 << 20
+
+    class Stream:
+        __slots__ = ('ts', 'delta', 'size', 'kind', 'long', 'body')
+
+        def __init__(self):
+            self.ts = self.delta = self.size = self.kind = 0
+            self.long, self.body = False, None
+
+    def __init__(self):
+        self.buf, self.size, self.streams = bytearray(), 128, {}
+
+    def feed(self, data):
+        """Los mensajes que ya quedaron completos: [(tipo, hora en ms, datos)]."""
+        buf, pos, found = self.buf, 0, []
+        buf += data
+        end = len(buf)
+        while pos < end:
+            p, fmt, channel = pos + 1, buf[pos] >> 6, buf[pos] & 63
+            if channel < 2:
+                n = channel + 1
+                if end - p < n:
+                    break
+                channel = 64 + buf[p] + (buf[p + 1] << 8 if n == 2 else 0)
+                p += n
+            s = self.streams.get(channel)
+            if s is None:
+                # Con fmt 1 también viene completo (tamaño y tipo): así manda librtmp sus avisos de control.
+                if fmt > 1 or len(self.streams) >= 64:
+                    raise ValueError('trozo sin principio')
+                s = self.streams[channel] = self.Stream()
+            if s.body is not None and fmt != 3:
+                raise ValueError('mensaje a medias')
+            if end - p < (11, 7, 3, 0)[fmt]:
+                break
+            ts, delta, size, kind, long = s.ts, s.delta, s.size, s.kind, s.long
+            if fmt < 3:
+                delta = int.from_bytes(buf[p:p + 3], 'big')
+                if fmt < 2:
+                    size, kind = int.from_bytes(buf[p + 3:p + 6], 'big'), buf[p + 6]
+                p += (11, 7, 3)[fmt]
+                long = delta == 0xFFFFFF
+                if long:
+                    if end - p < 4:
+                        break
+                    delta = int.from_bytes(buf[p:p + 4], 'big')
+                    p += 4
+                ts = delta if fmt == 0 else ts + delta
+            else:
+                if long:
+                    # Pasadas 4 h 39 min unos equipos repiten la hora en cada trozo y otros no: se lee si de verdad viene.
+                    if end - p < 4:
+                        break
+                    if int.from_bytes(buf[p:p + 4], 'big') == delta:
+                        p += 4
+                if s.body is None:
+                    ts += delta
+            if size > self.MOST or (kind != 9 and size > 1 << 20):
+                raise ValueError('mensaje enorme')
+            missing = size - len(s.body or b'')
+            n = min(missing, self.size)
+            if end - p < n:
+                break
+            if s.body is None:
+                s.body = bytearray()
+            s.ts, s.delta, s.size, s.kind, s.long = ts, delta, size, kind, long
+            s.body += buf[p:p + n]
+            pos, missing = p + n, missing - n
+            # Un cuadro grande son cientos de trozos seguidos: se juntan de un jalón en lugar de uno por uno.
+            step = self.size + 1
+            many = min(missing // self.size, (end - pos) // step)
+            if many > 2 and not long and channel < 64:
+                run = buf[pos:pos + many * step]
+                if run[::step] == bytes([0xC0 | channel]) * many:
+                    del run[::step]
+                    s.body += run
+                    pos, missing = pos + many * step, missing - len(run)
+            if missing:
+                continue
+            body, s.body = bytes(s.body), None
+            if kind == 1 and size == 4:
+                self.size = max(1, int.from_bytes(body, 'big') & 0x7FFFFFFF)
+            elif kind == 2 and size == 4:
+                other = self.streams.get(int.from_bytes(body, 'big'))
+                if other:
+                    other.body = None
+            else:
+                found.append((kind, ts, body))
+        del buf[:pos]
+        return found
+
+
+def picture(config):
+    """Ancho y alto de la imagen, según el encabezado H.264 (AVCDecoderConfigurationRecord)."""
+    size = struct.unpack_from('!H', config, 6)[0]
+    data = re.sub(b'\0\0\x03', b'\0\0', bytes(config[8:8 + size]))
+    bits, pos = ''.join('{:08b}'.format(x) for x in data[1:]), 0
+
+    def u(n):
+        nonlocal pos
+        pos += n
+        return int(bits[pos - n:pos] or '0', 2)
+
+    def ue():
+        zeros = bits.index('1', pos) - pos
+        u(zeros)
+        return u(zeros + 1) - 1
+    profile, chroma = u(8), 1
+    u(16)
+    ue()
+    if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128):
+        chroma = ue()
+        if chroma == 3:
+            u(1)
+        ue(), ue(), u(1)
+        if u(1):
+            for i in range(8 if chroma != 3 else 12):
+                if u(1):
+                    last = after = 8
+                    for _ in range(16 if i < 6 else 64):
+                        if after:
+                            k = ue()
+                            after = (last + ((k + 1) // 2 if k & 1 else -(k // 2)) + 256) % 256
+                        last = after or last
+    ue()
+    order = ue()
+    if order == 0:
+        ue()
+    elif order == 1:
+        u(1), ue(), ue()
+        for _ in range(ue()):
+            ue()
+    ue(), u(1)
+    width, height, frames = (ue() + 1) * 16, (ue() + 1) * 16, u(1)
+    height *= 2 - frames
+    if not frames:
+        u(1)
+    u(1)
+    if u(1):
+        left, right, top, bottom = ue(), ue(), ue(), ue()
+        width -= (left + right) * (1 if chroma in (0, 3) else 2)
+        height -= (top + bottom) * (2 if chroma == 1 else 1) * (2 - frames)
+    return width, height
+
+
+RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+# Audio AAC de 48 kHz en estéreo para cuando nadie manda sonido. Sin audio, BELABOX no saca nada.
+QUIET = b'\xaf\x00\x11\x90'
+
+
+def quiet(config):
+    """(cuadro en silencio, cuánto dura en ms) para ese encabezado de audio, o None si es de otro tipo."""
+    kind, rate, channels = config[2] >> 3, (config[2] & 7) << 1 | config[3] >> 7, config[3] >> 3 & 15
+    if kind != 2 or rate >= len(RATES) or channels not in (1, 2):
+        return None
+    frame = b'\x00\xc8\x00\x80\x23\x80' if channels == 1 else b'\x21\x00\x49\x90\x02\x19\x00\x23\x80'
+    return b'\xaf\x01' + frame, 1024000 / RATES[rate]
+
+
+def ms():
+    return time.monotonic() * 1000
+
+
+class Camera:
+    """Lo que llega con una llave: una DJI, el dron, OBS…"""
+    def __init__(self, key, kind):
+        self.key, self.kind, self.link = key, kind, None
+        self.start()
+
+    def start(self):
+        """Conexión nueva: su reloj y su imagen empiezan de cero."""
+        self.since = self.turn = ms()
+        self.avc = self.aac = self.still = self.wrong = self.offset = self.lag = None
+        self.width = self.height = self.late = self.slow = 0
+        self.last, self.least = float('-inf'), float('inf')
+        self.video = self.sound = float('-inf')
+        self.good = None             # desde cuándo llega bien, sin interrupciones
+        self.count = [0, 0]          # cuadros y bytes de este segundo
+        self.fps = self.kbps = 0.0
+
+    def clock(self, ts, now):
+        """Hora de la cámara → hora de aquí. El cuadro que menos tardó en llegar dice cuál es la diferencia."""
+        if self.offset is None or ts < self.last - 1000:
+            self.offset, self.least = now - ts, float('inf')
+        self.last = max(ts, self.last) if ts >= self.last - 1000 else ts
+        late = now - ts - self.offset
+        if late < 0:
+            self.offset += late
+            late = 0
+        self.least = min(self.least, late)
+        if now - self.turn > 10000:
+            # Ningún reloj es perfecto: en horas de transmisión se separan. Se corrige de a poquito.
+            if 40 < self.least < 1e9:
+                self.offset += 20
+            self.turn, self.least = now, float('inf')
+        return ts + self.offset
+
+    def alive(self, now):
+        return bool(self.link and self.still and not self.wrong and now - self.video < 1500)
+
+    def second(self, now, passed):
+        frames, size = self.count
+        self.count = [0, 0]
+        self.fps += (frames / passed - self.fps) / 2
+        self.kbps += (size * 8 / 1000 / passed - self.kbps) / 2
+        if not self.alive(now):
+            self.good = None
+        elif self.good is None:
+            self.good = now
+
+
+class Incoming(asyncio.Protocol):
+    """La conexión de una cámara. Contesta igual que TQ Live, que ya se probó con las DJI y el dron."""
+    def __init__(self, studio):
+        self.studio, self.chunks, self.hand, self.step = studio, Chunks(), bytearray(), 0
+        self.got = self.told = 0
+        self.window, self.app, self.camera, self.heard = 2500000, '', None, ms()
+
+    def connection_made(self, transport):
+        self.transport = transport
+        s = transport.get_extra_info('socket')
+        if s is not None:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.studio.enter(self)
+
+    def connection_lost(self, error):
+        self.studio.leave(self)
+
+    def data_received(self, data):
+        self.heard = ms()
+        self.got += len(data)
+        try:
+            if self.step < 2:
+                data = self.shake(data)
+            if data:
+                for message in self.chunks.feed(data):
+                    self.take(*message)
+            if self.got - self.told >= self.window // 2:
+                self.told = self.got
+                self.control(3, struct.pack('!I', self.got & 0xFFFFFFFF))
+        except (ValueError, IndexError, KeyError, TypeError, struct.error):
+            self.transport.abort()
+
+    def shake(self, data):
+        self.hand += data
+        if self.step == 0 and len(self.hand) >= 1537:
+            if self.hand[0] != 3:
+                raise ValueError('no es RTMP')
+            self.transport.write(b'\x03' + bytes(1536) + self.hand[1:1537])
+            del self.hand[:1537]
+            self.step = 1
+        if self.step == 1 and len(self.hand) >= 1536:
+            self.step = 2
+            rest, self.hand = bytes(self.hand[1536:]), None
+            return rest
+        return b''
+
+    def control(self, kind, body):
+        self.transport.write(packet(2, kind, 0, body))
+
+    def reply(self, channel, stream, *values):
+        self.transport.write(packet(channel, 20, stream, amf(*values)))
+
+    def take(self, kind, ts, body):
+        if kind in (8, 9):
+            if self.camera and self.camera.link is self and body:
+                (self.studio.sound if kind == 8 else self.studio.video)(self.camera, ts, body)
+        elif kind == 4 and body[:2] == b'\0\x06':
+            self.control(4, b'\0\x07' + body[2:6])
+        elif kind in (5, 6) and len(body) >= 4:
+            n = struct.unpack_from('!I', body)[0]
+            self.window = max(128, n if kind == 5 else min(n, self.window))
+        elif kind == 20 or kind == 17 and body:
+            self.command(unamf(body if kind == 20 else body[1:]))
+
+    def command(self, v):
+        v += [None] * (4 - len(v))
+        name, n = v[0], v[1] or 0
+        if name == 'connect':
+            self.app = str((v[2] or {}).get('app') or '')
+            self.control(5, struct.pack('!I', 2500000))
+            self.control(6, struct.pack('!IB', 2500000, 2))
+            self.control(1, struct.pack('!I', 4096))
+            self.reply(3, 0, '_result', n, {'fmsVer': 'FMS/3,0,1,123', 'capabilities': 31}, {
+                'level': 'status', 'code': 'NetConnection.Connect.Success', 'description': 'Conectado a TQ Link', 'objectEncoding': 0})
+        elif name == 'createStream':
+            self.reply(3, 0, '_result', n, None, 1)
+        elif name in ('releaseStream', 'FCPublish'):
+            self.reply(3, 0, '_result', n, None, None)
+        elif name == 'publish':
+            # Si pegaron la dirección completa en «Servidor», la llave viene en la aplicación («live/llave»).
+            for text in (v[3], self.app):
+                key = str(text or '').split('?')[0].strip().rstrip('/').split('/')[-1]
+                if self.studio.known(key):
+                    break
+            else:
+                self.studio.refused = ms()
+                self.reply(5, 1, 'onStatus', 0, None, {'level': 'error', 'code': 'NetStream.Publish.BadName', 'description': 'Llave desconocida'})
+                return self.transport.close()
+            self.control(4, struct.pack('!HI', 0, 1))
+            self.reply(5, 1, 'onStatus', 0, None, {'level': 'status', 'code': 'NetStream.Publish.Start', 'description': 'Publicación iniciada'})
+            self.studio.publish(self, key)
+        elif name in ('deleteStream', 'FCUnpublish', 'closeStream'):
+            self.studio.silent(self)
+
+
+class Outgoing(asyncio.Protocol):
+    """Publica en el RTMP que BELABOX ya trae, como si fuera una sola cámara."""
+    SIZE = 65536
+
+    def __init__(self, ready, lost, app='publish', name='live'):
+        self.ready, self.lost, self.app, self.name = ready, lost, app, name
+        self.chunks, self.hand, self.on, self.wrong, self.since = Chunks(), bytearray(), False, 'sin', ms()
+
+    def connection_made(self, transport):
+        self.transport = transport
+        transport.write(b'\x03' + bytes(1536))
+
+    def connection_lost(self, error):
+        self.on = False
+        self.lost(self)
+
+    def data_received(self, data):
+        try:
+            if self.hand is not None:
+                self.hand += data
+                if len(self.hand) < 3073:
+                    return
+                self.transport.write(bytes(self.hand[1:1537]) + packet(2, 1, 0, struct.pack('!I', self.SIZE)))
+                self.call('connect', 1, {'app': self.app, 'type': 'nonprivate', 'flashVer': 'FMLE/3.0', 'tcUrl': 'rtmp://127.0.0.1:1935/' + self.app})
+                data, self.hand = self.hand[3073:], None
+            for kind, _, body in self.chunks.feed(data):
+                if kind == 4 and body[:2] == b'\0\x06':   # sin esta respuesta el servidor cuelga al minuto y medio
+                    self.transport.write(packet(2, 4, 0, b'\0\x07' + body[2:6]))
+                elif kind == 20:
+                    self.command(unamf(body))
+        except (ValueError, IndexError, KeyError, TypeError, struct.error):
+            self.transport.abort()
+
+    def call(self, *values, stream=0):
+        self.transport.write(packet(3 if not stream else 4, 20, stream, amf(*values), size=self.SIZE))
+
+    def command(self, v):
+        if v[0] == '_result' and v[1] == 1:
+            self.call('createStream', 2, None)
+        elif v[0] == '_result' and v[1] == 2:
+            self.stream = int(v[3])
+            self.call('publish', 3, None, self.name, 'live', stream=self.stream)
+        elif v[0] == 'onStatus':
+            if v[3].get('code') == 'NetStream.Publish.Start':
+                self.on, self.wrong = True, None
+                self.ready(self)
+            elif v[3].get('level') == 'error':
+                self.wrong = 'ocupado'   # alguien más ya manda directo al RTMP de BELABOX
+                self.transport.close()
+        elif v[0] == '_error':
+            self.transport.close()
+
+    def close(self):
+        """A propósito: no es una falla."""
+        self.on, self.wrong = False, None
+        self.transport.close()
+
+    def send(self, kind, ts, body):
+        self.transport.write(packet({8: 6, 9: 7}.get(kind, 5), kind, self.stream, body, ts, self.SIZE))
+
+
+class Studio:
+    """Recibe a todas y saca una sola señal continua.
+    · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
+    · Si la del aire se corta, deja fija su última imagen y, si hay otra, la pone. BELABOX no llega a notarlo.
+    · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
+    PORT, HOLD, FREEZE, MUTE, BACK = 1937, 20000, 1500, 1000, 5000
+
+    def __init__(self, out=('127.0.0.1', 1935)):
+        self.target, self.links, self.cameras = out, [], {}
+        self.token, self.kinds, self.off = None, {}, set()
+        self.chosen = self.voice = None
+        self.spare = True
+        self.refused = self.measured = float('-inf')
+        self.out = self.air = self.talker = None
+        self.wrong, self.again, self.picked = None, float('-inf'), False
+
+    # --- Entradas ---
+
+    def known(self, key):
+        return bool(self.token and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key))
+
+    def kind(self, key):
+        tail = key.split('-', 1)[-1]
+        return self.kinds.get(key) or ('dji' if re.fullmatch('cam|d[0-9a-f]{6}', tail) else 'fly' if tail.startswith('dron') else 'rtmp')
+
+    def enter(self, link):
+        # Con el cupo lleno cede su lugar la más vieja que no manda video. La que manda, nunca.
+        if len(self.links) >= 12:
+            old = next((x for x in self.links if not x.camera), None)
+            (old or link).transport.abort()
+        self.links.append(link)
+
+    def leave(self, link):
+        if link in self.links:
+            self.links.remove(link)
+        self.silent(link)
+
+    def silent(self, link):
+        """Dejó de mandar."""
+        camera, link.camera = link.camera, None
+        if camera and camera.link is link:
+            camera.link = None
+            log('%s dejó de mandar video' % camera.key.split('-', 1)[-1])
+
+    def publish(self, link, key):
+        camera = self.cameras.get(key) or self.cameras.setdefault(key, Camera(key, self.kind(key)))
+        if camera.link is link:
+            return
+        if link.camera:
+            self.silent(link)
+        # La misma llave otra vez: la cámara se reconectó y la conexión anterior se quedó colgada. Vale la nueva.
+        old, still = camera.link, camera.still
+        camera.start()
+        camera.kind, camera.link, link.camera = self.kind(key), link, camera
+        if old:
+            old.camera = None
+            old.transport.abort()
+        if self.air is camera:
+            self.cut = True
+            self.frozen = still or self.frozen
+        log('%s ya manda video' % key.split('-', 1)[-1])
+
+    def video(self, camera, ts, body):
+        now = ms()
+        camera.count[1] += len(body)
+        if body[0] & 0x80 or body[0] & 15 != 7:
+            camera.wrong = 'h265' if body[0] & 15 == 12 or body[1:5] == b'hvc1' else 'formato'
+            return
+        if len(body) < 6 or body[1] > 1:
+            return
+        if body[1] == 0:
+            camera.avc, camera.wrong = body, None
+            try:
+                camera.width, camera.height = picture(body[5:])
+            except (ValueError, IndexError, struct.error):
+                camera.width = camera.height = 0
+            return
+        if not camera.avc:
+            return
+        at, key = camera.clock(ts, now), body[0] >> 4 == 1
+        camera.video = now
+        camera.count[0] += 1
+        if key:
+            camera.still = body
+        if not (self.out and self.out.on):
+            return
+        if camera is self.air and not self.cut:
+            return self.show(camera, at, body)
+        if not key or camera is not self.want(now):
+            return
+        # Entra (o regresa) en un cuadro completo y siempre después de lo último que salió. Lo que se quedó atorado en
+        # el WiFi llega de golpe y ya es viejo: se salta hasta alcanzar el presente en lugar de arrastrar el retraso.
+        if at - self.epoch < self.shown - 250:
+            late = now - at
+            if camera.lag is None or late < camera.lag - 200:
+                camera.lag = late
+                return
+            camera.offset += self.shown + 1 - (at - self.epoch)   # no es un atorón: así de atrasada viene siempre
+            at = camera.clock(ts, now)
+        camera.lag = None
+        if self.air is not camera:
+            log('Al aire: %s' % camera.key.split('-', 1)[-1])
+        self.air, self.cut = camera, False
+        self.show(camera, at, body)
+
+    def show(self, camera, at, body):
+        if camera.avc != self.header:
+            self.header = camera.avc
+            self.out.send(9, max(self.shown, 0), camera.avc)
+        self.shown = max(at - self.epoch, self.shown + 1)
+        self.real, self.frozen = ms(), camera.still
+        self.out.send(9, self.shown, body)
+
+    def sound(self, camera, ts, body):
+        if body[0] >> 4 != 10 or len(body) < 3:
+            return
+        now = ms()
+        camera.count[1] += len(body)
+        if body[1] == 0:
+            camera.aac = body if len(body) > 3 else None
+            return
+        if not camera.aac:
+            return
+        at = camera.clock(ts, now)
+        camera.sound = now
+        if not (self.out and self.out.on) or camera is not self.talks(now):
+            return
+        at -= self.epoch
+        if at <= self.heard:
+            camera.late += 1
+            if camera.late < 100:
+                return
+            camera.offset += self.heard + 1 - at
+            at = self.heard + 1
+        camera.late = 0
+        self.talker = camera
+        self.tone(camera.aac)
+        self.heard, self.spoke = at, now
+        self.out.send(8, at, body)
+
+    def tone(self, config):
+        if config != self.voiced:
+            self.voiced = config
+            self.out.send(8, max(self.heard, 0), config)
+
+    # --- Quién va al aire ---
+
+    def usable(self, now):
+        return [c for c in self.cameras.values() if c.alive(now) and c.key not in self.off]
+
+    def want(self, now):
+        """La que debe verse: la que elegiste, o la de respaldo mientras vuelve."""
+        ready = self.usable(now)
+        mine = self.cameras.get(self.chosen)
+        if self.chosen in self.off:
+            self.chosen = mine = None
+        if mine in ready:
+            # Después de un corte se espera a que venga pareja, para no andar brincando entre las dos.
+            if self.air in (None, mine) or self.air not in ready or self.picked or (mine.good and now - mine.good > self.BACK):
+                self.picked = False
+                return mine
+            return self.air
+        if not ready:
+            return self.air if self.air and self.air.link else None
+        if self.chosen and not self.spare:
+            return mine
+        best = self.air if self.air in ready else ready[0]
+        if not self.chosen:
+            self.chosen = best.key
+        return best
+
+    def talks(self, now):
+        """De quién se oye: la que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
+        def can(c):
+            return c and c.link and c.aac and now - c.sound < 1500 and c.key not in self.off
+        fixed = self.cameras.get(self.voice)
+        if can(fixed):
+            return fixed
+        if can(self.air) and self.air.kind != 'fly':
+            return self.air
+        if can(self.talker) and self.talker.kind != 'fly':
+            return self.talker
+        return next((c for c in self.cameras.values() if c.kind != 'fly' and can(c)), None)
+
+    # --- Salida ---
+
+    def begin(self, out):
+        """BELABOX aceptó la señal: van los encabezados y la última imagen completa."""
+        now = ms()
+        camera = self.want(now)
+        if not camera or not camera.still:
+            return out.close()
+        self.epoch, self.shown, self.heard = now, 0.0, 0.0
+        self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, camera.still, now, now
+        self.header, self.voiced, self.wrong = camera.avc, None, None
+        out.send(18, 0, amf('@setDataFrame', 'onMetaData', {
+            'width': camera.width, 'height': camera.height, 'framerate': 30, 'videocodecid': 7, 'audiocodecid': 10}))
+        out.send(9, 0, camera.avc)
+        talker = self.talks(now)
+        self.tone(talker.aac if talker else QUIET)
+        out.send(9, 0, camera.still)
+        log('BELABOX ya recibe el video: %s' % camera.key.split('-', 1)[-1])
+
+    def lost(self, out):
+        if self.out is out:
+            self.out, self.air = None, None
+            self.wrong, self.again = out.wrong, ms() + (2000 if out.wrong else 300)
+
+    async def open(self):
+        try:
+            _, self.out = await asyncio.wait_for(asyncio.get_running_loop().create_connection(lambda: Outgoing(self.begin, self.lost), *self.target), 3)
+        except (OSError, asyncio.TimeoutError):
+            self.wrong, self.again = 'sin', ms() + 2000
+
+    def tick(self):
+        """Diez veces por segundo: sostiene la imagen y el audio, y revisa a las cámaras."""
+        now = ms()
+        self.health(now)
+        if not self.out:
+            return now >= self.again and bool(self.want(now)) and bool(self.usable(now))
+        if not self.out.on:
+            if now - self.out.since > 6000:
+                self.out.transport.abort()
+            return False
+        if self.out.transport.get_write_buffer_size() > 8 << 20:
+            self.out.transport.abort()   # BELABOX dejó de leer: se empieza de nuevo
+            return False
+        quiet_for = now - self.real
+        if quiet_for > (2500 if self.air and self.air.key in self.off and not self.usable(now) else self.HOLD):
+            log('Sin cámaras: se suelta la señal')
+            self.out.close()
+            return False
+        here = now - self.epoch
+        if quiet_for > self.FREEZE and here - self.shown > 200:
+            self.cut = True
+            self.shown = here
+            self.out.send(9, here, self.frozen)
+        if now - self.spoke > self.MUTE:
+            made = quiet(self.voiced)
+            if not made:
+                self.tone(QUIET)
+                made = quiet(QUIET)
+            while self.heard + made[1] < here - 100:
+                self.heard += made[1]
+                self.out.send(8, self.heard, made[0])
+        return False
+
+    def health(self, now):
+        for link in list(self.links):
+            c = link.camera
+            if now - link.heard > (60000 if c and c.kind != 'dji' else 15000):
+                link.transport.abort()   # al dron y a OBS hay que reiniciarlos a mano: se les espera más
+        if now - self.measured < 1000:
+            return
+        passed, self.measured = min((now - self.measured) / 1000, 60), now
+        for c in self.cameras.values():
+            c.second(now, passed)
+            if c.kind != 'dji' or not c.link or now - c.since < 8000:
+                c.slow = 0
+                continue
+            # Solo la voz: no se corta un micrófono que sigue sonando.
+            talking = c is self.talker and c is not self.air and now - c.sound < 1500
+            c.slow = c.slow + 1 if c.fps < 10 and not talking else 0
+            if c.slow >= (10 if c.still else 37):
+                log('%s llegaba entrecortada (%d cuadros por segundo): que se conecte de nuevo' % (c.key.split('-', 1)[-1], c.fps))
+                c.link.transport.abort()
+
+    # --- Con el programa principal ---
+
+    def order(self, m):
+        if 'token' in m:
+            self.token = m['token']
+        if 'tipos' in m:
+            self.kinds = m['tipos']
+        if 'apagadas' in m:
+            self.off = set(m['apagadas'])
+        if 'respaldo' in m:
+            self.spare = bool(m['respaldo'])
+        if 'voz' in m:
+            self.voice = m['voz']
+        if 'aire' in m:
+            self.chosen, self.picked = m['aire'], True
+        if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
+            self.cameras[m['soltar']].link.transport.abort()
+
+    def report(self):
+        now = ms()
+        talker = self.talks(now)
+        shown = self.air if self.out and self.out.on and now - self.real < self.FREEZE else None
+        return {'aire': shown.key if shown else None, 'elegida': self.chosen, 'voz': self.voice, 'respaldo': self.spare,
+                'salida': ('va' if shown else 'fija') if self.out and self.out.on else self.wrong or 'espera', 'rechazo': now - self.refused < 15000,
+                'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
+                              'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
+                              'oye': c is talker, 'mal': c.wrong} for c in self.cameras.values() if c.link or now - c.video < 60000][:8]}
+
+
+async def studio(port=Studio.PORT):
+    """El proceso de video: recibe órdenes por su entrada y cuenta cómo va por su salida, un renglón JSON a la vez."""
+    loop, s = asyncio.get_running_loop(), Studio()
+    orders = asyncio.StreamReader()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(orders), sys.stdin)
+    s.order(json.loads(await orders.readline()))
+    listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
+
+    async def tick():
+        said = float('-inf')
+        while True:
+            if s.tick():
+                await s.open()
+            if ms() - said > 1000:
+                said = ms()
+                print(json.dumps(s.report()), flush=True)
+            await asyncio.sleep(0.1)
+    ticking = asyncio.ensure_future(tick())
+    ticking.add_done_callback(lambda _: orders.feed_eof())
+    while True:
+        line = await orders.readline()
+        if not line:
+            break   # se cerró el programa principal (o falló el reloj): systemd o él lo vuelven a abrir
+        s.order(json.loads(line))
+        print(json.dumps({**s.report(), 'orden': True}), flush=True)
+    listener.close()
+    if ticking.done():
+        ticking.result()
+
+
+class Video:
+    """El proceso de video visto desde el programa principal, y lo que decidiste desde el teléfono sobre tus cámaras."""
+    def __init__(self, folder):
+        self.file = os.path.join(folder, 'camaras.json')
+        try:
+            with open(self.file, encoding='utf-8') as f:
+                self.saved = json.load(f)
+        except (OSError, ValueError):
+            self.saved = {}
+        if not re.fullmatch('[a-z2-9]{5}', str(self.saved.get('token'))):
+            # Sin este principio en la llave no entra nadie: así otro equipo de tu WiFi no puede meterse a tu directo.
+            self.saved = {'token': ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(5)), 'lista': {}}
+            self.save()
+        self.state = self.input = None
+        self.broken, self.told = False, lambda: None
+
+    def save(self):
+        temp = self.file + '.tmp'
+        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+            json.dump(self.saved, f, ensure_ascii=False)
+        os.replace(temp, self.file)
+
+    def setup(self):
+        cards = self.saved['lista']
+        return {'token': self.saved['token'], 'tipos': {k: c['t'] for k, c in cards.items()},
+                'apagadas': [k for k, c in cards.items() if not c['on']],
+                'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'respaldo': self.saved.get('respaldo', True)}
+
+    def tell(self, m):
+        if self.input:
+            self.input.write(json.dumps(m).encode() + b'\n')
+
+    def mine(self, key):
+        return key if isinstance(key, str) and re.fullmatch(self.saved['token'] + '-[A-Za-z0-9-]{1,30}', key) else None
+
+    def ask(self, phone, m):
+        """Lo que manda el teléfono: su lista de cámaras o un cambio (cuál va al aire, de cuál se oye, el respaldo)."""
+        order = {}
+        if isinstance(m.get('lista'), list):
+            cards = {k: c for k, c in self.saved['lista'].items() if c.get('de') != phone}
+            for c in m['lista'][:12]:
+                key = self.mine(c.get('k'))
+                if key and c.get('t') in ('dji', 'fly', 'rtmp'):
+                    cards[key] = {'n': re.sub(r'[\x00-\x1f]', ' ', str(c.get('n') or 'Cámara')).strip()[:30], 't': c['t'],
+                                  'on': c.get('on') is not False, 'de': phone}
+            self.saved['lista'] = dict(list(cards.items())[-24:])
+            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas')}
+        for name in ('aire', 'voz'):
+            if name in m:
+                self.saved[name] = order[name] = self.mine(m[name])
+        if isinstance(m.get('respaldo'), bool):
+            self.saved['respaldo'] = order['respaldo'] = m['respaldo']
+        if self.mine(m.get('soltar')):
+            order['soltar'] = m['soltar']
+        if order:
+            self.save()
+            self.tell(order)
+
+    def hear(self, state):
+        if state['elegida'] != self.saved.get('aire'):
+            self.saved['aire'] = state['elegida']
+            self.save()
+        self.state = state
+        if state.pop('orden', False):
+            self.told()   # el teléfono acaba de pedir algo: se le contesta luego luego
+
+    def message(self):
+        """Lo que se le agrega a la orden «cameras». None si todavía no se sabe; vacío si no se pudo abrir y se sigue como antes."""
+        if not self.state:
+            return {} if self.broken else None
+        old = self.saved['token'] + '-cam'   # la llave para una app anterior, que solo maneja una cámara
+        mine = next((e for e in self.state['entradas'] if e['k'] == old), {})
+        names = self.saved['lista']
+        return {**self.state, 'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + old,
+                **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')},
+                'entradas': [{**e, 'n': names.get(e['k'], {}).get('n')} for e in self.state['entradas']]}
+
+    async def run(self):
+        fails = 0
+        while True:
+            began, p = time.monotonic(), None
+            try:
+                p = await asyncio.create_subprocess_exec(sys.executable, '-I', '-B', os.path.abspath(__file__), 'video',
+                                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.input = p.stdin
+                self.tell(self.setup())
+                while True:
+                    line = await p.stdout.readline()
+                    if not line:
+                        break
+                    self.hear(json.loads(line))
+            except (OSError, ValueError, KeyError) as e:
+                log('Video: %s' % e)
+            finally:
+                self.input = self.state = None
+                if p:
+                    if p.returncode is None:
+                        p.kill()
+                    await p.wait()
+            fails = 1 if time.monotonic() - began > 60 else fails + 1
+            self.broken = fails > 3
+            log('El proceso de video se cerró. Se vuelve a abrir.')
+            await asyncio.sleep(1 if fails < 4 else 15)
 
 
 async def watch(server, cameras):
     loop, wrong = asyncio.get_running_loop(), None
     while True:
         try:
-            server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic())
+            # Con la entrada propia ya no hace falta preguntarle al servidor de BELABOX cuánto le llega.
+            server.cameras = await loop.run_in_executor(None, cameras.read, time.monotonic(), not (server.video and server.video.state))
             wrong = None
         except (OSError, ValueError, subprocess.SubprocessError, xml.etree.ElementTree.ParseError) as e:
             server.cameras = None   # sin datos, la app se guía solo por el Bluetooth
@@ -868,6 +1791,9 @@ async def main(a):
     log('TQ Link %s en el puerto %d' % (VERSION, a.puerto))
     clock = asyncio.ensure_future(server.clock())
     clock.add_done_callback(lambda _: stop.set())
+    server.video = Video(server.folder)
+    server.video.told = server.tell_cameras
+    video = asyncio.ensure_future(server.video.run())
     cameras = asyncio.ensure_future(watch(server, Cameras()))
     feed = asyncio.ensure_future(tell(server, KickFeed(os.path.join(server.folder, 'kickfeed'))))
     try:
@@ -880,16 +1806,19 @@ async def main(a):
         clock.cancel()
         feed.cancel()
         cameras.cancel()
+        video.cancel()
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos')
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'video'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; video: lo usa el propio servicio')
     p.add_argument('token', nargs='?')
     p.add_argument('--puerto', type=int, default=PORT)
     p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
     p.add_argument('--version', action='version', version=VERSION)
     args = p.parse_args()
+    if args.orden == 'video':
+        sys.exit(asyncio.run(studio()))
     if args.orden:
         try:
             sys.exit(link(args.token, DATA))
@@ -921,7 +1850,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ProtectHome=yes
-MemoryMax=128M
+MemoryMax=256M
 Nice=-5
 
 [Install]

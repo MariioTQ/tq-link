@@ -1,0 +1,468 @@
+"""Pruebas de la entrada de varias cámaras. El reloj se simula para probar horas enteras en un momento."""
+import asyncio
+import importlib.util
+import json
+import os
+import random
+import struct
+import sys
+import tempfile
+import types
+import unittest
+
+try:
+    import fcntl
+except ImportError:
+    sys.modules['fcntl'] = types.ModuleType('fcntl')
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('tq_link_video', os.path.join(HERE, '..', 'tq-link.py'))
+tq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tq)
+T = 'k7m2p-'
+REAL = tq.ms, lambda *a: None
+A, B, DRON = T + 'daaaaaa', T + 'dbbbbbb', T + 'dron'
+# Encabezado H.264 real de 1920 × 1080 (con recorte de 1088) y su audio AAC de 48 kHz en estéreo.
+SPS = bytes.fromhex('6764002aacd940780227e5c05a808080a0000003002000000781e30632c0')
+AVC = b'\x17\0\0\0\0' + b'\x01\x64\x00\x2a\xff\xe1' + struct.pack('!H', len(SPS)) + SPS + b'\x01\x00\x04\x68\xeb\xec\xb2'
+AAC = b'\xaf\x00\x11\x90'
+
+
+class Pipe:
+    """Un transporte de mentiras."""
+    def __init__(self):
+        self.sent, self.closed = bytearray(), False
+
+    def write(self, data):
+        self.sent += data
+
+    def get_extra_info(self, name):
+        return None
+
+    def get_write_buffer_size(self):
+        return 0
+
+    def close(self):
+        self.closed = True
+    abort = close
+
+
+def blob(dice, n):
+    return bytes(dice.getrandbits(8) for _ in range(n))
+
+
+class Rig:
+    """Un estudio con reloj de mentiras: cam() conecta una cámara y run() deja pasar el tiempo."""
+    def __init__(self, **order):
+        self.now, self.cams, self.out, self.closed = 1e6, {}, [], 0
+        tq.ms = lambda: self.now
+        tq.log = lambda *a: None
+        self.s = tq.Studio()
+        self.s.order({'token': 'k7m2p', **order})
+
+    def cam(self, key, audio=True, gop=30, speed=1.0, lag=0, avc=AVC):
+        link = tq.Incoming(self.s)
+        link.connection_made(Pipe())
+        self.s.publish(link, key)
+        c = self.cams[key] = types.SimpleNamespace(link=link, t0=self.now, n=0, a=0, audio=audio, gop=gop, speed=speed, lag=lag, on=True, held=False, wait=[], id=len(self.cams))
+        self.put(c, 9, 0, avc)
+        if audio:
+            self.put(c, 8, 0, AAC)
+        return c
+
+    def put(self, c, kind, ts, body):
+        c.wait.append((kind, ts, body))
+        if not c.held:
+            for kind, ts, body in c.wait:
+                c.link.heard = self.now
+                c.link.take(kind, ts, body)
+            c.wait.clear()
+
+    def step(self):
+        self.now += 10
+        for c in self.cams.values():
+            if not c.on:
+                continue
+            t = (self.now - c.t0) * c.speed - c.lag
+            while c.n * 100 / 3 <= t:
+                key = c.n % c.gop == 0
+                self.put(c, 9, int(c.n * 100 / 3), (b'\x17' if key else b'\x27') + b'\1\0\0\0' + struct.pack('!IB', c.n, c.id) + bytes(9000 if key else 400))
+                c.n += 1
+            while c.audio and c.a * 64 / 3 <= t:
+                self.put(c, 8, int(c.a * 64 / 3), b'\xaf\x01' + struct.pack('!I', c.a))
+                c.a += 1
+        if int(self.now) % 100 == 0 and self.s.tick():
+            self.belabox()
+
+    def belabox(self):
+        """Contesta como el servidor de BELABOX: acepta la señal."""
+        rig = self
+
+        class Out(tq.Outgoing):
+            def send(self, kind, ts, body):
+                rig.out.append((rig.now, kind, ts, body))
+        o = Out(self.s.begin, self.s.lost)
+        o.transport, o.on = Pipe(), True
+
+        def close():
+            self.closed += 1
+            o.on = False
+            self.s.lost(o)
+        o.transport.close = o.transport.abort = close
+        self.s.out = o
+        self.s.begin(o)
+
+    def run(self, seconds):
+        start = len(self.out)
+        for _ in range(int(seconds * 100)):
+            self.step()
+        return self.out[start:]
+
+    def air(self):
+        return self.s.report()['aire']
+
+
+class Wire(unittest.TestCase):
+    def test_amf(self):
+        v = ['publish', 3.0, None, True, {'app': 'ñ', 'n': {'a': 1.0}}]
+        self.assertEqual(tq.unamf(tq.amf(*v)), v)
+        for i in range(len(tq.amf(*v))):
+            tq.unamf(tq.amf(*v)[:i])            # cortado donde sea, no truena
+        self.assertEqual(tq.unamf(b'\x03' + b'\0\1a\x03' * 5000), [])
+
+    def test_chunks_in_any_piece(self):
+        """El mismo flujo, con trozos de 128 y 4096, entregado a pedazos al azar."""
+        dice = random.Random(7)
+        for size in (128, 4096):
+            messages = [(9, 0, bytes(5)), (8, 5, b'x' * 300), (9, 33, blob(dice, 150000)), (8, 40, b''), (9, 0xFFFFFF + 9, blob(dice, size * 5)), (20, 0xFFFFFF + 10, b'z')]
+            data = tq.packet(2, 1, 0, struct.pack('!I', size), size=128)
+            data += b''.join(tq.packet({8: 4, 9: 6}.get(k, 3), k, 1, b, ts, size) for k, ts, b in messages)
+            for most in (1, 7, 1000, 60000, len(data)):
+                if most == 1:
+                    piece, want = data[:40000], None
+                else:
+                    piece, want = data, messages
+                c, got, i = tq.Chunks(), [], 0
+                while i < len(piece):
+                    n = dice.randint(1, most)
+                    got += c.feed(piece[i:i + n])
+                    i += n
+                self.assertEqual(got, messages[:2] if want is None else want)
+
+    def test_chunks_interleaved_and_relative(self):
+        """Audio metido a la mitad de un cuadro y horas relativas (fmt 1, 2 y 3), como mandan las cámaras."""
+        v, c = bytes(range(256)) * 2, tq.Chunks()
+        head = lambda fmt, ch, ts, *rest: bytes([fmt << 6 | ch]) + ts.to_bytes(3, 'big') + b''.join(rest)
+        data = head(0, 6, 100, (512).to_bytes(3, 'big'), b'\x09', b'\1\0\0\0') + v[:128]
+        data += head(0, 4, 90, (3).to_bytes(3, 'big'), b'\x08', b'\1\0\0\0') + b'abc'
+        for i in (128, 256, 384):
+            data += b'\xc6' + v[i:i + 128]
+        data += head(1, 6, 33, (2).to_bytes(3, 'big'), b'\x09') + b'k1' + head(2, 6, 34) + b'k2' + b'\xc6k3'
+        self.assertEqual(c.feed(data), [(8, 90, b'abc'), (9, 100, v), (9, 133, b'k1'), (9, 167, b'k2'), (9, 201, b'k3')])
+
+    def test_long_streams(self):
+        """Pasadas 4 h 39 min la hora va aparte: unos equipos la repiten en cada trozo y otros no."""
+        body, ts = b'\x01' * 300, 0x1000000
+        one = b'\x06\xff\xff\xff' + (300).to_bytes(3, 'big') + b'\x09\1\0\0\0' + struct.pack('!I', ts)
+        repeat = one + body[:128] + b'\xc6' + struct.pack('!I', ts) + body[128:256] + b'\xc6' + struct.pack('!I', ts) + body[256:]
+        plain = one + body[:128] + b'\xc6' + body[128:256] + b'\xc6' + body[256:]
+        for data in (repeat, plain):
+            self.assertEqual(tq.Chunks().feed(data), [(9, ts, body)])
+
+    def test_garbage(self):
+        dice = random.Random(3)
+        for _ in range(300):
+            link = tq.Incoming(tq.Studio())
+            link.connection_made(Pipe())
+            link.data_received(b'\x03' + bytes(1536) if dice.random() < 0.8 else blob(dice, 1600))
+            link.data_received(bytes(1536) + blob(dice, dice.randint(1, 400)))   # nunca lanza un error hacia afuera
+        self.assertRaises(ValueError, tq.Chunks().feed, b'\x06\0\0\0\xff\xff\xff\x09\1\0\0\0')
+
+    def test_picture(self):
+        self.assertEqual(tq.picture(AVC[5:]), (1920, 1080))
+
+    def test_quiet(self):
+        self.assertEqual(tq.quiet(AAC)[1], 1024 / 48)
+        self.assertAlmostEqual(tq.quiet(b'\xaf\0\x12\x08')[1], 1024 / 44.1)      # 44.1 kHz mono
+        self.assertIsNone(tq.quiet(b'\xaf\0\x2b\x92\x08\0'))                     # HE-AAC
+
+
+class Air(unittest.TestCase):
+    def check(self, rig, start=0, gap=1700):
+        """Lo que recibió BELABOX: la hora nunca retrocede y ni la imagen ni el audio dejan de avanzar."""
+        for kind in (8, 9):
+            at = [(now, ts) for now, k, ts, _ in rig.out[start:] if k == kind]
+            self.assertTrue(all(a[1] <= b[1] for a, b in zip(at, at[1:])))
+            self.assertLessEqual(max(b[0] - a[0] for a, b in zip(at, at[1:])), gap)
+
+    def test_two_cameras(self):
+        rig = Rig(aire=A)
+        rig.cam(A), rig.cam(B)
+        rig.run(3)
+        self.assertEqual(rig.air(), A)
+        start = len(rig.out)
+        rig.s.order({'aire': B})
+        rig.run(1.2)
+        self.assertEqual(rig.air(), B)
+        self.check(rig, start, gap=60)             # no se espera ni un cuadro al cambiar
+        frames = [(b[9], struct.unpack('!I', b[5:9])[0], b[0] == 0x17) for _, k, _, b in rig.out[start:] if k == 9 and b[1] == 1]
+        first = next(i for i, f in enumerate(frames) if f[0] == 1)
+        self.assertTrue(frames[first][2])          # la nueva entra con una imagen completa
+        self.assertTrue(all(f[0] == 0 for f in frames[:first]) and all(f[0] == 1 for f in frames[first:]))
+        for part in (frames[:first], frames[first:]):
+            self.assertEqual([f[1] for f in part], list(range(part[0][1], part[0][1] + len(part))))   # y no se pierde ninguna
+        self.assertEqual(rig.closed, 0)
+
+    def test_long_cut(self):
+        rig = Rig()
+        c = rig.cam(A)
+        rig.run(5)
+        c.held = True                              # el WiFi se atora: nada llega, pero nada se cierra
+        rig.run(3)
+        self.assertEqual(rig.s.report()['salida'], 'fija')
+        rig.run(3)
+        c.held = False                             # y de golpe llegan los 6 segundos atrasados
+        rig.run(1.5)
+        self.assertEqual((rig.air(), rig.closed), (A, 0))
+        rig.run(5)
+        self.check(rig)
+        now, _, ts, _ = rig.out[-1]
+        self.assertLess(now - rig.s.epoch - ts, 100)   # el corte no dejó retraso
+
+    def test_late_camera_is_not_locked_out(self):
+        """Después del corte, la cámara se queda 3 s atrasada para siempre. Tiene que volver a verse."""
+        rig = Rig()
+        c = rig.cam(A)
+        rig.run(5)
+        c.on = False
+        rig.run(4)
+        c.on, c.t0 = True, c.t0 + 4000
+        rig.run(4)
+        self.assertEqual(rig.air(), A)
+        self.assertTrue(rig.s.report()['entradas'][0]['oye'])
+        self.assertGreater(sum(b[:2] == b'\xaf\x01' and len(b) == 6 for _, _, _, b in rig.run(2)), 80)   # audio de verdad, no silencio
+        self.check(rig)
+
+    def test_same_camera_again(self):
+        """Se cayó su WiFi sin colgar. Vuelve con la misma llave y entra a la primera."""
+        rig = Rig()
+        old = rig.cam(A)
+        rig.run(5)
+        old.on = False
+        rig.run(4)
+        rig.cam(A)
+        self.assertTrue(old.link.transport.closed)
+        rig.run(1.5)
+        self.assertEqual((rig.air(), rig.closed), (A, 0))
+        rig.s.leave(old.link)                      # el cierre de la vieja llega tarde: no afecta a la nueva
+        rig.run(1)
+        self.assertEqual(rig.air(), A)
+        self.check(rig)
+
+    def test_spare(self):
+        rig = Rig(aire=A)
+        a = rig.cam(A)
+        rig.cam(B)
+        rig.run(4)
+        a.on = False
+        rig.s.leave(a.link)
+        rig.run(1.2)
+        self.assertEqual(rig.air(), B)
+        self.assertEqual(rig.s.chosen, A)          # sigue siendo tu elegida
+        rig.cam(A)
+        rig.run(3)
+        self.assertEqual(rig.air(), B)             # se espera a que venga pareja
+        rig.run(5)
+        self.assertEqual(rig.air(), A)
+        self.check(rig)
+
+    def test_no_spare(self):
+        rig = Rig(aire=A, respaldo=False)
+        a = rig.cam(A)
+        rig.cam(B)
+        rig.run(4)
+        a.on = False
+        rig.s.leave(a.link)
+        rig.run(5)
+        self.assertEqual((rig.air(), rig.s.report()['salida']), (None, 'fija'))
+        rig.s.order({'aire': B})
+        rig.run(1.5)
+        self.assertEqual(rig.air(), B)
+
+    def test_turned_off_by_you(self):
+        rig = Rig(aire=A)
+        rig.cam(A), rig.cam(B)
+        rig.run(4)
+        rig.s.order({'apagadas': [A]})
+        rig.run(1.2)
+        self.assertEqual((rig.air(), rig.s.chosen), (B, B))
+        rig.s.order({'apagadas': []})
+        rig.run(8)
+        self.assertEqual(rig.air(), B)             # volver a prenderla no la pone al aire sola
+
+    def test_nobody(self):
+        rig = Rig()
+        a = rig.cam(A)
+        rig.run(4)
+        a.on = False
+        rig.s.leave(a.link)
+        rig.run(19)
+        self.assertEqual(rig.closed, 0)
+        rig.run(3)
+        self.assertEqual((rig.closed, rig.s.report()['salida']), (1, 'espera'))   # para que en OBS entre la pantalla de espera
+        n = len(rig.out)
+        rig.cam(A)
+        rig.run(2)
+        self.assertEqual(rig.air(), A)
+        self.check(rig, n)
+
+    def test_drone(self):
+        """El dron no trae audio: sale con silencio. Con otra cámara prendida, se sigue oyendo tu voz."""
+        rig = Rig()
+        rig.cam(DRON, audio=False)
+        rig.run(4)
+        self.assertEqual(rig.air(), DRON)
+        self.check(rig)
+        a = rig.cam(A)
+        rig.run(3)
+        self.assertEqual(rig.air(), DRON)
+        self.assertEqual([e['oye'] for e in rig.s.report()['entradas']], [False, True])
+        a.on = False
+        rig.s.leave(a.link)
+        rig.run(3)
+        self.check(rig)
+
+    def test_fixed_voice(self):
+        rig = Rig(aire=A, voz=B)
+        rig.cam(A)
+        b = rig.cam(B)
+        rig.run(3)
+        self.assertIs(rig.s.talks(rig.now), rig.s.cameras[B])
+        b.on = False
+        rig.run(3)
+        self.assertIs(rig.s.talks(rig.now), rig.s.cameras[A])   # mejor la otra que quedarte sin voz
+        self.check(rig)
+
+    def test_clock_drift(self):
+        """Cinco horas con un reloj que adelanta y otro que atrasa 200 ms por hora: nunca se junta retraso."""
+        dice = random.Random(1)
+        for speed in (1 + 55e-6, 1 - 55e-6):
+            rig = Rig()
+            c, late = tq.Camera(A, 'dji'), []
+            for i in range(5 * 3600 * 4):
+                sent = i * 250
+                rig.now = 1e6 + sent / speed + 20 + dice.random() * 60   # tarda entre 20 y 80 ms en llegar
+                late.append(rig.now - c.clock(sent, rig.now))
+            self.assertGreaterEqual(min(late), 0)
+            self.assertLess(max(late[200:]), 180)
+
+    def test_clock_that_starts_over(self):
+        """La cámara regresa su hora a cero a media conexión."""
+        rig = Rig()
+        c = rig.cam(A)
+        rig.run(5)
+        c.t0, c.n, c.a = rig.now, 0, 0
+        rig.run(4)
+        self.assertEqual(rig.air(), A)
+        self.check(rig)
+
+    def test_weak_dji_is_reconnected_but_not_the_drone(self):
+        rig = Rig()
+        for key in (A, DRON):
+            rig.cam(key)
+        rig.run(3)
+        for c in rig.cams.values():
+            c.on = False
+        for _ in range(25):                        # 2 cuadros por segundo
+            for c in rig.cams.values():
+                rig.put(c, 9, int(rig.now - c.t0), b'\x27\1\0\0\0' + bytes(50))
+            rig.run(0.5)
+        self.assertEqual([rig.cams[k].link.transport.closed for k in (A, DRON)], [False, False])
+        for _ in range(16):
+            for c in rig.cams.values():
+                rig.put(c, 9, int(rig.now - c.t0), b'\x27\1\0\0\0' + bytes(50))
+            rig.run(0.5)
+        self.assertEqual([rig.cams[k].link.transport.closed for k in (A, DRON)], [True, False])
+
+    def test_h265_is_not_sent(self):
+        rig = Rig()
+        link = tq.Incoming(rig.s)
+        link.connection_made(Pipe())
+        rig.s.publish(link, A)
+        for body in (b'\x90hvc1' + bytes(20), b'\x1c\0\0\0\0' + bytes(20)):
+            link.take(9, 0, body)
+        self.assertEqual(rig.s.report()['entradas'][0]['mal'], 'h265')
+        self.assertFalse(rig.s.tick())
+
+    def test_strangers(self):
+        s = tq.Studio()
+        self.assertFalse(s.known('k7m2p-dron'))    # todavía no se sabe la llave
+        s.order({'token': 'k7m2p'})
+        self.assertTrue(s.known('k7m2p-dron'))
+        for key in ('', 'k7m2p', 'k7m2p-', 'dron', 'xk7m2p-dron', 'k7m2p-a/b', 'k7m2p-' + 'a' * 60):
+            self.assertFalse(s.known(key), key)
+        links = []
+        for _ in range(12):
+            links.append(tq.Incoming(s))
+            links[-1].connection_made(Pipe())
+        s.publish(links[0], A)
+        extra = tq.Incoming(s)
+        extra.connection_made(Pipe())
+        self.assertEqual([x.transport.closed for x in links[:3]], [False, True, False])   # cede la que no manda video
+
+
+class Whole(unittest.TestCase):
+    def test_process(self):
+        """El proceso de verdad: el programa principal lo abre, una cámara se conecta por la red y el teléfono ordena."""
+        async def body(folder):
+            tq.ms, tq.log = real
+            video = tq.Video(folder)
+            token = video.saved['token']
+            told = []
+            video.told = lambda: told.append(video.message())
+            run = asyncio.ensure_future(video.run())
+            self.assertIsNone(video.message())     # mientras abre no se manda a nadie a otro lado
+
+            async def until(ok, seconds=8):
+                for _ in range(int(seconds * 20)):
+                    if ok():
+                        return True
+                    await asyncio.sleep(0.05)
+            self.assertTrue(await until(lambda: video.state))
+            m = video.message()
+            self.assertEqual((m['puerto'], m['ruta'], m['llave'], m['kbps']), (1937, 'live/%s-cam' % token, token, 0))
+            key = token + '-d0a1b2c'
+            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket\n3', 't': 'dji', 'on': True}, {'k': 'otra-cosa', 't': 'dji'}, {'k': token + '-dron', 'n': 'Mini 4 Pro', 't': 'fly'}]})
+            self.assertTrue(await until(lambda: told))
+            ready, gone = asyncio.Event(), asyncio.Event()
+
+            async def send(name):
+                _, out = await asyncio.get_running_loop().create_connection(lambda: tq.Outgoing(lambda o: ready.set(), lambda o: gone.set(), 'live', name), '127.0.0.1', 1937)
+                return out
+            await send('xxxxx-dron')
+            await asyncio.wait_for(gone.wait(), 3)   # con otra llave no entra
+            self.assertFalse(ready.is_set())
+            out = await send(key)
+            await asyncio.wait_for(ready.wait(), 3)
+            out.send(9, 0, AVC)
+            out.send(8, 0, AAC)
+            for i in range(60):
+                out.send(9, i * 33, (b'\x17' if i % 30 == 0 else b'\x27') + b'\1\0\0\0' + bytes(4000))
+                await asyncio.sleep(0.033)
+            self.assertTrue(await until(lambda: video.state['entradas'] and video.state['entradas'][0]['fps'] > 5))
+            e = video.message()['entradas'][0]
+            self.assertEqual((e['k'], e['n'], e['t'], e['con'], e['ancho'], e['alto']), (key, 'Pocket 3', 'dji', True, 1920, 1080))
+            video.ask('tql-uno', {'aire': key, 'voz': None, 'respaldo': False})
+            video.ask('tql-uno', {'aire': 'cualquiera'})
+            again = tq.Video(folder)
+            self.assertEqual((again.saved['token'], again.saved['respaldo'], len(again.saved['lista'])), (token, False, 2))
+            out.close()
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            await asyncio.sleep(0.05)
+        real = REAL
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
+
+
+if __name__ == '__main__':
+    unittest.main()

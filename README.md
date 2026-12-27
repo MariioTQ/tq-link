@@ -19,18 +19,29 @@ Después se conecta solo. Aparece en BELABOX como `mob01-Nombre`.
 
 Durante esos 10 minutos puede vincularse cualquiera que esté en tu WiFi y tenga la app. Cada teléfono acuerda con la Box su propia clave, que nunca viaja por la red.
 
-## Cámaras DJI
+## Cámaras y dron
 
-La app prende tu Pocket o Action por Bluetooth y la cámara manda su video directo a BELABOX. El teléfono no carga la imagen. BELABOX necesita un adaptador WiFi USB para las cámaras.
+Puedes tener varias cámaras conectadas a la vez y elegir en la app cuál sale al aire. La app prende tus DJI por Bluetooth y cada una manda su video directo a BELABOX: el teléfono no carga la imagen. BELABOX necesita un adaptador WiFi USB para las cámaras.
 
 1. En el panel de BELABOX, pon ese adaptador en modo **Hotspot**, de preferencia en 5 GHz. Anota su nombre y su clave.
 2. En el codificador elige `h265_rtmp_localhost_publish_live_30fps`.
-3. Conecta el teléfono a ese WiFi y abre TQ Link. En **Cámaras DJI** toca **Agregar cámara DJI**.
+3. Conecta el teléfono a ese WiFi y abre TQ Link. En **Cámaras** toca **Agregar cámara DJI**.
 4. Escribe la clave del WiFi. Solo se pide una vez.
 
-Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regresa sola. Se usa una a la vez, porque BELABOX recibe un solo video.
+Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regresa sola.
 
-La Box le dice a la app el nombre de su WiFi, su dirección y cuánto video le llega. Nunca lee ni manda la clave.
+**Dron, OBS u otra cámara RTMP:** en **Cámaras** toca **Agregar dron o cámara RTMP**. La app te da la dirección (y un QR) para escribirla en DJI Fly. El control del dron debe estar en el mismo WiFi. Tiene que mandar H.264; con H.265 la app te avisa.
+
+**Qué pasa cuando algo falla:**
+
+- Si se corta la cámara que va al aire, entra otra que esté conectada y, cuando la primera vuelve y lleva 5 segundos pareja, regresa sola. Se puede apagar en la app.
+- Si no hay otra, se queda fija la última imagen. BELABOX no se detiene.
+- Si en 20 segundos no volvió ninguna, se suelta la señal para que en OBS entre tu pantalla de espera.
+- El sonido sale de la cámara al aire, o de la que tú fijes. El dron nunca se usa solo como micrófono.
+
+Las cámaras entran por el puerto 1937 con una llave propia de tu Box: otro equipo del mismo WiFi no puede meterse sin ella. TQ Link junta todo en una sola señal continua y se la pasa a BELABOX por su RTMP de siempre (puerto 1935). Si ya mandas otra cosa directo a ese puerto, TQ Link no se la quita: te avisa.
+
+La Box le dice a la app el nombre de su WiFi, su dirección y cuánto video le llega. Nunca lee ni manda la clave del WiFi.
 
 ## Ver tus redes en Kick Feed
 
@@ -56,4 +67,4 @@ El estado queda en `/run/tq-link/estado.json`.
 
 - `install.sh`: lo único que va a la Box. Se genera con `python3 armar.py`; no se edita a mano.
 - `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `instalador.sh`: las partes.
-- `pruebas/`: `test_tq_link.py` y `test_instalador.py`.
+- `pruebas/`: `test_tq_link.py`, `test_video.py` y `test_instalador.py`.

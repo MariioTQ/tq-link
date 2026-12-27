@@ -362,6 +362,21 @@ class Live(unittest.TestCase):
         phone.cameras = float('-inf')
         self.assertGreaterEqual(await times(5, {'data': {'cameras': {'on': True}}, 'result': {'ok': {}}}), 3)
         self.assertTrue(phone.wants)
+        # Una app que maneja varias cámaras manda su lista cuando quiere, y se le contesta en cuanto quedó.
+        asked = []
+        server.video = types.SimpleNamespace(state={}, message=lambda: {'llave': 'k7m2p', 'aire': 'k7m2p-dron'}, ask=lambda id, m: asked.append((id, m)))
+        send(me.wrap({'camaras': {'aire': 'k7m2p-dron'}}))
+        await asyncio.sleep(0.3)
+        self.assertEqual(asked, [('tql-camara-1234', {'aire': 'k7m2p-dron'})])
+        self.assertTrue(phone.controls)
+        server.tell_cameras()
+        while True:
+            q = me.read(await asyncio.wait_for(receive(), 2))['request']['data']
+            if 'llave' in q.get('cameras', {}):
+                break
+        self.assertEqual((q['cameras']['aire'], q['cameras']['redes'][0]['ip']), ('k7m2p-dron', '10.42.0.1'))
+        server.video.message = lambda: None          # el proceso de video todavía abre: mejor no decir nada
+        self.assertIsNone(server.about_cameras())
         w.close()
         await asyncio.sleep(0.2)
 
