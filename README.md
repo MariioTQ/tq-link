@@ -32,13 +32,15 @@ Después basta el interruptor. Si apagas la cámara y la vuelves a prender, regr
 
 La Box le dice a la app el nombre de su WiFi, su dirección y cuánto video le llega. Nunca lee ni manda la clave.
 
-## Ver tus redes en Kick Feed
+## Verla y manejarla desde Kick Feed
 
-En Kick Feed abre ⚙ → BELABOX Stats → **Conectar mi BELABOX**, copia el comando y pégalo por SSH. Para dejar de mandarlos:
+En Kick Feed abre ⚙ → BELABOX Stats → **Conectar mi BELABOX**, copia el comando y pégalo por SSH. Para desconectarla:
 
     sudo tq-link kickfeed quitar
 
-De cada teléfono se manda su nombre, si está sumando, velocidad, datos usados, batería, temperatura, compañía y señal. Del WiFi, cable, módems USB y Moblink, solo cuánto sube cada uno. Nunca claves, nombres de WiFi ni direcciones.
+De cada teléfono se manda su nombre, si está sumando, velocidad, datos usados, batería, temperatura, compañía y señal. De tus cámaras DJI, el modelo, si está prendida, cómo va y su batería. Del WiFi, cable, módems USB y Moblink, solo cuánto sube cada uno. Nunca claves, nombres de WiFi ni direcciones.
+
+Desde la 1.4.0, en Kick Feed también hay un control de TQ Link: prende y apaga las cámaras DJI, decide qué teléfonos suman y vincula u olvida teléfonos. La Box solo obedece esas órdenes, solo si vienen de tu Kick Feed, y nunca toca la configuración de BELABOX. Para que una cámara se prenda desde ahí, el teléfono necesita la app TQ Link abierta o en segundo plano.
 
 Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a internet, lo que se le manda también cuenta en ese WiFi, igual que en el panel de BELABOX. Con TQ Link eso ya se descuenta.
 
