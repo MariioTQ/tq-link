@@ -1159,6 +1159,8 @@ class Camera:
         self.key, self.kind, self.link = key, kind, None
         self.breaks, self.reason = 0, None
         self.wait = 0                # su búfer, en milisegundos
+        self.auto, self.extra = False, 0.0      # búfer automático: lo que ya creció solo, encima de lo que elegiste
+        self.busy = float('-inf')    # la última vez que ese extra hizo falta
         self.line = collections.deque()   # lo que ya llegó y espera su hora: (hora, tipo, contenido)
         self.start()
 
@@ -1226,7 +1228,7 @@ class Camera:
 
     def tardy(self):
         """Cuánto llegó tarde lo peor de los últimos diez segundos, sin contar lo que tapa su búfer."""
-        return max(round(max(self.worst) - self.wait), 0) if self.link else 0
+        return max(round(max(self.worst) - self.wait - self.extra), 0) if self.link else 0
 
     def push(self, much):
         """Recorre su hora, también la de lo que ya está en la fila."""
@@ -2600,10 +2602,12 @@ class Studio:
     # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=256M.
     QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
+    # Búfer automático: hasta cuánto crece, cuánto deja de sobra, y cuánto devuelve después de cuánto rato tranquilo.
+    EXTRA, MARGIN, LESS, CALM = 2000, 150, 250, 180000
 
     def __init__(self, out=('127.0.0.1', 1935)):
         self.target, self.links, self.cameras = out, [], {}
-        self.token, self.kinds, self.off, self.waits = None, {}, set(), {}
+        self.token, self.kinds, self.off, self.waits, self.autos = None, {}, set(), {}, set()
         self.alarm = lambda at: None      # pide que se llame a flow() a esa hora
         self.registered = False
         self.chosen = self.voice = None
@@ -2659,6 +2663,7 @@ class Studio:
         old, still = camera.link, camera.still
         camera.reconnect()
         camera.kind, camera.link, link.camera, camera.wait = self.kind(key), link, camera, self.waits.get(key, 0)
+        camera.auto = key in self.autos
         if old:
             camera.breaks += 1
             camera.reason = 'reemplazo'
@@ -2699,7 +2704,9 @@ class Studio:
                 camera.received = now
                 if body[0] >> 4 == 1:
                     camera.keyframe = now
-            at = camera.clock(ts, now) + camera.wait
+            at = camera.clock(ts, now) + camera.wait + camera.extra
+            if camera.auto and now - at > 5:
+                at += self.grow(camera, now - at, now)
         else:
             at = camera.line[-1][0] if camera.line else now
         if not camera.line and at - now < 1:
@@ -2754,9 +2761,37 @@ class Studio:
         camera.queued -= len(body)
         return kind, at, body
 
+    def grow(self, camera, late, now):
+        """Búfer automático. Llegó tarde y la imagen ya se detuvo ese tanto: en vez de saltarse lo que venía, se queda así de atrás,
+        y el siguiente tirón igual de largo ya no se nota. Regresa cuánto creció."""
+        if now - camera.since < 3000:
+            return 0                  # recién conectada llega todo junto: eso no dice cómo está el WiFi
+        much = max(min(late + self.MARGIN, self.EXTRA - camera.extra, self.WAIT - camera.wait - camera.extra), 0)
+        camera.extra += much
+        camera.busy = now
+        camera.move(much)
+        return much
+
+    def relax(self, camera, now):
+        """Lo que creció solo se devuelve de a poco, después de un rato sin necesitarlo."""
+        if camera.worst[-2] > camera.wait + camera.extra - self.LESS - self.MARGIN:
+            camera.busy = now
+        if camera.extra and (now - camera.busy > self.CALM or not camera.auto):
+            much = min(self.LESS, camera.extra) if camera.auto else camera.extra
+            camera.busy = now
+            camera.extra -= much
+            self.shift(camera, -much)
+
     def stretch(self, camera, wait):
         """Le cambia el búfer sin desconectarla. Más largo: se detiene ese tanto. Más corto: se salta ese tanto."""
-        much, camera.wait, now = wait - camera.wait, wait, ms()
+        much, camera.wait = wait - camera.wait, wait
+        # Lo que ya había crecido solo cuenta como parte del búfer nuevo.
+        used = max(min(camera.extra, much), 0)
+        camera.extra -= used
+        self.shift(camera, much - used)
+
+    def shift(self, camera, much):
+        now = ms()
         if not much or not camera.there():
             return
         camera.move(much)
@@ -2837,9 +2872,9 @@ class Studio:
             return
         group = [(at, body)]
         if not key:
-            # Con la imagen quieta no se espera al próximo cuadro completo, que puede tardar segundos:
-            # se sigue desde el último que ya llegó.
-            if not self.cut or not camera.gop or at - self.epoch < self.shown - 250:
+            # Con la imagen quieta, o si tú pediste el cambio, no se espera al próximo cuadro completo, que puede
+            # tardar segundos: se sigue desde el último que ya llegó.
+            if not (self.cut or self.picked and camera.key == self.chosen) or not camera.gop or at - self.epoch < self.shown - 250:
                 return
             group = list(camera.gop)
         # Entra (o regresa) en un cuadro completo y siempre después de lo último que salió. Lo que se quedó atorado en
@@ -3039,6 +3074,7 @@ class Studio:
                     del self.cameras[c.key]
                     continue
             c.second(now, passed)
+            self.relax(c, now)
             if c.kind != 'dji' or not c.link or now - c.since < 8000:
                 c.slow = 0
                 continue
@@ -3080,6 +3116,10 @@ class Studio:
                 if self.air is c:
                     self.air = self.frozen = None
                     self.cut = True
+        if 'autos' in m:
+            self.autos = set(m['autos'])
+            for c in self.cameras.values():
+                c.auto = c.key in self.autos
         if 'buferes' in m:
             self.waits = m['buferes']
             for c in self.cameras.values():
@@ -3124,12 +3164,12 @@ class Studio:
         talker = self.talks(now)
         shown, how = self.showing(now)
         return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
-                'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'recuadro': self.inset.report(now),
+                'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason,
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
-                              'oye': c is talker, 'tarde': c.tardy(), 'mal': c.wrong} for c in self.cameras.values() if c.link or now - max(c.video, c.since) < 60000][:12]}
+                              'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong} for c in self.cameras.values() if c.link or now - max(c.video, c.since) < 60000][:12]}
 
 
 async def studio(port=Studio.PORT):
@@ -3224,6 +3264,7 @@ class Video:
         return {'token': self.saved['token'], 'registrada': self.saved.get('registrada', bool(cards)),
                 'tipos': {k: c['t'] for k, c in cards.items()},
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
+                'autos': [k for k, c in cards.items() if c.get('a')],
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
                 'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True),
                 'recuadro': {**Inset.START, **self.saved.get('recuadro', {})}}
@@ -3244,10 +3285,11 @@ class Video:
                 key, wait = self.mine(c.get('k')), c.get('b')
                 if key and c.get('t') in ('dji', 'fly', 'rtmp'):
                     cards[key] = {'n': re.sub(r'[\x00-\x1f]', ' ', str(c.get('n') or 'Cámara')).strip()[:30], 't': c['t'],
-                                  'on': c.get('on') is not False, 'b': wait if type(wait) is int and 0 <= wait <= Studio.WAIT else 0, 'de': phone}
+                                  'on': c.get('on') is not False, 'b': wait if type(wait) is int and 0 <= wait <= Studio.WAIT else 0,
+                                  'a': c.get('ba') is True, 'de': phone}
             self.saved['registrada'] = True
             self.saved['lista'] = dict(list(cards.items())[-24:])
-            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'registrada')}
+            order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'autos', 'registrada')}
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])

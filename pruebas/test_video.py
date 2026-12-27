@@ -1118,8 +1118,9 @@ class Whole(unittest.TestCase):
             m = video.message()
             self.assertEqual((m['puerto'], m['ruta'], m['llave'], m['kbps']), (1937, 'live/%s-cam' % token, token, 0))
             key = token + '-d0a1b2c'
-            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket\n3', 't': 'dji', 'on': True, 'b': 700}, {'k': 'otra-cosa', 't': 'dji'}, {'k': token + '-dron', 'n': 'Mini 4 Pro', 't': 'fly', 'b': 99999}]})
+            video.ask('tql-uno', {'lista': [{'k': key, 'n': 'Pocket\n3', 't': 'dji', 'on': True, 'b': 700, 'ba': True}, {'k': 'otra-cosa', 't': 'dji'}, {'k': token + '-dron', 'n': 'Mini 4 Pro', 't': 'fly', 'b': 99999}]})
             self.assertEqual(video.setup()['buferes'], {key: 700, token + '-dron': 0})
+            self.assertEqual(video.setup()['autos'], [key])
             self.assertTrue(await until(lambda: told))
             ready, gone = asyncio.Event(), asyncio.Event()
 
@@ -1271,6 +1272,84 @@ class Resume(unittest.TestCase):
             r.run(2)
             self.assertLess(self.longest(r, since), 120)
             self.assertLess(r.now - r.s.epoch - r.s.shown, after + 100)
+
+    def test_your_choice_enters_at_once(self):
+        for wait in (0, 500):
+            r, since = self.rig(buferes={A: wait, B: wait})
+            r.run(1)
+            r.s.order({'aire': B})
+            r.run(0.3)
+            self.assertEqual(r.air(), B)
+            self.assertLess(self.longest(r, since), 200)
+
+
+class Auto(unittest.TestCase):
+    """Búfer automático: crece cuando el video llega tarde y regresa solo."""
+    def stumble(self, r, seconds=0.8):
+        r.cams[A].held = True
+        r.run(seconds)
+        r.cams[A].held = False
+        r.run(3)
+
+    def rig(self, auto=True, wait=300):
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True, buferes={A: wait}, autos=[A] if auto else [])
+        r.cam(A)
+        r.run(5)
+        return r, r.s.cameras[A]
+
+    def lost(self, r, since):
+        """Cuadros que no salieron, o que salieron cuando ya se había visto la imagen quieta."""
+        seen = [struct.unpack('!I', b[5:9])[0] for _, k, _, b in r.out[since:] if k == 9 and b[1] == 1 and len(b) > 300]
+        return sum(b - a - 1 for a, b in zip(seen, seen[1:]) if b > a)
+
+    def test_grows_only_when_asked(self):
+        r, camera = self.rig(auto=False)
+        self.stumble(r)
+        self.assertEqual((camera.wait, camera.extra), (300, 0))
+        r, camera = self.rig()
+        self.assertEqual(camera.extra, 0)
+        self.stumble(r)
+        self.assertTrue(500 <= camera.wait + camera.extra - 300 <= 900, camera.extra)
+        self.assertEqual(r.s.report()['entradas'][0]['espera'], round(camera.wait + camera.extra))
+        # El siguiente tirón igual ya no se nota.
+        since, grown = len(r.out), camera.extra
+        self.stumble(r)
+        out = [(t, ts) for t, k, ts, b in r.out[since:] if k == 9 and b[1] == 1]
+        self.assertLess(max(b[0] - a[0] for a, b in zip(out, out[1:])), 100)
+        self.assertLess(max(b[1] - a[1] for a, b in zip(out, out[1:])), 50)
+        self.assertEqual((camera.extra, self.lost(r, since), r.closed), (grown, 0, 0))
+
+    def test_never_past_the_limit(self):
+        for wait in (300, 4500, 5000):
+            r, camera = self.rig(wait=wait)
+            for _ in range(5):
+                self.stumble(r, 6)
+            self.assertLessEqual(camera.extra, tq.Studio.EXTRA)
+            self.assertLessEqual(camera.wait + camera.extra, tq.Studio.WAIT)
+            self.assertEqual(r.closed, 0)
+
+    def test_comes_back_by_itself(self):
+        r, camera = self.rig()
+        self.stumble(r)
+        grown = camera.extra
+        r.run(120)
+        self.assertEqual(camera.extra, grown)
+        since = len(r.out)
+        r.run(900)
+        self.assertEqual((camera.extra, r.closed), (0, 0))
+        out = [ts for _, k, ts, b in r.out[since:] if k == 9 and b[1] == 1]
+        self.assertGreaterEqual(min(b - a for a, b in zip(out, out[1:])), 0)
+        self.assertLess(max(b - a for a, b in zip(out, out[1:])), 100)
+
+    def test_turning_it_off_leaves_what_you_chose(self):
+        r, camera = self.rig()
+        self.stumble(r)
+        r.s.order({'autos': []})
+        r.run(3)
+        self.assertEqual((camera.wait, camera.extra), (300, 0))
+        r.s.order({'buferes': {A: 1000}, 'autos': [A]})
+        self.stumble(r)
+        self.assertEqual((camera.wait, r.closed), (1000, 0))
 
 
 class Stability(unittest.TestCase):

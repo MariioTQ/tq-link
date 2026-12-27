@@ -25,7 +25,7 @@ class Session:
         d = self.dice = random.Random(seed)
         self.rig = r = Rig(aire=d.choice((A, None)), tipos={A: 'dji', B: 'dji', DRON: 'fly'}, registrada=True, respaldo=d.random() < 0.8,
                            voz=d.choice((None, A, B)), solo=d.random() < 0.3, recuadro={'on': d.random() < 0.7, 'k': d.choice(KEYS)},
-                           buferes={k: d.choice((0, 0, 300, 500, 1500)) for k in KEYS})
+                           buferes={k: d.choice((0, 0, 300, 500, 1500)) for k in KEYS}, autos=[k for k in KEYS if d.random() < 0.5])
         self.log, self.still, self.hush, self.worst = [], 0, 0, [0, 0]
         plain = r.step
 
@@ -86,7 +86,7 @@ class Session:
         elif q < 0.32:
             order = {'apagadas': [k for k in KEYS if d.random() < 0.2]}
         elif q < 0.36:
-            order = {'buferes': {k: d.choice((0, 0, 300, 500, 1500, 3000)) for k in KEYS}}
+            order = {'buferes': {k: d.choice((0, 0, 300, 500, 1500, 3000)) for k in KEYS}, 'autos': [k for k in KEYS if d.random() < 0.5]}
         elif q < 0.40:
             order = {'voz': d.choice((None, *KEYS)), 'solo': d.random() < 0.3}
         elif q < 0.43:
@@ -153,7 +153,8 @@ class Session:
         r = self.rig
         self.note('calma')
         r.kind = {}
-        r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'solo': False, 'buferes': {k: 500 for k in KEYS}, 'recuadro': {'on': True, 'k': B}})
+        r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'solo': False, 'buferes': {k: 500 for k in KEYS},
+                   'autos': [k for k in KEYS if self.dice.random() < 0.5], 'recuadro': {'on': True, 'k': B}})
         for key in (A, B):
             self.connect(key)
         if r.mixers:

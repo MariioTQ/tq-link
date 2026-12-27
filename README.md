@@ -4,7 +4,7 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para esta versión de prueba **1.5.6**, abre **Ajustes → Actualizar Belabox a 1.5.6 → Copiar comando** en TQ Link 0.6.154. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
+Para esta versión de prueba **1.5.7**, abre **Ajustes → Actualizar Belabox a 1.5.7 → Copiar comando** en TQ Link 0.6.155. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
 
 Si trabajas desde esta rama, también puedes copiar su `install.sh` a la Box y ejecutar `sudo sh install.sh`. La versión de `main` es anterior y carece del recuadro.
 
@@ -38,6 +38,7 @@ En **Ajustes** de cada cámara eliges:
 
 - **Resolución y Mbps** (de 1 a 20), con la cámara apagada. Es lo que va de la cámara a BELABOX; lo que sale a tu directo lo decide BELABOX. Los del dron se ponen en DJI Fly.
 - **Búfer** (de 0 a 5 segundos), cuando quieras. Guarda ese tanto de video antes de sacarlo: los tropiezos del WiFi más cortos que el búfer no se notan, a cambio de ese retraso. Si una cámara va adelantada de las otras, súbele el suyo.
+- **Que crezca solo** (apagado de fábrica). Cuando el video llega más tarde que el búfer elegido, la Box le suma lo que hizo falta, hasta 2 segundos, para que el siguiente tirón igual ya no se note. Después de 3 minutos sin necesitarlo lo devuelve de a poco. Mientras crece, esa cámara se atrasa respecto a las demás: con la voz fija en otra, los labios se pueden desfasar.
 
 **Dron, OBS u otra cámara RTMP:** en **Cámaras** toca **Agregar dron o cámara RTMP**. La app te da la dirección (y un QR) para escribirla en DJI Fly. El control del dron debe estar en el mismo WiFi. Tiene que mandar H.264; con H.265 la app te avisa.
 
@@ -46,7 +47,7 @@ En **Ajustes** de cada cámara eliges:
 - Si se corta la cámara que va al aire, entra otra que esté conectada y, cuando la primera vuelve y lleva 5 segundos pareja, regresa sola. Se puede apagar en la app.
 - La de respaldo es la que sigue en la lista de tu teléfono, la misma que anuncia la app.
 - Si apagas tú la que está al aire, entra esa misma. Con «Si se corta, entra otra» apagado no entra ninguna: sale tu pantalla de espera hasta que elijas.
-- Si no hay otra, se queda fijo el último cuadro completo. Puede ser ligeramente anterior a lo último que viste. BELABOX no se detiene.
+- Si no hay otra, se queda fijo el último cuadro completo. Puede ser ligeramente anterior a lo último que viste. BELABOX no se detiene. En cuanto la cámara vuelve a mandar, la imagen sigue: no espera al siguiente cuadro completo.
 - Si en 20 segundos no volvió ninguna, se suelta la señal para que en OBS entre tu pantalla de espera.
 - El sonido sale de la cámara al aire, o de la que tú fijes. Si el sonido de la fija no llega, se oye otra mientras vuelve, o silencio si así lo pides. La app te dice cuál suena de verdad. El dron nunca se usa solo como micrófono.
 
@@ -97,7 +98,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.5.6.sh quitar
+    sudo sh tq-link-1.5.7.sh quitar
 
 ## Ver qué hace
 
