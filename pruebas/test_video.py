@@ -419,6 +419,18 @@ class Air(unittest.TestCase):
         self.assertEqual([x.transport.closed for x in links[:3]], [False, True, False])   # cede la que no manda video
 
 
+class Telling(unittest.TestCase):
+    def test_says_it_when_the_picture_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            video, told = tq.Video(folder), []
+            video.told = lambda: told.append(video.state['aire'])
+            now = {'aire': None, 'elegida': None, 'voz': None, 'respaldo': True, 'salida': 'espera', 'rechazo': False, 'entradas': []}
+            for change in ({}, {}, {'aire': 'a', 'salida': 'va'}, {'aire': 'a', 'salida': 'va'}, {'aire': 'b', 'salida': 'va'},
+                           {'aire': 'b', 'salida': 'va', 'orden': True}, {'salida': 'fija'}):
+                video.hear({**now, **change})
+            self.assertEqual(told, [None, 'a', 'b', 'b', None])
+
+
 class Whole(unittest.TestCase):
     def test_process(self):
         """El proceso de verdad: el programa principal lo abre, una cámara se conecta por la red y el teléfono ordena."""

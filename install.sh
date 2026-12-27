@@ -1490,12 +1490,18 @@ class Studio:
         if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
             self.cameras[m['soltar']].link.transport.abort()
 
+    def showing(self, now):
+        """(la cámara que se ve, cómo va la señal)."""
+        if not (self.out and self.out.on):
+            return None, self.wrong or 'espera'
+        return (self.air.key, 'va') if self.air and now - self.real < self.FREEZE else (None, 'fija')
+
     def report(self):
         now = ms()
         talker = self.talks(now)
-        shown = self.air if self.out and self.out.on and now - self.real < self.FREEZE else None
-        return {'aire': shown.key if shown else None, 'elegida': self.chosen, 'voz': self.voice, 'respaldo': self.spare,
-                'salida': ('va' if shown else 'fija') if self.out and self.out.on else self.wrong or 'espera', 'rechazo': now - self.refused < 15000,
+        shown, how = self.showing(now)
+        return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'respaldo': self.spare,
+                'salida': how, 'rechazo': now - self.refused < 15000,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'oye': c is talker, 'mal': c.wrong} for c in self.cameras.values() if c.link or now - c.video < 60000][:8]}
@@ -1510,12 +1516,13 @@ async def studio(port=Studio.PORT):
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
 
     async def tick():
-        said = float('-inf')
+        said, seen = float('-inf'), None
         while True:
             if s.tick():
                 await s.open()
-            if ms() - said > 1000:
-                said = ms()
+            now = s.showing(ms())
+            if ms() - said > 1000 or now != seen:
+                said, seen = ms(), now
                 print(json.dumps(s.report()), flush=True)
             await asyncio.sleep(0.1)
     ticking = asyncio.ensure_future(tick())
@@ -1593,9 +1600,10 @@ class Video:
         if state['elegida'] != self.saved.get('aire'):
             self.saved['aire'] = state['elegida']
             self.save()
-        self.state = state
-        if state.pop('orden', False):
-            self.told()   # el teléfono acaba de pedir algo: se le contesta luego luego
+        before, self.state = self.state or {}, state
+        # El teléfono acaba de pedir algo, o cambió lo que se ve: se le dice luego luego.
+        if state.pop('orden', False) or any(state[k] != before.get(k) for k in ('aire', 'salida')):
+            self.told()
 
     def message(self):
         """Lo que se le agrega a la orden «cameras». None si todavía no se sabe; vacío si no se pudo abrir y se sigue como antes."""
