@@ -349,11 +349,24 @@ class Cams(unittest.TestCase):
         self.assertEqual(r['redes'], [{'ssid': 'BELABOX', 'ip': '10.42.0.1', 'propio': True, 'ghz': 2.4},
                                       {'ssid': 'Casa: 5G ñ', 'ip': '192.168.1.114', 'propio': False, 'ghz': 5}])
         self.assertIsNone(tq.band('no-existe'))
+        self.assertEqual(tq.air('no-existe'), {})
         self.assertEqual((r['puerto'], r['ruta'], r['kbps']), (1935, 'publish/live', 0))
         asked = len(self.asked)
         self.cams.read(110)
         self.assertEqual(len(self.asked), asked)       # no se pregunta por el WiFi a cada rato
         self.assertNotIn('secrets', str(self.asked))   # y la clave nunca se lee
+
+    def test_reads_how_the_wifi_is(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
+            f.write('Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |  nwid\n'
+                    ' wlan0: 0000   54.  -56.  -256        0      0\n  ap0: 0000    0.    0.  -256        0      0\n usb1: 0000   70.  197.  0   0\n rara: x\n')
+        self.addCleanup(os.remove, f.name)
+        real = tq.fcntl.ioctl
+        self.addCleanup(setattr, tq.fcntl, 'ioctl', real)
+        for disabled, saves in ((0, True), (1, False)):
+            tq.fcntl.ioctl = lambda fd, code, data: data[:16] + struct.pack('=iBBH8x', 0, 0, disabled, 0)
+            self.assertEqual([tq.air(x, f.name) for x in ('wlan0', 'ap0', 'usb1', 'rara')],
+                             [{'dbm': -56, 'ahorro': saves}, {'ahorro': saves}, {'dbm': -59, 'ahorro': saves}, {'ahorro': saves}])
 
     def test_video(self):
         def at(now, *a, **kw):

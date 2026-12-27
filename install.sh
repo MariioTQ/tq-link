@@ -872,6 +872,30 @@ def band(device):
     return 2.4 if 2 < ghz < 3 else 5 if 4.9 < ghz < 7.2 else None
 
 
+def air(device, levels='/proc/net/wireless'):
+    """Cómo está ese WiFi, solo para el diagnóstico: con cuánta señal llega y si ahorra energía, que entrega el video a brincos.
+    Lo que el sistema no diga no se pone."""
+    out = {}
+    try:
+        with open(levels) as f:
+            for line in f:
+                name, _, rest = line.partition(':')
+                if name.strip() == device:
+                    level = round(float(rest.split()[2]))
+                    level -= 256 if level > 0 else 0
+                    if -120 < level < -10:
+                        out['dbm'] = level
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            r = fcntl.ioctl(s.fileno(), 0x8B2D, struct.pack('16s16x', device.encode()[:15]))      # SIOCGIWPOWER
+        out['ahorro'] = not r[21]
+    except OSError:
+        pass
+    return out
+
+
 def stats():
     with urllib.request.urlopen('http://127.0.0.1:1936/', timeout=2) as r:
         return r.read(1 << 20)
@@ -883,8 +907,8 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band):
-        self.nmcli, self.stats, self.band = nmcli, stats, band
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air):
+        self.nmcli, self.stats, self.band, self.air = nmcli, stats, band, air
         self.next, self.nets, self.before = float('-inf'), [], None
 
     def wifis(self):
@@ -897,7 +921,7 @@ class Cameras:
             address = self.nmcli('-e', 'no', '-g', 'IP4.ADDRESS', 'device', 'show', dev)
             ip = address[0].split(' ')[0].split('/')[0] if address else ''
             if info and info[0] and ip:
-                found.append({'ssid': info[0], 'ip': ip, 'propio': len(info) > 1 and info[1] == 'ap', 'ghz': self.band(dev)})
+                found.append({'ssid': info[0], 'ip': ip, 'propio': len(info) > 1 and info[1] == 'ap', 'ghz': self.band(dev), **self.air(dev)})
         # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato.
         return sorted(found, key=lambda n: not n['propio'])[:4]
 
