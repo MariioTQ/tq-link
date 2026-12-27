@@ -54,11 +54,15 @@ class FakeMixer:
         self.rig, self.fps, self.late, self.asked, self.bad, self.transport = rig, fps, late, asked, bad, Pipe()
         self.on, self.stuck, self.gens, self.fed, self.laid = True, False, {}, {}, None
         self.n = self.sent = 0
+        self.ready = []
         self.began = self.told = rig.now
 
     def send(self, kind, slot, at, body):
         if kind == b'C':
             self.gens[slot], self.fed[slot] = [int(at), float('inf')], None
+        elif kind == b'X':
+            self.gens.pop(slot, None)
+            self.fed.pop(slot, None)
         elif kind in (b'V', b'G'):
             if self.fed[slot] is None:
                 assert body[0] >> 4 == 1, 'cada cámara empieza en un cuadro completo'
@@ -78,6 +82,10 @@ class FakeMixer:
         now, inset = self.rig.now, self.rig.s.inset
         if not self.on or self.stuck:
             return
+        ready = [g for g, t in self.gens.values() if t <= now]
+        if ready != self.ready:
+            self.ready = ready
+            inset.hear(b'J', 0, json.dumps({'listos': ready}).encode())
         while self.on and self.laid and self.began + self.D + self.n * 1000 / self.fps <= now:
             if self.n == 0:
                 inset.hear(b'C', 0, AVC[5:])
@@ -253,6 +261,15 @@ class Air(unittest.TestCase):
         frames = [(b[9], struct.unpack('!I', b[5:9])[0], b[0] == 0x17) for _, k, _, b in rig.out[start:] if k == 9 and b[1] == 1 and len(b) > 300]
         for a, b in zip(frames, frames[1:]):
             self.assertTrue(b[2] or b[:2] == (a[0], a[1] + 1), (a, b))
+
+    def test_first_packet_after_eleven_seconds_and_clock_restart(self):
+        camera = tq.Camera(A, 'dji')
+        now = camera.turn + 11000
+        self.assertEqual(camera.clock(35000, now), now)
+        camera.clock(35100, now + 500)
+        self.assertEqual(camera.worst[-1], 400)
+        self.assertEqual(camera.clock(0, now + 600), now + 600)
+        self.assertEqual(max(camera.worst), 0)
 
     def test_two_cameras(self):
         rig = Rig(aire=A)
@@ -725,6 +742,68 @@ class Insets(unittest.TestCase):
         self.assertEqual(self.who(r), (B, A))
         self.smooth(r)
 
+    def test_only_decodes_the_visible_pair_between_switches(self):
+        r = self.on((A, B, DRON))
+        for main in (A, DRON, A):
+            r.s.order({'aire': main})
+            r.run(0.6)
+            self.assertEqual(self.who(r), (main, B))
+            self.assertEqual(set(r.s.inset.slots), {main, B})
+            self.assertEqual(len(r.mixers[0].gens), 2)
+        self.smooth(r)
+
+    def test_never_claims_a_missing_picture_is_visible(self):
+        r = Rig(aire=A, registrada=True, tipos={A: 'dji', B: 'dji'}, recuadro={'on': True, 'k': B})
+        r.cam(A), r.cam(B)
+        r.run(0.5)
+        r.s.inset.news({'pintado': 0}, r.now)
+        r.run(11)
+        self.assertEqual((self.state(r), self.who(r)), ('prepara', (A, None)))
+        r.run(2)
+        self.assertFalse(r.mixers[0].on)
+        self.assertIn('sin imagen secundaria', r.s.inset.tries['copia'])
+        r.run(5)
+        self.assertEqual((self.state(r), self.who(r)), ('va', (A, B)))
+        self.smooth(r)
+
+    def test_low_input_is_not_a_broken_mixer(self):
+        r = Rig(aire=A, registrada=True, tipos={A: 'dji', B: 'dji'}, recuadro={'on': True, 'k': B})
+        r.kind = {'fps': 7, 'asked': 6}
+        r.cam(A), r.cam(B)
+        r.run(20)
+        self.assertEqual((self.state(r), self.who(r), len(r.mixers)), ('prepara', (A, None), 1))
+        self.assertTrue(r.s.report()['recuadro']['pocaEntrada'])
+        m = r.mixers[0]
+        m.began, m.n, m.sent, m.fps, m.asked = r.now - m.D, 0, 0, 30, 30
+        r.run(5)
+        self.assertFalse(r.s.report()['recuadro']['pocaEntrada'])
+        self.assertEqual((self.state(r), self.who(r)), ('va', (A, B)))
+
+    def test_counts_output_and_tolerates_bursts(self):
+        r = self.on()
+        inset = r.s.inset
+        for sent in (6, 54, 6, 54, 6, 54):
+            inset.news({'fps': 30, 'pide': 30, 'sale': sent, 'atraso': 20}, r.now)
+            self.assertTrue(inset.live)
+        for _ in range(3):
+            inset.news({'fps': 30, 'pide': 30, 'sale': 6, 'atraso': 20}, r.now)
+        self.assertFalse(inset.live)
+        self.assertEqual(r.s.report()['recuadro']['mal'], 'no alcanza')
+        self.assertEqual(self.who(r), (A, None))
+
+    def test_same_camera_reconnects_with_new_decoder_generation(self):
+        r = self.on()
+        inset = r.s.inset
+        old = inset.slots[B].gen
+        inset.news({'pintado': old}, r.now)
+        self.assertTrue(inset.painted())
+        r.cam(B)
+        r.run(0.4)
+        self.assertGreater(inset.slots[B].gen, old)
+        self.assertFalse(inset.painted())
+        inset.news({'pintado': inset.slots[B].gen}, r.now)
+        self.assertEqual(self.state(r), 'va')
+
     def test_the_mixer_fails(self):
         for how in ('gone', 'stuck', 'slow', 'error'):
             r = self.on()
@@ -737,14 +816,14 @@ class Insets(unittest.TestCase):
                 m.began, m.n, m.sent, m.fps = r.now - m.D, 0, 0, 12
             else:
                 r.s.inset.hear(b'J', 0, b'{"error": "algo"}')
-            r.run({'gone': 0.1, 'error': 0.1, 'stuck': 1.4, 'slow': 5}[how])
+            r.run({'gone': 0.1, 'error': 0.1, 'stuck': 1.4, 'slow': 2.5}[how])
             self.assertEqual((self.who(r), r.s.inset.live, m.on), ((A, None), False, False), how)
             self.assertEqual(self.state(r), 'falla')
             self.assertTrue(r.s.report()['recuadro']['mal'])
-            self.assertIn('chip', r.s.report()['recuadro']['prueba'])
+            self.assertIn('copia', r.s.report()['recuadro']['prueba'])
             r.run(8)
             self.assertEqual((self.who(r), self.state(r), len(r.mixers)), ((A, B), 'va', 2), how)   # se vuelve a armar solo
-            self.assertEqual(r.mixers[-1].way, 'copia' if how == 'slow' else 'chip')    # y si no alcanzó, de la otra manera
+            self.assertEqual(r.mixers[-1].way, 'chip' if how == 'slow' else 'copia')    # y si no alcanzó, de la otra manera
             self.smooth(r, start)
 
     def test_one_that_never_works_is_left_alone(self):
@@ -756,31 +835,31 @@ class Insets(unittest.TestCase):
         self.assertLess(len(r.mixers), 16)
         self.assertEqual((self.who(r), self.state(r), r.s.report()['recuadro']['mal']), ((A, None), 'falla', 'no alcanza'))
         self.smooth(r)
-        self.assertEqual([m.way for m in r.mixers], (['chip', 'copia'] * 9)[:len(r.mixers)])
+        self.assertEqual([m.way for m in r.mixers], (['copia', 'chip'] * 9)[:len(r.mixers)])
         both = r.s.report()['recuadro']['prueba'].split('\n')
-        self.assertEqual([(x.split(' · ')[0], '10 de 30 cuadros' in x, 'no alcanza' in x) for x in both], [('chip', True, True), ('copia', True, True)])
+        self.assertEqual([(x.split(' · ')[0], '10 de 30 cuadros' in x, 'no alcanza' in x) for x in both], [('copia', True, True), ('chip', True, True)])
         r.kind = {}
         r.s.order({'recuadro': {'on': False}})             # apagar y prender: vuelve a probar completo
         r.run(1)
         r.s.order({'recuadro': {'on': True}})
         r.run(5)
-        self.assertEqual((self.who(r), self.state(r), r.mixers[-1].way), ((A, B), 'va', 'chip'))
+        self.assertEqual((self.who(r), self.state(r), r.mixers[-1].way), ((A, B), 'va', 'copia'))
 
     def test_the_other_way_works(self):
         """El chip no puede de una manera: se prueba la otra sin decir que falló, y esa es la que se queda."""
         r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, recuadro={'on': True, 'k': B})
-        r.kind = {'bad': ('chip',)}
+        r.kind = {'bad': ('copia',)}
         for c in (A, B):
             r.cam(c)
         seen = set()
         for _ in range(12):
             r.run(1)
             seen.add(self.state(r))
-        self.assertEqual((self.who(r), [m.way for m in r.mixers], 'falla' in seen), ((A, B), ['chip', 'copia'], False))
+        self.assertEqual((self.who(r), [m.way for m in r.mixers], 'falla' in seen), ((A, B), ['copia', 'chip'], False))
         for on in (False, True):
             r.s.order({'recuadro': {'on': on}})
             r.run(5)
-        self.assertEqual((self.who(r), r.mixers[-1].way), ((A, B), 'copia'))
+        self.assertEqual((self.who(r), r.mixers[-1].way), ((A, B), 'chip'))
         self.smooth(r, most=300)     # al apagarlo sigue la directa desde su último cuadro completo
 
     def test_a_camera_at_25(self):

@@ -4,9 +4,9 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Entra a tu BELABOX por SSH (`ssh user@belabox.local`), fuera del directo, y pega:
+Para esta versión de prueba **1.5.4**, abre **Ajustes → Actualizar Belabox a 1.5.4 → Copiar comando** en TQ Link 0.6.152. Entra por SSH (`ssh user@belabox.local`) y pega el comando fuera del directo. La Box comprueba el archivo antes de instalarlo. Si la Box no tiene internet, la app también incluye el archivo y las instrucciones para pasarlo por SFTP.
 
-    wget -q -O - https://raw.githubusercontent.com/MariioTQ/tq-link/main/install.sh | sudo sh
+Si trabajas desde esta rama, también puedes copiar su `install.sh` a la Box y ejecutar `sudo sh install.sh`. La versión de `main` es anterior y carece del recuadro.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
@@ -59,8 +59,9 @@ Con dos cámaras conectadas, en Inicio prende **Recuadro**: una va en grande y l
 Viene apagado y es opcional. **Pruébalo primero fuera del directo.** Cómo cuida tu transmisión:
 
 - Las imágenes se juntan en un programa aparte (`tq-recuadro`), que solo existe mientras hay recuadro. No cambia el codificador ni los archivos de BELABOX.
-- El chip de video decodifica, achica y codifica; el procesador solo dibuja el recuadro. Si en esa Box el chip no puede achicar, el procesador hace esa parte con varios núcleos.
-- Mientras se prepara sigue la cámara directa. Entra solo cuando ya va pareja.
+- Primero se prueba el modo `copia`. El chip decodifica cada cámara visible una vez y codifica la salida. El procesador reduce y superpone la imagen. Como alternativa, el modo `chip` pide al chip dos tamaños de cada imagen. Una tercera cámara se sigue recibiendo y se prepara para la mezcla cuando la eliges.
+- Mientras se prepara, sigue la cámara directa. El recuadro entra con un cuadro completo después de comprobar el ritmo de salida y que ya se dibujó la segunda imagen.
+- Si aparece **Esperando video fluido**, en los últimos tres intervalos entraron al mezclador diez cuadros por segundo o menos de la principal. Revisa la señal y los Mbps. La medición distingue el retraso al entrar, el tiempo de decodificación y los cuadros por segundo que salen.
 - Si ese programa truena, se traba o no alcanza la velocidad de la cámara, regresa la cámara directa y lo intenta otra vez solo, de la otra manera. Si ninguna sirve, la app te enseña lo que midió.
 - Si el WiFi se atora o una cámara llega siempre tarde, el recuadro la espera y no se quita. La app te dice cuál es y qué tanto se atrasa.
 - Si se corta la chica, el recuadro se quita y regresa solo. Si se corta la grande, entra la chica en grande.
@@ -90,7 +91,9 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 ## Quitar
 
-    wget -q -O - https://raw.githubusercontent.com/MariioTQ/tq-link/main/install.sh | sudo sh -s quitar
+Con el instalador de esta versión en la Box, ejecuta:
+
+    sudo sh tq-link-1.5.4.sh quitar
 
 ## Ver qué hace
 
@@ -102,4 +105,5 @@ El estado queda en `/run/tq-link/estado.json`.
 
 - `install.sh`: lo único que va a la Box. Se genera con `python3 armar.py`; no se edita a mano.
 - `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `tq-recuadro.service`, `tq-recuadro.socket`, `instalador.sh`: las partes.
-- `pruebas/`: `test_tq_link.py`, `test_video.py` y `test_instalador.py`.
+- `python3 -B -m unittest discover -s pruebas` ejecuta las pruebas automáticas.
+- `python3 -B pruebas/recuadro_pc.py` mezcla dos fuentes H.264 y comprueba los colores de ambas imágenes después de intercambiarlas. Requiere FFmpeg y GStreamer en Linux. Los dos modos se prueban con códecs de PC. El rendimiento del RK3588 se debe medir en la Box.

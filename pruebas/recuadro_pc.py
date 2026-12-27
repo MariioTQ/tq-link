@@ -1,0 +1,113 @@
+"""Prueba de imagen del mezclador, sin abrir puertos ni necesitar la Orange Pi.
+
+Desde la raíz: python3 -B pruebas/recuadro_pc.py
+Necesita Linux, FFmpeg con libx264 y GStreamer con x264enc y avdec_h264 u openh264dec.
+"""
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+from test_video import tq
+
+FF = ['ffmpeg', '-nostdin', '-loglevel', 'error']
+
+
+def source(color, size):
+    """Extrae la configuración AVC y los cuadros de una señal RTMP de un solo color."""
+    video = subprocess.check_output(FF + ['-f', 'lavfi', '-i', 'color=%s:s=%s:r=30' % (color, size),
+                                           '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+                                           '-threads', '2', '-g', '30', '-t', '1', '-f', 'flv', '-'])
+    frames, i = [], 13
+    while i < len(video):
+        n = int.from_bytes(video[i + 1:i + 4], 'big')
+        if video[i] == 9:
+            body = video[i + 11:i + 11 + n]
+            if body[1] == 0:
+                config = body[5:]
+            elif body[1] == 1:
+                frames.append(body)
+        i += n + 15
+    return config, frames
+
+
+def verify(config, frame, main):
+    """Decodifica un cuadro completo y comprueba los colores dentro y fuera del recuadro."""
+    data = bytearray(b'FLV\x01\x01\0\0\0\x09' + bytes(4))
+    for i, body in enumerate((config, frame)):
+        body = bytes((23, i, 0, 0, 0)) + body
+        data += b'\x09' + len(body).to_bytes(3, 'big') + bytes(7) + body + (11 + len(body)).to_bytes(4, 'big')
+    rgb = subprocess.check_output(FF + ['-f', 'flv', '-i', '-', '-vf', 'scale=160:90', '-pix_fmt', 'rgb24',
+                                         '-frames:v', '1', '-f', 'rawvideo', '-'], input=data)
+    for x, y, channel in ((80, 45, main), (130, 18, 2 - main)):
+        start = (160 * y + x) * 3
+        if rgb[start + channel] < 180 or rgb[start + 2 - channel] > 70:
+            raise AssertionError('Color equivocado en %d,%d: %r' % (x, y, rgb[start:start + 3]))
+
+
+async def trial(mode, cameras):
+    # Par privado en lugar del socket de systemd. El proceso real no cambia sus permisos.
+    parent, child = socket.socketpair()
+    proc = await asyncio.create_subprocess_exec(sys.executable, '-B', __file__, str(child.fileno()),
+                                                pass_fds=(child.fileno(),), env=dict(os.environ, TQ_PC='1'))
+    child.close()
+    reader, writer = await asyncio.open_connection(sock=parent)
+
+    def send(kind, i, at, body):
+        writer.write(tq.PIECE.pack(kind, i, at, len(body)) + body)
+
+    def order(**values):
+        send(b'J', 0, 0, json.dumps(values).encode())
+
+    async def feed():
+        order(lienzo=[1280, 720], latencia=250, modo=mode)
+        for i, (config, _) in enumerate(cameras):
+            send(b'C', i, i + 1, config)
+        start = time.monotonic()
+        for n in range(138):
+            await asyncio.sleep(max(0, start + n / 30 - time.monotonic()))
+            if n in (0, 69):
+                order(**{**tq.Inset.START, 'main': n // 69, 'inset': 1 - n // 69})
+            for i, (_, frames) in enumerate(cameras):
+                send(b'V', i, 1000 * (start + n / 30), frames[n % len(frames)])
+            await writer.drain()
+
+    async def receive():
+        config, painted, examples = None, 0, {}
+        while len(examples) < 2:
+            kind, _, _, n = tq.PIECE.unpack(await reader.readexactly(tq.PIECE.size))
+            body = await reader.readexactly(n)
+            if kind == b'J':
+                info = json.loads(body)
+                if 'error' in info:
+                    raise RuntimeError(info)
+                painted = info.get('pintado', 0)
+            elif kind == b'C':
+                config = body
+            elif kind == b'V' and painted:
+                examples[painted] = config, body
+        return examples
+
+    try:
+        frames, _ = await asyncio.wait_for(asyncio.gather(receive(), feed()), 9)
+        verify(*frames[2], 0)
+        verify(*frames[1], 2)
+        print(mode, 'OK, rojo sobre azul y azul sobre rojo')
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        if proc.returncode is None:
+            proc.terminate()
+        await proc.wait()
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 2:
+        tq.Mixer(socket.socket(fileno=int(sys.argv[1]))).run()
+    else:
+        signals = source('red', '1920x1080'), source('blue', '1280x720')
+        for way in tq.Inset.WAYS:
+            asyncio.run(trial(way, signals))
