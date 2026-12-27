@@ -51,6 +51,14 @@ def verify(config, frame, main):
 
 class LimitedMixer(tq.Mixer):
     """Imita un decodificador que no entrega otro cuadro hasta recuperar uno de los tres prestados."""
+    def shrink(self, *args):
+        start = time.monotonic()
+        picture = super().shrink(*args)
+        cost = float(os.environ.get('TQ_TEST_ACHICA_MS', 0)) / 1000
+        if cost:
+            time.sleep(max(0, cost - (time.monotonic() - start)))
+        return picture
+
     def decoder(self, *args):
         line = super().decoder(*args)
         pull, in_use = line.pull, weakref.WeakSet()
@@ -111,9 +119,14 @@ async def trial(mode, cameras):
                     samples.append(info)
             elif kind == b'C':
                 config = body
+                if 'grande' in info and painted:
+                    assert info['grande'] + painted == 3, info
             elif kind == b'V' and painted:
                 examples[painted] = config, body
-        if not any(m['nuevos'] < 6 and m['pequena'] >= 24 and m['sale'] >= 23 for m in samples):
+        # Con 55 ms por reducción caben unas 18 por segundo. Esperar el doble
+        # de lo necesario dejaba solo 7 u 8. Con 26 ms aún caben las 30.
+        minimum = 14 if int(os.environ.get('TQ_TEST_ACHICA_MS', 0)) == 55 else 24
+        if not any(m['nuevos'] < 6 and m['pequena'] >= minimum and m['sale'] >= 23 for m in samples):
             raise AssertionError('La pausa de la grande detuvo la salida o el recuadro: %r' % samples)
         return examples
 

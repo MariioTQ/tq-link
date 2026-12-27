@@ -77,7 +77,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.7'
+VERSION = '1.5.8'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1239,6 +1239,7 @@ class Camera:
         self.width = self.height = self.late = self.slow = 0
         self.last, self.least = float('-inf'), float('inf')
         self.floor, self.worst, self.half = None, [0] * 10, (float('-inf'), 0, float('inf'))
+        self.missed = [0] * 10
         self.received = self.keyframe = float('-inf')    # antes de esperar el búfer
         self.video = self.sound = self.hold = float('-inf')
         self.line.clear()
@@ -1269,6 +1270,7 @@ class Camera:
             # tampoco debe heredar las medidas de retraso de la sesión anterior.
             self.offset = self.floor = now - ts
             self.turn, self.least = now, float('inf')
+            self.missed = [0] * 10
             self.worst, self.half = [0] * 10, (float('-inf'), 0, float('inf'))
         self.last = max(ts, self.last) if ts >= self.last - 1000 else ts
         late = now - ts - self.offset
@@ -1283,7 +1285,10 @@ class Camera:
             self.floor = min(self.floor + 20, self.offset)
             self.turn, self.least = now, float('inf')
         self.floor = min(self.floor, self.offset)
+        # Descontar la protección disponible al llegar, antes de que grow cambie el búfer.
+        # Un aumento posterior no arregla un tirón que ya se vio.
         self.worst[-1] = max(self.worst[-1], now - ts - self.floor)
+        self.missed[-1] = max(self.missed[-1], now - ts - self.floor - self.wait - self.extra)
         return ts + self.offset
 
     def always(self, late, now):
@@ -1296,7 +1301,7 @@ class Camera:
 
     def tardy(self):
         """Cuánto llegó tarde lo peor de los últimos diez segundos, sin contar lo que tapa su búfer."""
-        return max(round(max(self.worst) - self.wait - self.extra), 0) if self.link else 0
+        return round(max(self.missed)) if self.link else 0
 
     def push(self, much):
         """Recorre su hora, también la de lo que ya está en la fila."""
@@ -1318,12 +1323,13 @@ class Camera:
         # El teléfono puede llevar varios segundos contando el corte anterior.
         # Proteger la conexión nueva mientras llega el primer cuadro completo.
         return bool(self.link and not self.alive(now) and
-                    (now - self.since < 8000 or now - self.keyframe < self.wait + 1500))
+                    (now - self.since < 8000 or now - self.keyframe < self.wait + self.extra + 1500))
 
     def second(self, now, passed):
         frames, size = self.count
         self.count = [0, 0]
         self.worst = self.worst[1:] + [0]
+        self.missed = self.missed[1:] + [0]
         self.fps += (frames / passed - self.fps) / 2
         self.kbps += (size * 8 / 1000 / passed - self.kbps) / 2
         if not self.alive(now):
@@ -1814,7 +1820,9 @@ class Mixer:
         self.late = self.made = self.fresh = self.asked = self.written = 0
         self.painted, self.sent = None, -1
         self.submitted = collections.deque(maxlen=90)
-        self.small = 0          # chiquitas distintas que se dibujaron
+        self.small = self.incoming_small = 0
+        self.protect = False
+        self.slow = self.smooth = 0
         self.spent = {'junta': [], 'copia': [], 'achica': []}
         self.crew = concurrent.futures.ThreadPoolExecutor(4)
 
@@ -1971,7 +1979,10 @@ class Mixer:
                 shot = shot or eye.latest
                 shown = self.clean if shape == 'grande' else self.stamp
                 idle = again and (eye.row or shown and (shown.who, shown.gen, shown.shape) == (eye.i, eye.gen, shape))
-                if not shape or idle or not shot or not again and ms() < eye.rest:
+                # El tiempo de achicar ya se gastó. Volver a esperar otro tanto
+                # dejaba la pequeña en 7 u 8 fps aunque la salida siguiera a 30.
+                skip = self.protect and shape != 'grande' and not again and shot and shot.at < eye.rest
+                if not shape or idle or not shot or skip:
                     if shot and not again:
                         eye.ready = eye.gen
                         self.turn.notify_all()
@@ -1983,11 +1994,17 @@ class Mixer:
             with self.turn:
                 if eye.line is not line:
                     return
+                if self.wants(eye) != shape:
+                    # Se intercambiaron mientras se convertía. La fila ya corresponde a la otra toma.
+                    del shot, made
+                    continue
                 now = ms() - self.base
                 made.at = min(shot.at, now + 100)       # con un reloj raro tampoco se queda esperando
                 self.spent['copia' if shape == 'grande' else 'achica'].append(spent)
-                if shape != 'grande' and spent * 1000 > self.STEP / 2:
-                    eye.rest = ms() + spent * 1000      # si achicar cuesta mucho, la chica cede y la grande no lo nota
+                if shape != 'grande':
+                    # En protección se toma aproximadamente uno de cada dos a 30 fps.
+                    # Se usa la hora de la imagen, no el final de la conversión.
+                    eye.rest = shot.at + self.STEP * 1.5
                 if not again and ms() - eye.born > 1500:        # al empezar llega junto lo que estaba guardado: eso no cuenta
                     eye.plan(now - made.at - self.wait + 6, self.PATIENCE[shape != 'grande'])
                 eye.row.append(made)
@@ -2015,6 +2032,13 @@ class Mixer:
             self.trip = (self.here(now) if same else spot, spot, now)
         tall = max(round(h * self.size[1] / 200) * 2, 16)
         self.shape = (*look, max(round(w * self.size[0] / 200) * 2, 16) if look[0] == 'original' else tall, tall)
+        # El retraso calculado para la pequeña no se hereda al hacerla grande.
+        # Tampoco se usa una imagen preparada antes del último intercambio.
+        for eye in self.eyes:
+            if (eye.i == self.main) != (eye.i == m['main']) or (eye.i == self.inset) != (eye.i == m['inset']):
+                eye.row.clear()
+                eye.over.clear()
+                eye.slack = eye.rest = 0
         self.main, self.inset, self.look = m['main'], m['inset'], look
 
     def here(self, now):
@@ -2126,7 +2150,9 @@ class Mixer:
                     self.stamp = small
                     self.small += 1
                 # Al cambiar de cámara se deja la toma anterior unos cuadros, hasta tener las dos nuevas.
-                hold = self.clean and inset and not self.stamp and clock - self.swap < 0.25
+                # Si la cámara que acaba de perder señal pasa al recuadro, no frenar
+                # la nueva principal un cuarto de segundo esperando a la que se fue.
+                hold = self.clean and inset and not self.stamp and clock - self.swap < self.STEP / 1000
                 big = None if hold or not main else main.take('grande', target if self.again else float('inf'), self.STEP)
                 if big:
                     self.clean = big
@@ -2151,13 +2177,13 @@ class Mixer:
                 if self.again:
                     g.g.gst_mini_object_unref(self.again)
                 self.again, previous = canvas, mark
-            _, stamp, _, clear = mark
+            clean, stamp, _, clear = mark
             # El cuadro saliente tiene sus propias marcas de tiempo. La memoria de
             # los píxeles se comparte en lectura, nunca se modifica tras enviarla.
             send = g.g.gst_buffer_copy_region(self.again, 15, 0, 2 ** 64 - 1)
             with self.turn:
                 self.spent['junta'].append(time.perf_counter() - began)
-                self.submitted.append((at, stamp.gen if stamp and clear > 0 else 0))
+                self.submitted.append((at, clean.gen, stamp.gen if stamp and clear > 0 else 0))
                 self.made += 1
             big = small = clean = stamp = None
             self.out.push(g.stamp(send, int(at * 1e6)))
@@ -2186,13 +2212,26 @@ class Mixer:
                     continue
                 while len(self.submitted) > 1 and self.submitted[1][0] <= pts + 1 and pts <= self.submitted[-1][0] + 1:
                     self.submitted.popleft()
-                at, generation = self.submitted.popleft()
-                changed = self.painted != generation
-                self.painted = generation
+                at, main, generation = self.submitted.popleft()
+                # Confirmar el par que salió del codificador, incluso si se repitió el
+                # cuadro anterior mientras se preparaba el primer cuadro de la nueva toma.
+                changed = self.painted != (main, generation)
+                self.painted = main, generation
                 self.written += 1
             if changed:
-                self.say(b'J', json.dumps({'pintado': generation}).encode())
+                self.say(b'J', json.dumps({'grande': main, 'pintado': generation}).encode())
             self.say(b'V' if whole else b'v', g.read(shot.buffer), self.base + at)
+
+    def budget(self, state):
+        """Solo reducir la pequeña si el dibujo o el codificador no sostienen la salida.
+        Dos segundos malos para entrar y cuatro buenos para probar a plena velocidad otra vez."""
+        rate = min(state['fps'], state['sale'])
+        self.slow = self.slow + 1 if rate < 26 and state['pide'] >= 24 else 0
+        self.smooth = self.smooth + 1 if rate >= 28 else 0
+        if self.slow >= 2:
+            self.protect = True
+        elif self.smooth >= 4:
+            self.protect = False
 
     def pace(self):
         """Cada segundo cuenta cómo va."""
@@ -2218,7 +2257,10 @@ class Mixer:
                                  nuevos=round(self.fresh / passed, 1), pequena=round(self.small / passed),
                                  leidos=[round(e.decoded / passed) for e in self.eyes],
                                  calor=heat(), llega=[round(e.late) for e in self.eyes])
-                    self.written = self.fresh = self.small = 0
+                    state.update(entradaChica=round(self.incoming_small / passed, 1), protege=self.protect,
+                                 leidosChica=state['leidos'][self.inset] if self.inset >= 0 else None)
+                    self.budget(state)
+                    self.written = self.fresh = self.small = self.incoming_small = 0
                     for e in self.eyes:
                         e.late = e.decoded = 0
                     told, self.made, self.asked, self.late, self.spent = time.monotonic(), 0, 0, 0, {k: [] for k in self.spent}
@@ -2251,6 +2293,8 @@ class Mixer:
                         # el cuadro. De lo contrario, un chip lento parece una cámara lenta.
                         if kind == b'V' and i == self.main:
                             self.asked += 1
+                        elif kind == b'V' and i == self.inset:
+                            self.incoming_small += 1
                         if eye.queued + n > 20 << 20:
                             raise queue.Full
                         eye.inbox.put_nowait((kind, at, body))
@@ -2355,6 +2399,7 @@ class Inset:
         self.wrong = self.avc = self.owed = None
         self.width = self.height = self.way = self.good = 0
         self.opening = self.awake = False
+        self.confirmed = self.pending_since = None
         self.state, self.tries = {}, {}
 
     @staticmethod
@@ -2411,12 +2456,23 @@ class Inset:
             if best and best is not s.air and self.ready(best):
                 log('Al aire: %s' % best.key.split('-', 1)[-1])
                 s.air = best
+                self.pending_since = None
                 partner = self.partner(now)
             if s.air and s.air.key == s.chosen:
                 s.picked = False
             if not s.air:
                 self.leave()
         self.arrange(now, partner)
+        # La entrega de cuadros repetidos también mantiene vivo el reloj del codificador.
+        # Si la principal nueva está sana pero no aparece, volver a la directa.
+        if self.live and s.air and s.air.alive(now) and self.ready(s.air) and not self.main_ready():
+            if self.pending_since is None:
+                self.pending_since = now
+            elif now - self.pending_since > 1500:
+                self.fail('imagen principal detenida')
+                return False
+        else:
+            self.pending_since = None
         # Solo cuenta si le llegó a tiempo algo de la grande y no lo devuelve: cuando es la cámara la que se calla, no es culpa suya.
         if self.live and (self.owed and now - self.owed > self.delay + 650 or now - self.beat > 3000):
             self.fail('se detuvo')
@@ -2502,14 +2558,23 @@ class Inset:
         self.width, self.height = (1920, 1080) if main and main.width > 1280 and not self.way else (1280, 720)
         self.link, self.slots, self.state, self.laid, self.avc, self.seen, self.awake = link, {}, {}, None, None, False, False
         self.beat = self.since = self.waiting = ms()
+        self.confirmed = self.pending_since = None
         self.rates = collections.deque(maxlen=5)
         self.behind = self.stopped = self.blank = 0
         self.motion = collections.deque(maxlen=3)
         self.owed = None
         link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay, 'modo': self.WAYS[self.way]}).encode())
 
+    def main_ready(self):
+        # El mezclador anterior solo confirmaba la pequeña.
+        if 'grande' not in self.state:
+            return True
+        air = self.studio.air
+        slot = air and self.slots.get(air.key)
+        return bool(slot and slot.gen > 0 and slot.gen == self.state['grande'])
+
     def painted(self):
-        if not self.seen or not self.laid:
+        if not self.seen or not self.laid or not self.main_ready():
             return False
         # También se entiende el proceso anterior si la actualización fue en caliente.
         if 'pintado' not in self.state:
@@ -2533,6 +2598,9 @@ class Inset:
                 self.live, self.entered, self.wrong, self.good = True, now, None, self.way
                 log('Recuadro al aire · ' + self.numbers())
             s.show(self, at, (b'\x17' if key else b'\x27') + b'\1\0\0\0' + body)
+            if s.air and self.main_ready():
+                self.confirmed = s.air.key
+                self.pending_since = None
 
     def goal(self):
         """Los cuadros por segundo que tendría que dar: los que manda la cámara grande, hasta 30."""
@@ -2665,9 +2733,16 @@ class Inset:
         weak = (how == 'prepara' and self.link is not None and len(self.rates) >= 3
                 and max(y for _, _, y in list(self.rates)[-3:]) <= 10)
         return {**self.conf, 'estado': how, 'mal': self.wrong if how == 'falla' else None,
+                'entradaChica': self.state.get('entradaChica') if self.link else None,
+                'leidosChica': self.state.get('leidosChica') if self.link else None,
+                'protege': self.state.get('protege') if self.link else None,
+                'modo': self.WAYS[self.way] if self.link else None,
+                'entrada': self.state.get('pide') if self.link else None,
+                'mezcla': round(self.state['junta'] + self.state.get('copia', 0), 1) if self.link and 'junta' in self.state else None,
+                'achica': self.state.get('achica') if self.link else None,
                 'pocaEntrada': weak, 'prueba': self.numbers() if self.link and 'fps' in self.state and how != 'apagado'
-                else '\n'.join(self.tries.values()) or None, 'fps': self.state.get('sale', self.state.get('fps')),
-                'atraso': self.state.get('atraso'), 'calor': self.state.get('calor'),
+                else '\n'.join(self.tries.values()) or None, 'fps': self.state.get('sale', self.state.get('fps')) if self.link else None,
+                'atraso': self.state.get('atraso') if self.link else None, 'calor': self.state.get('calor') if self.link else None,
                 'alto': self.height if self.link else None, 'nuevos': self.state.get('nuevos') if self.link else None,
                 'pequena': self.state.get('pequena') if self.link else None,
                 'intentos': list(self.tries.values()) if self.conf['on'] else []}
@@ -2683,6 +2758,7 @@ class Studio:
     PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
     # Búfer automático: hasta cuánto crece, cuánto deja de sobra, y cuánto devuelve después de cuánto rato tranquilo.
     EXTRA, MARGIN, LESS, CALM = 2000, 150, 250, 180000
+    JITTER = 15   # menos de medio cuadro a 30 fps no justifica añadir 150 ms de búfer
 
     def __init__(self, out=('127.0.0.1', 1935)):
         self.target, self.links, self.cameras = out, [], {}
@@ -2784,7 +2860,7 @@ class Studio:
                 if body[0] >> 4 == 1:
                     camera.keyframe = now
             at = camera.clock(ts, now) + camera.wait + camera.extra
-            if camera.auto and now - at > 5:
+            if camera.auto and now - at > self.JITTER:
                 at += self.grow(camera, now - at, now)
         else:
             at = camera.line[-1][0] if camera.line else now
@@ -2853,10 +2929,15 @@ class Studio:
 
     def relax(self, camera, now):
         """Lo que creció solo se devuelve de a poco, después de un rato sin necesitarlo."""
-        if camera.worst[-2] > camera.wait + camera.extra - self.LESS - self.MARGIN:
+        if not camera.extra:
+            return
+        much = min(self.LESS, camera.extra) if camera.auto else camera.extra
+        # El último escalón puede ser menor de 250 ms. No exigir una demora negativa
+        # para volver a un búfer pequeño. Se tolera la misma variación que en take().
+        remaining = camera.wait + camera.extra - much
+        if camera.worst[-2] > max(self.JITTER, remaining - min(remaining / 2, self.MARGIN)):
             camera.busy = now
-        if camera.extra and (now - camera.busy > self.CALM or not camera.auto):
-            much = min(self.LESS, camera.extra) if camera.auto else camera.extra
+        if now - camera.busy > self.CALM or not camera.auto:
             camera.busy = now
             camera.extra -= much
             self.shift(camera, -much)
@@ -3236,13 +3317,18 @@ class Studio:
         """(la cámara que se ve, cómo va la señal)."""
         if not (self.out and self.out.on):
             return None, self.wrong or 'espera'
-        return (self.air.key, 'va') if self.air and now - self.real < self.FREEZE else (None, 'fija')
+        if not self.air or now - self.real >= self.FREEZE:
+            return None, 'fija'
+        # La orden cambia el destino enseguida. Al teléfono se le confirma cuando
+        # se ha enviado la primera imagen nueva a BELABOX, nunca antes.
+        key = self.inset.confirmed if self.inset.live else self.air.key
+        return (key, 'va') if key in self.cameras and key not in self.off else (None, 'fija')
 
     def report(self):
         now = ms()
         talker = self.talks(now)
         shown, how = self.showing(now)
-        return {'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
+        return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
@@ -3279,7 +3365,7 @@ async def studio(port=Studio.PORT):
                     await s.open()
                 if s.inset.tick(ms()):
                     asyncio.ensure_future(s.inset.open())
-                now = s.showing(ms())
+                now = (s.showing(ms()), s.inset.live and s.inset.painted())
                 if ms() - said > 1000 or now != seen:
                     said, seen = ms(), now
                     print(json.dumps(s.report()), flush=True)
@@ -3324,6 +3410,7 @@ class Video:
             self.save()
         self.state = self.input = None
         self.broken, self.told = False, lambda: None
+        self.stale = False
 
     def save(self):
         temp = self.file + '.tmp'
@@ -3395,18 +3482,24 @@ class Video:
             self.keep()
         before, self.state = self.state or {}, state
         # El teléfono acaba de pedir algo, o cambió lo que se ve: se le dice luego luego.
-        if (state.pop('orden', False) or any(state[k] != before.get(k) for k in ('aire', 'salida'))
+        recovered, self.stale = self.stale, False
+        if (state.pop('orden', False) or recovered or any(state[k] != before.get(k) for k in ('aire', 'salida'))
                 or state['recuadro']['estado'] != before.get('recuadro', {}).get('estado')):
             self.told()
 
     def message(self):
         """Lo que se le agrega a la orden «cameras». Mientras arranca, espera. Si falla, avisa sin cambiar de puerto."""
-        if not self.state:
-            if not self.broken:
+        # El proceso de video y su supervisor usan el mismo reloj monotónico.
+        # Durante la doble espera del vigilante, no reutilizar fps ni cortes antiguos.
+        age = max(0, int(ms()) - self.state['muestra']) if self.state and 'muestra' in self.state else 0
+        self.stale = age > 3500
+        if not self.state or self.stale:
+            if not self.broken and not self.stale:
                 return None
             # Un fallo del receptor no convierte esta Box en una de una sola cámara.
             return {'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + self.saved['token'] + '-cam',
-                    'entradas': [], 'salida': 'averia', 'bufer': True}
+                    'entradas': [], 'salida': 'averia', 'bufer': True, 'autos': True,
+                    **({'sinInformeMs': age} if self.stale else {})}
         old = self.saved['token'] + '-cam'   # la llave para una app anterior, que solo maneja una cámara
         mine = next((e for e in self.state['entradas'] if e['k'] == old), {})
         names = self.saved['lista']

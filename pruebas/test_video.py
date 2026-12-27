@@ -683,6 +683,31 @@ class Paces(unittest.TestCase):
             shown.append(x.at if x else None)
         return shown
 
+    def test_only_slow_output_limits_the_inset(self):
+        mix = tq.Mixer(None)
+        good = dict(fps=30, sale=30, pide=30, achica=55)
+        for _ in range(5):
+            mix.budget(good)
+        self.assertFalse(mix.protect)
+        mix.budget(dict(good, sale=22))
+        self.assertFalse(mix.protect)
+        mix.budget(dict(good, sale=23))
+        self.assertTrue(mix.protect)
+        for _ in range(4):
+            mix.budget(good)
+        self.assertFalse(mix.protect)
+
+    def test_swap_does_not_inherit_small_picture_delay(self):
+        mix = tq.Mixer(None)
+        mix.size = 1920, 1080
+        mix.arrange(dict(tq.Inset.START, main=0, inset=1))
+        eye = mix.eyes[1]
+        eye.plan(350, 350)
+        eye.rest = 99999
+        eye.row.append(tq.Ready(0, mix.shape, None, None, eye))
+        mix.arrange(dict(tq.Inset.START, main=1, inset=0))
+        self.assertEqual((eye.rest, eye.slack, len(eye.row), len(eye.over)), (0, 0, 0, 0))
+
     def test_every_frame_once(self):
         """30 por segundo entran, 30 salen: aunque su hora caiga justo entre dos tics y venga redondeada."""
         for phase in (0, 8, 16.6, 25, 33):
@@ -774,6 +799,33 @@ class Insets(unittest.TestCase):
             r.cam(key)
         r.run(tq.Inset.BOOT / 1000 * 2 + 6)
         self.assertEqual((self.who(r), r.s.inset.wrong, r.mixers[0].early, r.closed), ((A, None), 'no arrancó', 0, 0))
+
+    def test_swap_is_confirmed_by_the_encoded_image_not_the_order(self):
+        r = self.on()
+        i = r.s.inset
+        a, b = i.slots[A].gen, i.slots[B].gen
+        i.news({'grande': a, 'pintado': b}, r.now)
+        r.s.order({'aire': B})
+        self.assertEqual((self.who(r), r.air()), ((A, B), A))
+        self.assertNotEqual(self.state(r), 'va')
+        r.run(.12)  # sigue enviando cuadros pero el mezclador aún confirma la generación vieja
+        self.assertEqual(r.air(), A)
+        i.news({'grande': b, 'pintado': a}, r.now)
+        self.assertEqual(r.air(), A)  # falta el cuadro, el aviso solo no basta
+        r.run(.05)
+        self.assertEqual((r.air(), self.state(r)), (B, 'va'))
+
+    def test_repeating_previous_view_falls_back_to_new_direct_source(self):
+        r = self.on()
+        i = r.s.inset
+        i.news({'grande': i.slots[A].gen, 'pintado': i.slots[B].gen}, r.now)
+        r.s.order({'aire': B})
+        r.run(1.8)
+        self.assertEqual((r.air(), self.who(r), r.closed), (B, (B, None), 0))
+        self.assertEqual(i.wrong, 'imagen principal detenida')
+        self.assertIsNone(r.s.report()['recuadro']['fps'])
+        r.run(8)
+        self.assertEqual((self.who(r), self.state(r)), ((B, A), 'va'))
 
     def test_on_swap_and_off(self):
         r = self.on()
@@ -1109,6 +1161,28 @@ class Insets(unittest.TestCase):
 
 
 class Telling(unittest.TestCase):
+    def test_supervisor_never_recycles_a_frozen_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            r = Rig(aire=A)
+            r.cam(A)
+            r.run(3)
+            v = tq.Video(folder)
+            v.hear(r.s.report())
+            self.assertEqual(v.message()['aire'], A)
+            r.now += 6500
+            m = v.message()
+            self.assertEqual((m['salida'], m['puerto'], m['entradas'], m['sinInformeMs']), ('averia', 1937, [], 6500))
+            self.assertNotIn('aire', m)
+            self.assertIn('llave', m)
+            self.assertFalse(v.broken)
+            told = []
+            v.told = lambda: told.append(v.message())
+            r.run(1)
+            v.hear(r.s.report())
+            self.assertEqual(len(told), 1)
+            self.assertEqual(told[0]['aire'], A)
+            self.assertNotIn('sinInformeMs', told[0])
+
     def test_says_it_when_the_picture_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             video, told = tq.Video(folder), []
@@ -1342,6 +1416,26 @@ class Auto(unittest.TestCase):
         self.assertLess(max(b[0] - a[0] for a, b in zip(out, out[1:])), 100)
         self.assertLess(max(b[1] - a[1] for a, b in zip(out, out[1:])), 50)
         self.assertEqual((camera.extra, self.lost(r, since), r.closed), (grown, 0, 0))
+
+    def test_late_burst_stays_visible_and_the_last_step_returns(self):
+        for base in (0, 100, 300):
+            r, c = self.rig(wait=base)
+            self.assertEqual(c.extra, 0)  # 10 ms de variación normal a 30 fps
+            self.stumble(r, .83)
+            self.assertGreater(c.extra, 0)
+            self.assertGreater(c.tardy(), 750 - base)  # crecer después no borra el retraso
+            r.run(12)
+            self.assertEqual(c.tardy(), 0)
+            for _ in range(5):
+                r.now += tq.Studio.CALM + 1
+                r.s.relax(c, r.now)
+            self.assertEqual((c.extra, c.wait), (0, base))
+
+    def test_new_keyframe_has_the_full_effective_wait(self):
+        r, c = self.rig(wait=500)
+        c.since, c.extra, c.video, c.keyframe = r.now - 15000, 1800, 0, r.now - 2200
+        self.assertTrue(c.starting(r.now))
+        self.assertFalse(c.starting(r.now + 2000))
 
     def test_never_past_the_limit(self):
         for wait in (300, 4500, 5000):
