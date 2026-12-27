@@ -13,6 +13,7 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
 
 try:
     import fcntl
@@ -608,6 +609,20 @@ class Live(unittest.TestCase):
             if 'llave' in q.get('cameras', {}):
                 break
         self.assertEqual((q['cameras']['aire'], q['cameras']['redes'][0]['ip']), ('k7m2p-dron', '10.42.0.1'))
+        # La bitácora viaja una sola vez, y completa aunque el teléfono llegue después.
+        server.diary = tq.Diary(tempfile.gettempdir() + '/no-existe-' + tq.secrets.token_hex(4))
+        for n in range(30):
+            server.diary.add('suceso %d' % n)
+        got = []
+        for _ in range(3):
+            server.tell_cameras()
+            await asyncio.sleep(0.1)
+        try:
+            while len(got) < 30:
+                got += me.read(await asyncio.wait_for(receive(), 2))['request']['data'].get('cameras', {}).get('sucesos', [])
+        except asyncio.TimeoutError:
+            pass
+        self.assertEqual([x[2] for x in got], ['suceso %d' % n for n in range(30)])
         server.cameras = None                        # no se pudo leer el WiFi de la Box: lo demás se dice igual
         self.assertEqual((server.about_cameras()['llave'], server.about_cameras()['redes'], server.about_cameras()['version']), ('k7m2p', [], tq.VERSION))
         server.video.message = lambda: None          # el proceso de video todavía abre: mejor no decir nada
@@ -753,6 +768,58 @@ class Live(unittest.TestCase):
         finally:
             app.p.kill()
             app.p.communicate()
+
+
+
+class Bitacora(unittest.TestCase):
+    def test_survives_a_restart_and_hides_addresses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            d = tq.Diary(folder)
+            self.assertEqual(d.since(0), [])
+            d.add("Video: OSError: ('192.168.43.7', 1937) de AA:BB:CC:DD:EE:FF\n otra cosa")
+            for _ in range(5):
+                d.add('Recuadro: no alcanza')           # lo mismo seguido no la llena
+            self.assertEqual([x[2] for x in d.since(0)], ["Video: OSError: ('…', 1937) de … otra cosa", 'Recuadro: no alcanza'])
+            self.assertLess(d.since(0)[0][1], 1000)
+            d.save()
+            again = tq.Diary(folder)                    # se cerró de golpe
+            self.assertIn('no se despidió', again.since(2)[0][2])
+            again.add(tq.Diary.BYE)
+            again.save()
+            again = tq.Diary(folder)                    # se cerró como se debe
+            self.assertEqual((again.rows[-1][3], again.rows[-1][0]), (tq.Diary.BYE, 4))
+            again.boot = 'otra'                         # la Box se apagó: de antes solo se sabe el orden
+            self.assertEqual([x[1] for x in again.since(0)], [None] * 4)
+            for n in range(400):
+                again.add('suceso %d' % n)
+            self.assertEqual((len(again.rows), len(again.since(0)), again.since(403)[0][2]), (150, 25, 'suceso 399'))
+            for bad in ('[[1]]', '{"a": 2}', 'basura', '[[1, 2, "x", null]]'):
+                with open(again.file, 'w', encoding='utf-8') as f:
+                    f.write(bad)
+                self.assertEqual(len(tq.Diary(folder).rows), 0, bad)
+
+    def test_a_full_card_is_not_a_problem(self):
+        d = tq.Diary('/no/existe')
+        d.add('algo')
+        d.save()
+        self.assertEqual(d.saved, 0)
+
+    def test_tells_systemd_it_is_alive(self):
+        async def body(folder):
+            path = os.path.join(folder, 'aviso')
+            with tq.socket.socket(tq.socket.AF_UNIX, tq.socket.SOCK_DGRAM) as s:
+                s.bind(path)
+                s.settimeout(2)
+                with unittest.mock.patch.dict(os.environ, NOTIFY_SOCKET=path, WATCHDOG_USEC='60000000', WATCHDOG_PID=str(os.getpid())):
+                    d = tq.Diary(folder)
+                    d.add('algo')
+                    task = asyncio.ensure_future(tq.pulse(d))
+                    await asyncio.sleep(0.2)
+                    task.cancel()
+                self.assertEqual(s.recv(64), b'WATCHDOG=1')
+                self.assertTrue(os.path.exists(d.file))
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
 
 
 if __name__ == '__main__':

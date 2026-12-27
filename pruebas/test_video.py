@@ -1,6 +1,7 @@
 """Pruebas de la entrada de varias cámaras. El reloj se simula para probar horas enteras en un momento."""
 import collections
 import asyncio
+import ctypes
 import importlib.util
 import json
 import os
@@ -8,8 +9,10 @@ import random
 import struct
 import sys
 import tempfile
+import time
 import types
 import unittest
+import unittest.mock
 
 try:
     import fcntl
@@ -871,6 +874,105 @@ class Insets(unittest.TestCase):
         self.assertEqual(m.small_gaps.peak(3500), 500)
         m.progress((2, 3600), (1, 3600), 3600)
         self.assertEqual(m.small_gaps.peak(3700), 600)
+
+    def bench(self):
+        """Un mezclador con decodificadores de mentira, para ver cuándo los abre y qué les da."""
+        m, opened = tq.Mixer(None), []
+        m.size, m.kind, m.base, m.chip, m.main, m.inset = (1920, 1080), 'NV12', tq.ms(), False, 0, 1
+        m.said = []
+        m.note = m.said.append
+        m.gst = types.SimpleNamespace(buffer=bytes, stamp=lambda b, pts, dts: (pts / 1e6, b))
+
+        class Deco:
+            on = True
+
+            def __init__(self):
+                self.got, self.wrong = [], None
+                opened.append(self)
+
+            def caps(self, text):
+                pass
+
+            def push(self, x):
+                if self.wrong:
+                    raise RuntimeError(self.wrong)
+                self.got.append(x)
+
+            def close(self):
+                self.on = False
+        m.decoder, m.watch = lambda *a: Deco(), lambda *a: None
+        return m, opened
+
+    def test_reconnection_keeps_the_decoder(self):
+        """Se va la cámara y vuelve igual: mismo decodificador, y lo de antes de irse ya no cuenta."""
+        m, opened = self.bench()
+        eye, key, plain = m.eyes[1], b'\x17\1\0\0\0x', b'\x27\1\0\0\0x'
+        with unittest.mock.patch.object(tq, 'picture', lambda c: (1920, 1080)):
+            m.open(eye, 1, b'uno')
+            for n in range(3):
+                m.feed(eye, m.base + 33 * n, plain if n else key)
+            m.clear(eye)
+            self.assertEqual((eye.gen, opened[0].on), (0, True))
+            m.open(eye, 2, b'uno')
+            self.assertEqual((len(opened), eye.gen, eye.floor), (1, 2, 66))
+            m.feed(eye, m.base + 20, key)                      # aunque su reloj haya vuelto a empezar, sus horas siguen subiendo
+            hours = [x[0] for x in opened[0].got]
+            self.assertEqual((hours, hours[-1] > eye.floor), (sorted(set(hours)), True))
+            m.open(eye, 3, b'dos')                              # otra resolución: ahí sí, uno nuevo
+            self.assertEqual((len(opened), opened[0].on, eye.floor), (2, False, float('-inf')))
+
+    def test_only_the_small_one_changes_its_decoder(self):
+        m, opened = self.bench()
+        eye, key, plain = m.eyes[1], b'\x17\1\0\0\0x', b'\x27\1\0\0\0x'
+        with unittest.mock.patch.object(tq, 'picture', lambda c: (1920, 1080)):
+            for e in m.eyes[:2]:
+                m.open(e, 1 + e.i, b'uno')
+            m.mend(eye, 'decodificador detenido')
+            self.assertEqual((len(opened), opened[1].on, eye.gen, eye.ready), (3, False, 2, 0))
+            for body in (plain, plain, key, plain):             # el nuevo empieza en un cuadro completo
+                m.feed(eye, tq.ms(), body)
+            self.assertEqual((len(opened[2].got), eye.pending), (2, 2))
+            m.mend(eye, 'otra vez')
+            with self.assertRaises(RuntimeError):               # ya van tres en un minuto: que decida Studio
+                m.mend(eye, 'y otra')
+            with self.assertRaises(RuntimeError):               # el de la grande no se espera: sigue la cámara directa
+                m.mend(m.eyes[0], 'x')
+            eye.mended[0] = eye.mended[1] = tq.ms() - 61000
+            m.mend(eye, 'mucho después')
+            self.assertEqual(len(opened), 5)
+
+    def test_shrinks_the_way_that_takes_less(self):
+        """La memoria del chip no se puede imitar aquí, pero sí que una manera cueste más que la otra."""
+        class Picture:
+            def __init__(self, gst=None, kind='NV12', w=1920, h=1080):
+                self.kind, self.w, self.h, self.size = kind, w, h, 16
+
+            def at(self, base):
+                return self
+        for slow_straight in (True, False):
+            m, done = tq.Mixer(None), []
+            m.note, m.gst = lambda text: None, types.SimpleNamespace(c=ctypes)
+
+            def convert(a, b, crop=False):
+                done.append((a.w, b.w))
+                time.sleep(0.004 if (a is source and b.w < 1920) == slow_straight else 0.0005)
+            m.convert, source, kit = convert, Picture(), {}
+            with unittest.mock.patch.object(tq, 'Image', Picture):
+                for _ in range(2 * m.TRIES):
+                    m.bring(kit, source, Picture(w=576, h=324))
+                self.assertEqual(kit['way']['best'], slow_straight)
+                done.clear()
+                m.bring(kit, source, Picture(w=576, h=324))
+                self.assertEqual(done, [(1920, 1920), (1920, 576)] if slow_straight else [(1920, 576)])
+                m.bring(kit, source, Picture(w=768, h=432))     # otro tamaño se vuelve a medir
+                self.assertIsNone(kit['way']['best'])
+
+    def test_what_the_mixer_notes_is_not_news(self):
+        r, said = self.on(), []
+        before = dict(r.s.inset.state)
+        with unittest.mock.patch.object(tq, 'log', said.append):
+            r.s.inset.news({'suceso': 'entrada 1, sigue con el mismo decodificador'}, r.now)
+        self.assertEqual((said, r.s.inset.state), (['Mezclador: entrada 1, sigue con el mismo decodificador'], before))
 
     def test_mixer_sample_is_not_renewed_by_switch_notifications(self):
         r = self.on()

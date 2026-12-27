@@ -12,6 +12,7 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import faulthandler
 import fcntl
 import hashlib
 import hmac
@@ -33,7 +34,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.5.9'
+VERSION = '1.6.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -55,8 +56,86 @@ PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020
             '15728E5A8AACAA68FFFFFFFFFFFFFFFF', 16)
 
 
-def log(*text):
-    print(*text, file=sys.stderr, flush=True)
+def log(text, note=None):
+    """Al registro de la Box, y a la bitácora que se le cuenta al teléfono. [note]: cómo decirlo ahí, sin el nombre de nadie."""
+    print(text, file=sys.stderr, flush=True)
+    if log.heard:
+        try:
+            log.heard(text if note is None else note)
+        except (OSError, ValueError):
+            pass
+
+
+log.heard = None
+
+
+class Diary:
+    """Lo último que pasó en la Box, aunque ningún teléfono estuviera viendo y aunque se haya reiniciado.
+    Es lo que se comparte cuando algo falla: sin nombres de teléfonos, direcciones ni llaves."""
+    MOST = 150
+    BYE = 'TQ Link se cerró'
+    HIDE = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b')
+
+    def __init__(self, folder):
+        self.file, self.rows, self.saved, self.lock = os.path.join(folder, 'bitacora.json'), collections.deque(maxlen=self.MOST), 0, threading.Lock()
+        try:
+            with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
+                self.boot = f.read(8)
+        except (OSError, ValueError):
+            self.boot = ''
+        try:
+            with open(self.file, encoding='utf-8') as f:
+                self.rows.extend([int(n), str(boot)[:8], int(at), str(text)[:200]] for n, boot, at, text in json.load(f))
+        except (OSError, ValueError, TypeError):
+            self.rows.clear()
+        # Las horas son de esta encendida. De las anteriores solo queda el orden.
+        self.saved = self.rows[-1][0] if self.rows else 0
+        if self.rows and self.rows[-1][3] != self.BYE:
+            self.add('La vez anterior no se despidió: se cerró de golpe o se quedó sin corriente')
+
+    def add(self, text):
+        text, now = self.HIDE.sub('…', re.sub(r'[\x00-\x20]+', ' ', str(text))).strip()[:200], int(time.monotonic() * 1000)
+        with self.lock:
+            last = self.rows[-1] if self.rows else None
+            if text and not (last and last[1] == self.boot and last[3] == text and now - last[2] < 10000):
+                self.rows.append([last[0] + 1 if last else 1, self.boot, now, text])
+
+    def since(self, n, most=25):
+        """Lo que sigue después del renglón [n]: [[número, hace cuántos ms o null si fue en otra encendida, qué pasó]]."""
+        now = int(time.monotonic() * 1000)
+        with self.lock:
+            return [[i, max(0, now - at) if boot == self.boot else None, text] for i, boot, at, text in self.rows if i > n][:most]
+
+    def save(self):
+        with self.lock:
+            rows = list(self.rows)
+        if rows and rows[-1][0] != self.saved:
+            temp = self.file + '.tmp'
+            try:
+                with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+                    json.dump(rows, f, ensure_ascii=False)
+                os.replace(temp, self.file)
+                self.saved = rows[-1][0]
+            except OSError:
+                pass        # memoria llena o dañada: la bitácora no vale un corte
+
+
+async def pulse(diary):
+    """Le dice a systemd que TQ Link sigue vivo. Un programa pasmado no se cae solo: sin esto en un minuto, lo vuelve a abrir."""
+    loop, turn, path = asyncio.get_running_loop(), 0, os.environ.get('NOTIFY_SOCKET', '')
+    watched = path and os.environ.get('WATCHDOG_USEC') and os.environ.get('WATCHDOG_PID', str(os.getpid())) == str(os.getpid())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.setblocking(False)
+        while True:
+            if watched:
+                try:
+                    s.sendto(b'WATCHDOG=1', '\0' + path[1:] if path[0] == '@' else path)
+                except OSError:
+                    pass
+            if turn % 3 == 0:       # la tarjeta de memoria puede tardar: aparte
+                await loop.run_in_executor(None, diary.save)
+            turn += 1
+            await asyncio.sleep(5)
 
 
 # ---------- Paquetes ----------
@@ -373,6 +452,7 @@ class Phone:
         self.waiting = {}   # lo que se pidió desde Kick Feed y espera respuesta: número → futuro
         self.goal = self.tunnel = None
         self.next = self.status = self.cameras = float('-inf')
+        self.told = 0        # hasta qué renglón de la bitácora sabe
         self.controls = False   # ya mandó su lista de cámaras: es una app que maneja varias
         self.wants = False   # tiene una cámara DJI prendida y necesita saber si llega su video
 
@@ -432,6 +512,9 @@ class Phone:
         m = self.server.about_cameras()
         if m:
             self.cameras = time.monotonic()
+            news = self.server.diary.since(self.told) if self.server.diary else []
+            if news:
+                m, self.told = {**m, 'sucesos': news}, news[-1][0]
             self.ask('cameras', m)
 
     def answer(self, message, path):
@@ -456,7 +539,7 @@ class Phone:
             if isinstance(port, int) and 0 < port < 65536 and path.dest() == self.goal:
                 self.tunnel = port
                 path.aim(self.own, (self.peer, port))
-                log('%s ya suma sus datos móviles' % self.name)
+                log('%s ya suma sus datos móviles' % self.name, 'Un teléfono ya suma sus datos móviles')
 
 
 class Server:
@@ -467,6 +550,7 @@ class Server:
         self.off = set()   # los que apagaste desde Kick Feed. Al reiniciar la Box vuelven a sumar todos
         self.eyes = float('-inf')   # hasta cuándo está abierto el panel de Kick Feed
         self.cameras = None   # lo que se le cuenta a la app para prender las DJI (ver Cameras)
+        self.diary = None     # lo que ha pasado (ver Diary)
         self.video = None     # el proceso que recibe las cámaras (ver Video)
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
@@ -516,7 +600,7 @@ class Server:
                     if phone.id in self.paths:
                         self.paths[phone.id].drop()
                     self.gone[phone.id] = time.monotonic()
-                log('%s se desconectó' % phone.name)
+                log('%s se desconectó' % phone.name, 'Un teléfono se desconectó')
 
     async def enter(self, ws, writer):
         await ws.open()
@@ -546,7 +630,7 @@ class Server:
             raise ValueError('clave incorrecta')
         if pending:
             self.book.add(id, name, key)
-            log('%s vinculado en AUTO' % name)
+            log('%s vinculado en AUTO' % name, 'Un teléfono nuevo se vinculó')
         control = Envelope(key, challenge, nonce)
         own, peer = writer.get_extra_info('sockname')[0], writer.get_extra_info('peername')[0]
         phone = Phone(self, ws, own, peer, id, name, control, i.get('tqSolo') is True)
@@ -567,7 +651,8 @@ class Server:
             old.ws.writer.close()
         phone.send({'identified': {'result': {'ok': {}}}})
         log('%s conectado %s' % (name, 'para manejar las cámaras' if phone.solo else 'como ' + self.paths[id].tun.dev if id in self.paths
-                                 else 'sin sumar: lo apagaste desde Kick Feed'))
+                                 else 'sin sumar: lo apagaste desde Kick Feed'),
+            'Un teléfono se conectó' + (' para manejar las cámaras' if phone.solo else ''))
         return phone
 
     def plug(self, id, name):
@@ -581,7 +666,7 @@ class Server:
         try:
             path = Path(self.make(free[0], name))
         except (OSError, RuntimeError) as e:
-            log('No se pudo crear la red de %s: %s' % (name, e))
+            log('No se pudo crear la red de %s: %s' % (name, e), 'No se pudo crear la red de un teléfono: %s' % type(e).__name__)
             raise ValueError('sin red')
         path.slot = free[0]
         self.paths[id] = path
@@ -624,7 +709,7 @@ class Server:
                 if phone:
                     phone.stop()
                 self.unplug(id)
-            log('Kick Feed %s %s' % ('prendió' if on else 'apagó', name))
+            log('Kick Feed %s %s' % ('prendió' if on else 'apagó', name), 'Kick Feed %s un teléfono' % ('prendió' if on else 'apagó'))
             return True, '%s ya puede sumar' % name if on else '%s ya no suma' % name
         if c == 'olv':
             self.unplug(id)
@@ -634,7 +719,7 @@ class Server:
                 d.pop(id, None)
             if phone:
                 phone.ws.writer.close()
-            log('Kick Feed olvidó %s' % name)
+            log('Kick Feed olvidó %s' % name, 'Kick Feed olvidó un teléfono')
             return True, 'Tu BELABOX olvidó %s' % name
         if c == 'cam' and isinstance(on, bool):
             if not phone:
@@ -662,7 +747,7 @@ class Server:
             try:
                 phone.update(self.paths.get(id))
             except Exception as e:      # lo de un teléfono no detiene a los demás: ese se conecta de nuevo
-                log('%s: %s: %s' % (phone.name, type(e).__name__, e))
+                log('%s: %s: %s' % (phone.name, type(e).__name__, e), 'Teléfono: %s' % type(e).__name__)
                 phone.ws.writer.close()
             if id in self.seen:
                 self.seen[id]['info'] = phone.info
@@ -1770,7 +1855,10 @@ class Eye:
         self.latest = None
         self.row, self.over, self.slack, self.rest = collections.deque(maxlen=14), collections.deque(maxlen=150), 0, 0
         self.last = self.late = self.decoded = 0
+        self.config, self.top, self.floor = None, 0, float('-inf')      # con qué se abrió, lo último que se le pidió y desde dónde vale
         self.pending, self.since, self.born = 0, 0, 0
+        self.blind = self.asked = False         # recién reabierto: espera un cuadro completo; ya se pidió reabrirlo
+        self.mended = collections.deque(maxlen=4)
         self.came = collections.deque(maxlen=200)
 
     def plan(self, late, most):
@@ -1801,6 +1889,7 @@ class Mixer:
     GLIDE, FADE = 0.24, 0.15
     PATIENCE = 185, 350         # lo más que se espera por un WiFi disparejo, en milisegundos: a la grande y a la chica
     STEP = 1000 / 30
+    TRIES = 7                   # cuántas veces se mide cada manera de achicar
 
     def __init__(self, sock):
         self.sock, self.lock, self.turn = sock, threading.Lock(), threading.Condition()
@@ -1888,22 +1977,35 @@ class Mixer:
         return Line(self.gst, 'appsrc name=entra is-live=true format=time block=true max-bytes=8388608 ! h264parse ! %s ! appsink name=sale sync=false async=false max-buffers=2 drop=true enable-last-sample=false' % deco,
                     'video/x-h264,stream-format=avc,alignment=au')
 
-    def reset(self, eye, gen=0, line=None):
+    def clear(self, eye, gen=0):
+        """Lo pendiente ya no vale: la cámara se fue, o volvió con otra conexión. Su decodificador se queda abierto, porque cerrarlo y
+        abrirlo a medio directo tarda y es lo más delicado del chip. Lo que todavía traiga adentro se reconoce por su hora y se tira."""
         with self.turn:
-            old = eye.line
-            eye.line, eye.gen, eye.ready, eye.born = line, gen, 0, ms()
+            eye.gen, eye.ready, eye.born = gen, 0, ms()
+            eye.floor = eye.last = max(eye.last, eye.top)
             eye.latest, eye.slack, eye.rest = None, 0, 0
             eye.row.clear()
             eye.over.clear()
-            eye.pending = eye.since = eye.late = eye.last = eye.decoded = 0
+            eye.pending = eye.since = eye.late = eye.decoded = 0
+            eye.blind = eye.asked = False
             eye.came.clear()
             if eye.i == self.inset:
                 self.stamp = None
             self.turn.notify_all()
+
+    def reset(self, eye, gen=0, line=None, config=None):
+        self.clear(eye, gen)
+        with self.turn:
+            old, eye.line, eye.config = eye.line, line, config
+            eye.last, eye.top, eye.floor = 0, 0, float('-inf')
         if old:
             old.close()
 
-    def open(self, eye, gen, config):
+    def open(self, eye, gen, config, fresh=False):
+        if eye.line and eye.config == config and not fresh:
+            self.clear(eye, gen)        # la misma cámara, igual que antes: sigue desde su próximo cuadro completo
+            self.note('entrada %d, sigue con el mismo decodificador' % eye.i)
+            return
         # Un salto o reconexión invalida también lo pendiente a la misma resolución.
         try:
             w, h = picture(config)
@@ -1914,17 +2016,34 @@ class Mixer:
         # Si no la admite o es video vertical, convert() lo adapta al lienzo.
         line = self.decoder(self.size, self.kind) if self.chip and same else self.decoder()
         line.caps('video/x-h264,stream-format=avc,alignment=au,codec_data=(buffer)' + config.hex())
-        self.reset(eye, gen, line)
+        self.reset(eye, gen, line, config)
         threading.Thread(target=self.guard, args=(self.watch, eye, line), daemon=True).start()
-        print('Cámara %d: %dx%d para %s de %dx%d' % (eye.i, w, h, self.kind, *self.size), file=sys.stderr, flush=True)
+        self.note('entrada %d, %dx%d para %s de %dx%d' % (eye.i, w, h, self.kind, *self.size))
+
+    def mend(self, eye, why):
+        """Si falla el decodificador de la chica se cambia solo el suyo, y la grande ni se entera. Si es el de la grande, o si vuelve a
+        fallar, mejor avisar: sigue la cámara directa y se empieza de nuevo."""
+        while eye.mended and ms() - eye.mended[0] > 60000:
+            eye.mended.popleft()
+        with self.turn:
+            if eye.i == self.main or not eye.config or len(eye.mended) >= 2:
+                raise RuntimeError(why)
+        eye.mended.append(ms())
+        self.note('entrada %d, %s: se cambia su decodificador' % (eye.i, why))
+        self.open(eye, eye.gen, eye.config, True)
+        eye.blind = True
 
     def feed(self, eye, at, body, old=False):
+        if eye.blind and body[0] >> 4 != 1:
+            return
+        eye.blind = False
         at = max(at - self.base, 0)
         shift = (int.from_bytes(body[2:5], 'big') ^ 0x800000) - 0x800000
         with self.turn:
             now = ms() - self.base
             eye.last = max(at, eye.last + 1)
             pts = max(eye.last + shift, 0)
+            eye.top = max(eye.top, pts)
             if not old:
                 eye.late = max(eye.late, now - at)
                 eye.came.append((pts, now))
@@ -1940,11 +2059,16 @@ class Mixer:
             with self.turn:
                 eye.queued -= len(body)
             if kind == b'X':
-                self.reset(eye)
+                self.clear(eye)
             elif kind == b'C':
                 self.open(eye, int(at), body)
+            elif kind == b'R':
+                self.mend(eye, body.decode(errors='replace'))
             elif eye.line:
-                self.feed(eye, at, body, kind == b'G')
+                try:
+                    self.feed(eye, at, body, kind == b'G')
+                except RuntimeError as e:
+                    self.mend(eye, str(e))
 
     def watch(self, eye, line):
         try:
@@ -1961,6 +2085,9 @@ class Mixer:
             with self.turn:
                 if eye.line is not line:
                     return
+                if shot and shot.at <= eye.floor:
+                    del shot            # de antes de que se fuera
+                    continue
                 if shot:
                     eye.latest, eye.pending = shot, 0
                     eye.decoded += 1
@@ -1983,16 +2110,16 @@ class Mixer:
                     del shot
                     continue
             began = time.perf_counter()
-            made = self.plate(eye, shot) if shape == 'grande' else self.shrink(eye, shot, shape, kit)
+            made = self.plate(eye, shot, kit) if shape == 'grande' else self.shrink(eye, shot, shape, kit)
             spent = time.perf_counter() - began
             with self.turn:
                 if eye.line is not line:
                     return
-                if self.wants(eye) != shape:
-                    # Se intercambiaron mientras se convertía. La fila ya corresponde a la otra toma.
+                if self.wants(eye) != shape or shot.at <= eye.floor:
+                    # Se intercambiaron, o se reconectó, mientras se convertía. La fila ya corresponde a la otra toma.
                     del shot, made
                     continue
-                now = ms() - self.base
+                now, made.gen = ms() - self.base, eye.gen
                 made.at = min(shot.at, now + 100)       # con un reloj raro tampoco se queda esperando
                 self.spent['copia' if shape == 'grande' else 'achica'].append(spent)
                 if shape != 'grande':
@@ -2065,10 +2192,38 @@ class Mixer:
             tool = self.gst.v.gst_video_converter_new(image.raw, target.raw, self.gst.g.gst_structure_from_string(conf.encode(), None))
             if not tool:
                 raise RuntimeError('no se pudo convertir la imagen')
-            if len(mine) > 5:
+            if len(mine) > 7:
                 self.gst.v.gst_video_converter_free(mine.pop(next(iter(mine))))
         mine[key] = tool
         self.gst.v.gst_video_converter_frame(tool, image.raw, target.raw)
+
+    def bring(self, kit, source, target, crop=False):
+        """Achica (o agranda) un cuadro del chip. El chip los deja en memoria sin caché: copiarla de corrido es rápido, pero leerla
+        salteado, como hace falta para achicar, le cuesta al procesador muchas veces más. Aquí se mide de las dos maneras, derecho
+        y sobre una copia propia, y se queda la que tarde menos en esta placa."""
+        key = source.kind, source.w, source.h, target.kind, target.w, target.h, crop
+        way = kit.get('way')
+        if not way or way['key'] != key:
+            way = kit['way'] = {'key': key, 'took': ([], []), 'best': None}
+        use = way['best'] if way['best'] is not None else len(way['took'][0]) > len(way['took'][1])
+        began = time.perf_counter()
+        if use:
+            if 'copy' not in way:
+                copy = Image(self.gst, source.kind, source.w, source.h)
+                way['room'] = bytearray(copy.size)
+                way['copy'] = copy.at(self.gst.c.addressof(self.gst.c.c_char.from_buffer(way['room'])))
+            self.convert(source, way['copy'])
+            self.convert(way['copy'], target, crop)
+        else:
+            self.convert(source, target, crop)
+        if way['best'] is None:
+            way['took'][use].append(time.perf_counter() - began)
+            if len(way['took'][1]) >= self.TRIES:
+                straight, copied = (1000 * sorted(x)[len(x) // 2] for x in way['took'])
+                way['best'] = copied < straight
+                self.note('de %dx%d a %dx%d, derecho %.1f ms, con copia %.1f ms' % (source.w, source.h, target.w, target.h, straight, copied))
+                if not way['best']:
+                    way.pop('copy', None), way.pop('room', None)
 
     def blend(self, below, above, x=0, y=0, clear=1.0):
         """Encima una sobre otra, respetando lo transparente. Por franjas, cada una en un núcleo."""
@@ -2078,7 +2233,7 @@ class Mixer:
         if not all([j.result() for j in jobs]):
             raise RuntimeError('no se pudo dibujar el recuadro')
 
-    def plate(self, eye, shot):
+    def plate(self, eye, shot, kit):
         """La grande, del tamaño de la salida y en memoria propia. El cuadro del chip se suelta enseguida."""
         try:
             image, room = self.spare.pop()
@@ -2088,7 +2243,10 @@ class Mixer:
             image.at(self.gst.c.addressof(self.gst.c.c_char.from_buffer(room)))
         source = shot.image()
         with self.gst.view(shot.buffer, source):
-            self.convert(source, image)
+            if source.kind in ('NV12', 'NV21', 'I420') and (source.w, source.h) != self.size:
+                self.bring(kit, source, image)
+            else:
+                self.convert(source, image)
         return Ready(0, 'grande', image, room, eye, self.spare)
 
     def shrink(self, eye, shot, shape, kit):
@@ -2114,7 +2272,7 @@ class Mixer:
         with g.view(shot.buffer, source):
             if kit['mid'] is not None:
                 try:
-                    self.convert(source, kit['mid'], crop=form != 'original')
+                    self.bring(kit, source, kit['mid'], crop=form != 'original')
                     self.convert(kit['mid'], small)
                 except RuntimeError:
                     # Otra versión de GStreamer puede admitir solo la conversión directa.
@@ -2264,11 +2422,19 @@ class Mixer:
             with self.turn:
                 self.turn.wait(0.05)
                 ready = [e.ready for e in self.eyes]
-                lines = [e.line for e in self.eyes if e.line]
-                stuck = [e.i for e in self.eyes if e.pending > 45 and ms() - e.since > 3000]
-            wrong = next(filter(None, (x.trouble() for x in (self.out, *lines))), None)
-            if stuck and not wrong:
-                wrong = 'decodificador detenido (' + ('principal' if self.main in stuck else 'secundaria') + ')'
+                eyes = [(e, e.line, e.pending > 45 and ms() - e.since) for e in self.eyes if e.line]
+            wrong = self.out.trouble()
+            for eye, line, stuck in eyes:
+                why = line.trouble() or stuck > 3000 and 'decodificador detenido (%s)' % ('principal' if eye.i == self.main else 'secundaria')
+                if not why or eye.line is not line:
+                    continue
+                if eye.i == self.main or stuck > 6000 or eye.inbox.full():
+                    wrong = wrong or why
+                elif not eye.asked:
+                    with self.turn:
+                        eye.asked, body = True, why.encode()[:200]
+                        eye.queued += len(body)
+                    eye.inbox.put((b'R', 0, body))
             passed = time.monotonic() - told
             if not wrong and passed < 1 and ready == before:
                 continue
@@ -2327,6 +2493,11 @@ class Mixer:
                 except queue.Full:
                     self.say(b'J', b'{"error":"cola del decodificador llena"}')
                     return
+
+    def note(self, text):
+        """Al registro de aquí y, por medio de Studio, a la bitácora."""
+        print(text, file=sys.stderr, flush=True)
+        self.say(b'J', json.dumps({'suceso': text}).encode())
 
     def guard(self, job, *args):
         try:
@@ -2671,6 +2842,8 @@ class Inset:
             if any(v >= 100 for _, v in late) else '')
 
     def news(self, m, now):
+        if 'suceso' in m:
+            return log('Mezclador: %s' % str(m['suceso'])[:160])
         self.state.update(m)
         if m.get('error'):
             return self.fail(m['error'])
@@ -3377,6 +3550,8 @@ class Studio:
 
 async def studio(port=Studio.PORT):
     """El proceso de video: recibe órdenes por su entrada y cuenta cómo va por su salida, un renglón JSON a la vez."""
+    # Lo que anota este proceso también llega a la bitácora, por donde cuenta cómo va.
+    log.heard = lambda text: print(json.dumps({'suceso': text}), flush=True)
     loop, s = asyncio.get_running_loop(), Studio()
     orders = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(orders), sys.stdin)
@@ -3447,7 +3622,7 @@ class Video:
             self.saved = {'token': ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(5)), 'lista': {}}
             self.save()
         self.state = self.input = None
-        self.broken, self.told = False, lambda: None
+        self.broken, self.told, self.heard = False, lambda: None, lambda text: None
         self.stale = False
 
     def save(self):
@@ -3567,9 +3742,14 @@ class Video:
                         continue
                     if not line:
                         break
-                    late, self.broken = False, False
+                    late = False
                     try:
-                        self.hear(json.loads(line))
+                        m = json.loads(line)
+                        if 'suceso' in m:
+                            self.heard(m['suceso'])
+                            continue
+                        self.broken = False
+                        self.hear(m)
                     except Exception as e:  # contarlo al teléfono o guardarlo puede fallar. El video no tiene la culpa
                         log('Video: %s: %s' % (type(e).__name__, e))
             except asyncio.TimeoutError:
@@ -3863,6 +4043,8 @@ def link(token, folder, send=post):
 async def main(a):
     server = Server(os.environ.get('STATE_DIRECTORY', DATA), a.auto * 60,
                     status=os.path.join(os.environ.get('RUNTIME_DIRECTORY', '/run/tq-link'), 'estado.json'))
+    server.diary = Diary(server.folder)
+    log.heard = server.diary.add
     stop = asyncio.Event()
     import signal
     for s in (signal.SIGTERM, signal.SIGINT):
@@ -3872,16 +4054,20 @@ async def main(a):
     clock = asyncio.ensure_future(server.clock())
     clock.add_done_callback(lambda _: stop.set())
     server.video = Video(server.folder)
-    server.video.told = server.tell_cameras
+    server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
     cameras = asyncio.ensure_future(watch(server, Cameras()))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))
     threading.Thread(target=orders.run, daemon=True).start()
+    alive = asyncio.ensure_future(pulse(server.diary))
     try:
         await stop.wait()
     finally:
+        server.diary.add(Diary.BYE)
+        server.diary.save()
+        alive.cancel()
         listener.close()
         server.close()
         if clock.done():
@@ -3900,6 +4086,7 @@ if __name__ == '__main__':
     p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
     p.add_argument('--version', action='version', version=VERSION)
     args = p.parse_args()
+    faulthandler.enable()       # si truena por dentro o systemd lo da por pasmado, que el registro diga dónde
     if args.orden == 'video':
         sys.exit(asyncio.run(studio()))
     if args.orden == 'recuadro':

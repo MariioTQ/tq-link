@@ -9,6 +9,8 @@ ExecStartPre=-+/sbin/modprobe tun
 ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link --auto 10
 Restart=always
 RestartSec=3
+# Si se queda pasmado un minuto entero, se vuelve a abrir solo.
+WatchdogSec=60
 # Un usuario propio con un solo permiso: crear redes y sus rutas.
 DynamicUser=yes
 StateDirectory=tq-link

@@ -111,6 +111,69 @@ class LimitedMixer(tq.Mixer):
         line.pull = read
         return line
 
+    def open(self, eye, gen, config, fresh=False):
+        super().open(eye, gen, config, fresh)
+        if os.environ.get('TQ_TEST_ATORA') and eye.i == 1 and not fresh:
+            pull, until = eye.line.pull, time.monotonic() + 2       # la chica deja de entregar cuadros a los dos segundos
+
+            def stop(timeout):
+                if time.monotonic() < until:
+                    return pull(timeout)
+                time.sleep(timeout)
+            eye.line.pull = stop
+
+
+async def stuck(cameras):
+    """El decodificador de la chica se atora: se cambia solo el suyo y la grande no se entera."""
+    parent, child = socket.socketpair()
+    proc = await asyncio.create_subprocess_exec(sys.executable, '-B', __file__, str(child.fileno()), pass_fds=(child.fileno(),),
+                                                env=dict(os.environ, TQ_PC='1', TQ_TEST_ATORA='1'), stderr=subprocess.PIPE)
+    child.close()
+    reader, writer = await asyncio.open_connection(sock=parent)
+
+    def send(kind, i, at, body):
+        writer.write(tq.PIECE.pack(kind, i, at, len(body)) + body)
+
+    async def feed():
+        send(b'J', 0, 0, json.dumps({'lienzo': [1280, 720], 'latencia': 65, 'modo': 'copia'}).encode())
+        for i, (config, _) in enumerate(cameras):
+            send(b'C', i, i + 1, config)
+        send(b'J', 0, 0, json.dumps({**tq.Inset.START, 'main': 0, 'inset': 1}).encode())
+        start = time.monotonic()
+        for n in range(300):
+            await asyncio.sleep(max(0, start + n / 30 - time.monotonic()))
+            for i, (_, frames) in enumerate(cameras):
+                send(b'V', i, 1000 * (start + n / 30), frames[n % len(frames)])
+            await writer.drain()
+
+    seen = []
+
+    async def receive():
+        while True:
+            kind, _, _, n = tq.PIECE.unpack(await reader.readexactly(tq.PIECE.size))
+            body = await reader.readexactly(n)
+            if kind == b'J':
+                info = json.loads(body)
+                assert 'error' not in info, info
+                if 'sale' in info:
+                    seen.append((info['listos'][1], info['pequena'], info['nuevos'], info['sale']))
+
+    hearing = asyncio.ensure_future(receive())
+    try:
+        await asyncio.wait({hearing, asyncio.ensure_future(feed())}, timeout=12, return_when=asyncio.FIRST_COMPLETED)
+        if hearing.done():
+            hearing.result()
+    finally:
+        hearing.cancel()
+        writer.close()
+        proc.terminate()
+        notes = (await proc.communicate())[1].decode()
+    still = [i for i, x in enumerate(seen) if x[1] == 0 and i > 1]
+    assert still and max(still) - min(still) < 5 and seen[-1][0] == 2 and seen[-1][1] >= 24, (seen, notes)
+    assert min(min(x[2:]) for x in seen[1:]) >= 24, (seen, notes)
+    assert notes.count(': se cambia su decodificador') == 1, notes
+    print('decodificador atorado OK, la chica volvió sola:', [x[1] for x in seen])
+
 
 async def trial(mode, cameras):
     # Par privado en lugar del socket de systemd. El proceso real no cambia sus permisos.
@@ -190,3 +253,4 @@ if __name__ == '__main__':
         signals = source('red', '1920x1080'), source('blue', '1280x720')
         for way in tq.Inset.WAYS:
             asyncio.run(trial(way, signals))
+        asyncio.run(stuck(signals))
