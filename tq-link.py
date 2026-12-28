@@ -12,6 +12,7 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import errno
 import faulthandler
 import fcntl
 import functools
@@ -37,7 +38,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.5'
+VERSION = '1.8.6'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -990,6 +991,119 @@ def places(root='/sys/class/net'):
     return found
 
 
+def attrs(data):
+    """Los campos de un mensaje del kernel: {tipo: contenido}."""
+    found, at = {}, 0
+    while at + 4 <= len(data):
+        size, kind = struct.unpack_from('=HH', data, at)
+        if size < 4:
+            break
+        found[kind & 0x3FFF] = data[at + 4:at + size]
+        at += size + 3 & ~3
+    return found
+
+
+class Radio:
+    """Las antenas WiFi de la Box, preguntándole directo al kernel (nl80211): en qué red está cada una y cuándo sale a buscar otras.
+    NetworkManager no siempre le contesta a este servicio: corre con un usuario sin nombre, y si la Box no trae cómo ponérselo
+    (libnss-systemd), D-Bus lo rechaza."""
+    INTERFACES, SEARCHES, FOUND, CUT, STOP = 5, 33, 34, 35, 114
+
+    def __init__(self, group=None):
+        self.turn, self.s = 0, socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)     # NETLINK_GENERIC
+        try:
+            self.s.settimeout(2)
+            self.s.bind((0, 0))
+            info = attrs(self.ask(16, 3, b'\x0c\0\x02\0nl80211\0')[0][4:])                # CTRL_CMD_GETFAMILY
+            self.family = struct.unpack('=H', info[1])[0]
+            if group:
+                groups = [attrs(g) for g in attrs(info[7]).values()]
+                number = next(g[2] for g in groups if g[1].rstrip(b'\0') == group)
+                self.s.setsockopt(270, 1, number[:4])           # SOL_NETLINK, NETLINK_ADD_MEMBERSHIP
+                self.s.settimeout(None)
+        except Exception:
+            self.s.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.s.close()
+
+    @staticmethod
+    def parts(data):
+        """(tipo, turno, si sigue otro, contenido) de cada mensaje que viene junto."""
+        at = 0
+        while at + 16 <= len(data):
+            size, kind, flags, turn = struct.unpack_from('=IHHI', data, at)
+            if size < 16:
+                break
+            yield kind, turn, flags & 2, data[at + 16:at + size]
+            at += size + 3 & ~3
+
+    def ask(self, family, order, body=b'', flags=1):
+        self.turn += 1
+        self.s.send(struct.pack('=IHHIIBBH', 20 + len(body), family, flags, self.turn, 0, order, 1, 0) + body)
+        found = []
+        while True:
+            for kind, turn, more, data in self.parts(self.s.recv(65536)):
+                if turn != self.turn:
+                    continue
+                if kind == 2:                       # NLMSG_ERROR: cero es que sí se pudo
+                    code = -struct.unpack_from('=i', data)[0]
+                    if code:
+                        raise OSError(code, os.strerror(code))
+                    return found
+                if kind == 3:                       # NLMSG_DONE
+                    return found
+                found.append(data)
+                if not more:
+                    return found
+
+    def nets(self):
+        """{antena: (nombre de la red, si la crea la Box)} de las que están en una."""
+        found = {}
+        for data in self.ask(self.family, self.INTERFACES, flags=0x301):
+            a = attrs(data[4:])
+            mode = struct.unpack('=I', a.get(5, bytes(4)))[0]
+            with contextlib.suppress(UnicodeDecodeError):
+                if a.get(4) and a.get(52) and mode in (2, 3):       # conectada a una red, o creando la suya
+                    found[a[4].rstrip(b'\0').decode()] = a[52].decode(), mode == 3
+        return found
+
+    def stop(self, index):
+        """Que deje la búsqueda y regrese a su red. No todas las antenas saben."""
+        self.ask(self.family, self.STOP, struct.pack('=HHI', 8, 3, index), flags=5)
+
+    def heard(self):
+        """(qué pasó, en qué antena), conforme pasa."""
+        while True:
+            for kind, _, _, data in self.parts(self.s.recv(65536)):
+                if kind == self.family and data[0] in (self.SEARCHES, self.FOUND, self.CUT):
+                    index = attrs(data[4:]).get(3)
+                    if index:
+                        yield data[0], struct.unpack('=I', index)[0]
+
+
+def nets():
+    try:
+        with Radio() as r:
+            return r.nets()
+    except (OSError, KeyError, IndexError, struct.error):
+        return {}
+
+
+def antenna(device):
+    """Cómo decir una antena en la bitácora. Las de USB llevan su dirección en el nombre: esa no se cuenta."""
+    return re.sub('(?i)^(wlx)[0-9a-f]{10}([0-9a-f]{2})$', r'\1…\2', device)
+
+
+def maker(device):
+    """El controlador de esa antena: de él depende cómo se porta."""
+    return os.path.basename(os.path.realpath('/sys/class/net/%s/device/driver' % device)).replace('driver', '') or None
+
+
 def band(device):
     """En qué banda está ese WiFi: 2.4 o 5 (GHz). None si el sistema no lo dice."""
     try:
@@ -1046,11 +1160,17 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}):
-        self.places, self.here, self.tries = places, {}, 0
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}, nets=lambda: {}):
+        self.places, self.here, self.tries, self.read_nets = places, {}, 0, nets
         self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
-        self.radios, self.woken, self.asked = [], set(), False
+        self.radios, self.woken, self.asked, self.met = [], set(), False, set()
+
+    def meet(self, device):
+        """La primera vez que se ve, qué antena es."""
+        if device not in self.met:
+            self.met.add(device)
+            log('WiFi %s: antena %s, %s GHz' % (antenna(device), maker(device) or 'sin identificar', self.band(device) or '?'))
 
     def look(self, device):
         """Cómo está ese WiFi. Si pediste que no ahorre energía, se le quita: el sistema se lo vuelve a poner cada que se reconecta."""
@@ -1079,6 +1199,17 @@ class Cameras:
             return []
 
     def wifis(self):
+        found, seen = [], self.read_nets()
+        for dev, ip in sorted(self.places().items()):
+            if dev in seen:
+                ssid, own = seen[dev]
+                self.meet(dev)
+                found.append({'ssid': ssid, 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev)})
+        # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato. Con dos antenas en la misma red, la que no se duerme.
+        return sorted(found, key=lambda n: (not n['propio'], n.get('ahorro') is True))[:4] or self.ask()
+
+    def ask(self):
+        """Lo mismo, preguntándole a NetworkManager: para antenas con un controlador viejo, que no contestan al kernel."""
         found = []
         for line in self.nmcli('-t', '-e', 'no', '-f', 'DEVICE,TYPE,STATE,CON-UUID', 'device'):
             dev, type, state, uuid = (line.split(':') + [''] * 4)[:4]
@@ -1090,7 +1221,6 @@ class Cameras:
             if info and info[0] and ip:
                 own = len(info) > 1 and info[1] == 'ap'
                 found.append({'ssid': info[0], 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev)})
-        # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato.
         return sorted(found, key=lambda n: not n['propio'])[:4]
 
     def video(self, now):
@@ -1711,6 +1841,176 @@ class Incoming(asyncio.Protocol):
             self.studio.publish(self, key)
         elif name in ('deleteStream', 'FCUnpublish', 'closeStream'):
             self.studio.silent(self)
+
+
+class Searches:
+    """Mientras una antena sale a buscar otras redes deja de oír la suya, y el video de las cámaras se para segundos. El sistema lo hace solo
+    cada tantos minutos, y más seguido con poca señal. Aquí se anota cuándo pasa y, si lo pediste, se evita mientras hay cámaras por ahí.
+    Va en su propio hilo: si el kernel tarda en contestar, el video no espera."""
+    def __init__(self):
+        self.going, self.done = {}, collections.deque(maxlen=20)        # {antena: desde cuándo}, (antena, desde, hasta, si se evitó)
+        self.busy = lambda: ()          # las direcciones de la Box por las que entra video ahora mismo
+        self.avoid = self.ready = False     # si pediste evitarlo, y si de verdad está escuchando
+        self.total = 0                  # cuántas hubo con cámaras en esa antena
+        self.stubborn = set()           # las antenas que no saben dejarlo
+        self.told, self.next = set(), float('-inf')
+        self.fresh = collections.deque(maxlen=50)
+
+    def listen(self):
+        """Si no se puede, simplemente no se anota."""
+        while True:
+            try:
+                with Radio(b'scan') as events, Radio() as orders:
+                    self.ready = True
+                    for what, index in events.heard():
+                        self.hear(what, index, orders)
+            except (OSError, LookupError, StopIteration, struct.error):
+                self.ready = False
+                time.sleep(60)
+
+    @staticmethod
+    def name(index):
+        with contextlib.suppress(OSError):
+            return socket.if_indextoname(index)
+
+    @staticmethod
+    def linked(device):
+        """Sigue conectada a su red. Si la perdió tiene que buscarla: eso nunca se evita."""
+        try:
+            with open('/sys/class/net/%s/carrier' % device) as f:
+                return f.read().strip() == '1'
+        except OSError:
+            return False
+
+    def feeds(self, device, here):
+        """¿Entra video por esa antena? Con dos en la misma red puede entrar por cualquiera."""
+        net = here.get(device, '').rpartition('.')[0]
+        return bool(net and any(ip.rpartition('.')[0] == net for ip in self.busy()))
+
+    def hear(self, what, index, orders):
+        now, device = ms(), self.name(index)
+        if not device:
+            return
+        if what != Radio.SEARCHES:
+            began, spared = self.going.pop(device, (None, False))
+            if began is not None:
+                self.done.append((device, began, now, spared and what == Radio.CUT))
+                self.fresh.append(self.done[-1])
+            return
+        if not self.linked(device) or not self.feeds(device, places()):
+            return
+        self.total += 1
+        self.going[device] = now, False
+        if self.avoid and device not in self.stubborn:
+            try:
+                orders.stop(index)
+                self.going[device] = now, True
+            except OSError as e:
+                if e.errno == errno.EOPNOTSUPP:
+                    self.stubborn.add(device)
+
+    def during(self, begin, end):
+        """Las que coinciden con ese rato: [(antena, cuánto duró)]."""
+        spans = [(d, a, b) for d, a, b, _ in list(self.done)] + [(d, a, end) for d, (a, _) in list(self.going.items())]
+        return [(antenna(d), b - a) for d, a, b in spans if a <= end and b >= begin - 300]
+
+    def news(self, now):
+        """Lo que hay que anotar ahora: la primera en cuanto pasa, y de ahí un resumen cada cinco minutos."""
+        lines = ['%s no sabe dejar de buscar otras redes' % antenna(d) for d in sorted(self.stubborn - self.told)]
+        self.told |= self.stubborn
+        if self.fresh and now >= self.next:
+            groups = {}
+            while self.fresh:
+                device, began, end, spared = self.fresh.popleft()
+                groups.setdefault((device, spared), []).append(end - began)
+            for (device, spared), spans in sorted(groups.items()):
+                often = '' if len(spans) == 1 else ' (%d veces)' % len(spans)
+                lines.append(antenna(device) + (' iba a buscar otras redes y se evitó' if spared else
+                                              ' salió a buscar otras redes %.1f s' % (max(spans) / 1000)) + often)
+            self.next = now + 300000
+        return lines
+
+
+class Stops:
+    """Cada vez que deja de llegar video: a cuáles cámaras, cuánto y si en ese momento la Box andaba buscando redes. Con eso se sabe si
+    falló una cámara, el hotspot o la antena de la Box."""
+    LEAST, REST, EVERY = 1000, 2500, 15000
+
+    def __init__(self, searches):
+        self.searches, self.spans, self.next = searches, [], float('-inf')
+
+    def add(self, name, begin, end):
+        if end - begin >= self.LEAST:
+            self.spans.append((begin, end, name))
+            del self.spans[:-40]
+
+    def look(self, now, others):
+        """Lo que hay que anotar ahora, o None. [others]: cuántas cámaras están mandando."""
+        if self.spans and now >= self.next and now - self.spans[-1][1] >= self.REST:
+            groups = []
+            for begin, end, name in sorted(self.spans):
+                if groups and begin <= groups[-1][1]:
+                    groups[-1][1] = max(groups[-1][1], end)
+                else:
+                    groups.append([begin, end, {}])
+                names = groups[-1][2]
+                names[name] = max(names.get(name, 0), end - begin)
+            self.spans, self.next = [], now + self.EVERY
+            begin, end, names = max(groups, key=lambda g: (len(g[2]), g[1] - g[0]))
+            text = '%s de llegar video de %s' % ('Dejó a la vez' if len(names) > 1 else 'Dejó',
+                                                 ' y '.join('%s %.1f s' % (n, much / 1000) for n, much in sorted(names.items())))
+            if len(names) == 1 and others > 1:
+                text += ', las demás siguieron'
+            if len(groups) > 1:
+                text += ' (y otra%s)' % (' vez' if len(groups) == 2 else 's %d veces' % (len(groups) - 1))
+            found = self.searches.during(begin, end)
+            if found:
+                text += '. En ese momento buscaba otras redes: ' + ' y '.join('%s (%.1f s)' % (d, much / 1000) for d, much in found)
+            elif self.searches.ready:
+                text += '. La Belabox no estaba buscando redes'
+            return text
+
+
+class Clock:
+    """La hora del video que se le manda a BELABOX sigue de corrido aunque se corte la señal o se vuelva a abrir este programa.
+    Si regresara a cero, su lector acomoda la imagen y la voz cada una por su lado, y la voz queda corrida en cada corte."""
+    LONG, EVERY = 600000, 60000     # después de tanto rato sin señal ya es otro directo, y cada cuánto se apunta que sigue
+
+    def __init__(self):
+        folder = os.environ.get('STATE_DIRECTORY')
+        self.path, self.boot, self.last = folder and os.path.join(folder, 'reloj'), this_boot(), None
+        self.saved, self.writer = (None, float('-inf')), None
+        try:
+            with open(self.path or '', encoding='ascii') as f:
+                boot, *last = f.read(100).split()
+            if boot == self.boot and len(last) == 2:
+                self.last = tuple(map(float, last))
+        except (OSError, ValueError):
+            pass
+
+    def resume(self, now):
+        last = self.last
+        if not last or not last[0] <= last[1] <= now < last[1] + self.LONG:
+            last = (now, now)
+        self.keep(last[0], now)
+        return last[0]
+
+    def keep(self, epoch, now):
+        self.last = epoch, now
+        if self.path and (epoch != self.saved[0] or now - self.saved[1] >= self.EVERY) and not (self.writer and self.writer.is_alive()):
+            self.saved = self.last
+            # La tarjeta de memoria puede tardar: aparte, para que el video no la espere.
+            self.writer = threading.Thread(target=self.save, args=('%s %r %r' % (self.boot, epoch, now),), daemon=True)
+            with contextlib.suppress(RuntimeError):
+                self.writer.start()
+
+    def save(self, text):
+        try:
+            with open(self.path + '.tmp', 'w', encoding='ascii') as f:
+                f.write(text)
+            os.replace(self.path + '.tmp', self.path)
+        except OSError:
+            pass                    # sin esto todo sigue, solo que un reinicio vuelve a empezar en cero
 
 
 class Outgoing(asyncio.Protocol):
@@ -3981,12 +4281,21 @@ class Studio:
         # Lo de la salida, por si llega una orden antes de que BELABOX la acepte por primera vez.
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
+        self.clock = Clock()
         self.real = self.spoke = float('-inf')
         self.hidden = self.leaving = None         # la tapa, mientras el directo está tapado, y cuándo pediste quitarla
         self.clean, self.sure = float('-inf'), None      # nada grabado antes de esa hora se enseña, y desde cuándo el mezclador ya va limpio
         self.inset = Inset(self)
+        self.searches = Searches()
+        self.searches.busy = self.busy
+        self.stops = Stops(self.searches)
 
     # --- Entradas ---
+
+    def busy(self):
+        """Las direcciones de la Box por las que está entrando video."""
+        now = ms()
+        return {link.transport.get_extra_info('sockname')[0] for link in list(self.links) if link.camera and now - link.heard < 3000}
 
     def known(self, key):
         return bool(self.token and key not in self.off and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key)
@@ -4065,6 +4374,8 @@ class Studio:
         timed = len(body) > 5 and body[0] & 0x8F == 7 and body[1] == 1 if kind == 9 else len(body) > 2 and body[0] >> 4 == 10 and body[1] != 0
         if timed:
             if kind == 9:
+                if math.isfinite(camera.received):
+                    self.stops.add(camera.key.split('-', 1)[-1], camera.received, now)
                 camera.received = now
                 camera.arrivals.advance(now)
                 if body[0] >> 4 == 1:
@@ -4462,17 +4773,18 @@ class Studio:
             return out.close()
         if camera.key == self.chosen:
             self.picked = False
-        self.epoch, self.shown, self.heard = now, 0.0, 0.0
+        self.epoch = now if self.inset.virtual else self.clock.resume(now)
+        self.shown = self.heard = here = now - self.epoch
         if self.hidden:
             self.hidden = Cover(camera.height)
         first = self.hidden or camera
         self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, first.still, now, now
         self.header, self.voiced, self.wrong = first.avc, None, None
-        self.metadata(first, 0)
-        out.send(9, 0, first.avc)
+        self.metadata(first, here)
+        out.send(9, here, first.avc)
         talker = self.talks(now)
         self.tone(talker.aac if talker else QUIET)
-        out.send(9, 0, first.still)
+        out.send(9, here, first.still)
         log(('Preparando salida directa: %s' if self.inset.virtual else 'BELABOX ya recibe el video: %s') % camera.key.split('-', 1)[-1])
 
     def lost(self, out):
@@ -4519,6 +4831,8 @@ class Studio:
             return False
         elif self.hidden:
             self.blacken(now)
+        if not self.inset.virtual:
+            self.clock.keep(self.epoch, now)
         here = now - self.epoch
         if self.frozen and not self.hidden and quiet_for > self.FREEZE and here - self.shown > 200 and not self.inset.live:
             self.cut = True
@@ -4569,6 +4883,12 @@ class Studio:
 
     # --- Con el programa principal ---
 
+    def notes(self, now):
+        """Cada vez que falla el WiFi, lo que haga falta para saber por qué."""
+        text = self.stops.look(now, sum(1 for c in self.cameras.values() if c.link))
+        for line in ([text] if text else []) + self.searches.news(now):
+            log(line)
+
     def order(self, m):
         if 'token' in m:
             self.token = m['token']
@@ -4608,6 +4928,8 @@ class Studio:
             self.voice = m['voz']
         if 'solo' in m:
             self.only = bool(m['solo'])
+        if 'despierto' in m:
+            self.searches.avoid = bool(m['despierto'])
         if 'tapado' in m:
             self.hide(bool(m['tapado']))
         if 'recuadro' in m:
@@ -4657,6 +4979,7 @@ class Studio:
         return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
+                'busquedas': self.searches.total,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason,
@@ -4687,6 +5010,7 @@ async def studio(port=Studio.PORT):
         alarm(s.flow())
     s.alarm = alarm
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
+    threading.Thread(target=s.searches.listen, daemon=True).start()
     for height in (1080, 720):
         loop.run_in_executor(None, Cover, height)       # que ya esté hecha cuando la pidas
 
@@ -4698,6 +5022,7 @@ async def studio(port=Studio.PORT):
                     await s.open()
                 if s.inset.tick(ms()):
                     asyncio.ensure_future(s.inset.open())
+                s.notes(ms())
                 now = (s.showing(ms()), s.inset.live and s.inset.painted(), s.covered(), s.leaving)
                 if ms() - said > 1000 or now != seen:
                     said, seen = ms(), now
@@ -4765,7 +5090,7 @@ class Video:
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
                 'autos': [k for k, c in cards.items() if c.get('a')],
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
-                'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True),
+                'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
                 # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
                 'tapado': self.saved.get('tapado') == self.boot,
                 'recuadro': {**Inset.START, **self.saved.get('recuadro', {})}}
@@ -5485,7 +5810,7 @@ async def main(a):
     server.video = Video(server.folder)
     server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
-    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places)))
+    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places, nets=nets)))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))

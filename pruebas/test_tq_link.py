@@ -449,6 +449,142 @@ class Cams(unittest.TestCase):
         tq.fcntl.ioctl = real
         tq.power('no-existe', False)
 
+    def test_asks_the_kernel_before_networkmanager(self):
+        here = {'wlan0': '192.168.43.7', 'wlan1': '192.168.43.9', 'wlan2': '10.42.0.1', 'wlan3': '10.0.0.5'}
+        nets = {'wlan0': ('POCO ñ', False), 'wlan1': ('POCO ñ', False), 'wlan2': ('BELABOX', True), 'wlan9': ('sin dirección', False)}
+        saves, diary = {'wlan0': True, 'wlan1': False, 'wlan2': True}, []
+        tq.log.heard = diary.append
+        self.addCleanup(setattr, tq.log, 'heard', None)
+        cams = tq.Cameras(self.cards, band=lambda dev: 5, air=lambda dev: {'ahorro': saves[dev]}, places=lambda: here, nets=lambda: nets)
+        found = cams.read(0, False)
+        # Primero la que crea la Box. Con dos antenas en la misma red, la que no se duerme.
+        self.assertEqual([(n['ssid'], n['ip'], n['propio']) for n in found['redes']],
+                         [('BELABOX', '10.42.0.1', True), ('POCO ñ', '192.168.43.9', False), ('POCO ñ', '192.168.43.7', False)])
+        self.assertFalse(self.asked)                    # a NetworkManager ni se le pregunta
+        self.assertEqual(len(diary), 3)
+        cams.read(20, False)
+        self.assertEqual(len(diary), 3)                 # qué antena es se anota una vez
+        nets.clear()                                    # un controlador que no le contesta al kernel
+        self.assertEqual([n['ip'] for n in cams.read(40, False)['redes']], ['10.42.0.1', '192.168.1.114'])
+        self.assertEqual((tq.antenna('wlan0'), tq.antenna('wlx00c0cab1c2d3')), ('wlan0', 'wlx…d3'))
+        self.assertIsNone(tq.maker('no-existe'))
+        self.assertIsInstance(tq.nets(), dict)
+
+    def test_talks_to_the_kernel(self):
+        def field(kind, data):
+            return struct.pack('=HH', 4 + len(data), kind) + data + bytes(-len(data) % 4)
+
+        def message(kind, turn, body, flags=0):
+            return struct.pack('=IHHII', 16 + len(body), kind, flags, turn, 0) + body + bytes(-len(body) % 4)
+        head = b'\1\1\0\0'
+        group = field(1, field(1, b'config\0') + field(2, struct.pack('=I', 6))) + field(2, field(1, b'scan\0') + field(2, struct.pack('=I', 7)))
+        test, sent = self, []
+
+        class Fake:
+            answers, options = [], []
+
+            def __init__(self, *kind):
+                test.assertEqual(kind, (tq.socket.AF_NETLINK, tq.socket.SOCK_RAW, 16))
+
+            def send(self, data):
+                sent.append(data)
+                turn = struct.unpack_from('=I', data, 8)[0]
+                if data[16] == 3:
+                    self.answers = [message(28, turn, head + field(1, struct.pack('=H', 28)) + field(7, group))]
+                elif data[16] == 5:
+                    one = lambda n, name, mode, *ssid: message(28, turn, head + field(3, struct.pack('=I', n)) + field(4, name + b'\0')
+                                                               + field(5, struct.pack('=I', mode)) + b''.join(field(52, s) for s in ssid), 2)
+                    self.answers = [one(2, b'wlan0', 2, 'Casa ñ'.encode()) + one(3, b'wlan1', 2) + one(4, b'ap0', 3, b'BELABOX'),
+                                    one(5, b'wlan2', 2, b'\xff\xfe') + one(6, b'mon0', 6, b'x') + message(3, turn, bytes(4), 2)]
+                else:
+                    self.answers = [message(28, turn + 50, head), message(2, turn, struct.pack('=i', -95 if data[-4:] == b'\3\0\0\0' else 0) + data[:16])]
+
+            def recv(self, size):
+                return self.answers.pop(0)
+
+            def setsockopt(self, *a):
+                self.options.append(a)
+            bind = settimeout = close = lambda self, *a: None
+        with unittest.mock.patch.object(tq.socket, 'socket', Fake):
+            with tq.Radio(b'scan') as r:
+                self.assertEqual(r.family, 28)
+                self.assertEqual(Fake.options, [(270, 1, struct.pack('=I', 7))])
+                self.assertEqual(r.nets(), {'wlan0': ('Casa ñ', False), 'ap0': ('BELABOX', True)})
+                r.stop(2)
+                self.assertEqual(sent[-1][4:8] + sent[-1][16:], struct.pack('=HHBBHHHI', 28, 5, 114, 1, 0, 8, 3, 2))
+                with self.assertRaises(OSError) as e:
+                    r.stop(3)
+                self.assertEqual(e.exception.errno, tq.errno.EOPNOTSUPP)
+                r.s.answers = [message(28, 0, b'\x21\1\0\0' + field(3, struct.pack('=I', 2))) + message(28, 0, b'\x07\1\0\0'), b'roto',
+                               message(28, 0, b'\x23\1\0\0' + field(3, struct.pack('=I', 2)))]
+                heard = r.heard()
+                self.assertEqual([next(heard), next(heard)], [(33, 2), (35, 2)])
+            with self.assertRaises(StopIteration):
+                tq.Radio(b'otra')
+
+    def test_watches_when_the_box_looks_for_other_networks(self):
+        s, orders, links, clock = tq.Searches(), [], {'wlan0', 'wlan1'}, [1000]
+        s.name = {2: 'wlan0', 3: 'wlan1', 4: 'wlan2'}.get
+        s.linked = links.__contains__
+        s.busy = lambda: ['192.168.43.7']
+        here = {'wlan0': '192.168.43.7', 'wlan1': '192.168.43.9', 'wlan2': '10.0.0.5'}
+        stop = types.SimpleNamespace(stop=orders.append)
+
+        def hear(what, index, at, by=stop):
+            clock[0] = at
+            s.hear(what, index, by)
+        with unittest.mock.patch.object(tq, 'ms', lambda: clock[0]), unittest.mock.patch.object(tq, 'places', lambda: here):
+            hear(33, 2, 1000)
+            hear(34, 2, 4200)
+            self.assertEqual((s.total, orders), (1, []))                      # si no lo pides, solo se anota
+            self.assertEqual(s.during(2000, 5000), [('wlan0', 3200)])
+            self.assertEqual((s.during(4600, 9000), s.during(0, 900)), ([], []))
+            self.assertEqual(s.news(5000), ['wlan0 salió a buscar otras redes 3.2 s'])
+            hear(33, 4, 6000), hear(34, 4, 6500)                              # por esa antena no entra ninguna cámara
+            hear(33, 9, 6000), hear(34, 3, 6500)                              # una que ya no está, y un final sin principio
+            self.assertEqual((s.total, s.news(400000)), (1, []))
+            s.avoid = True
+            hear(33, 3, 401000), hear(35, 3, 401040)
+            self.assertEqual((orders, s.news(401100)), ([3], ['wlan1 iba a buscar otras redes y se evitó']))
+            hear(33, 3, 431000), hear(35, 3, 431040), hear(33, 3, 461000), hear(35, 3, 461040)
+            self.assertEqual(s.news(462000), [])                              # sin llenar la bitácora
+            self.assertEqual(s.news(702000), ['wlan1 iba a buscar otras redes y se evitó (2 veces)'])
+            links.clear()                                                     # perdió su red: tiene que buscarla
+            hear(33, 2, 710000), hear(34, 2, 713000)
+            self.assertEqual(len(orders), 3)
+            links.add('wlan0')
+
+            def refuse(index):
+                orders.append(index)
+                raise OSError(tq.errno.EOPNOTSUPP, 'no')
+            no = types.SimpleNamespace(stop=refuse)
+            hear(33, 2, 800000, no), hear(34, 2, 803000, no), hear(33, 2, 900000, no)
+            self.assertEqual(len(orders), 4)                                  # a la antena que no sabe no se le insiste
+            self.assertEqual(s.news(1100000), ['wlan0 no sabe dejar de buscar otras redes', 'wlan0 salió a buscar otras redes 3.0 s'])
+            self.assertEqual(s.during(901000, 902000), [('wlan0', 2000)])     # la que sigue en curso también cuenta
+        self.assertFalse(tq.Searches.linked('no-existe'))
+        self.assertIsNone(tq.Searches.name(999999))
+
+    def test_says_why_the_video_stopped(self):
+        searches = tq.Searches()
+        s = tq.Stops(searches)
+        s.add('d1', -60000, -58000)
+        self.assertEqual(s.look(-50000, 1), 'Dejó de llegar video de d1 2.0 s')      # sin poder escuchar a la antena no se afirma nada
+        searches.ready = True
+        s.add('d1', 0, 900)                             # una pausa corta no se anota
+        self.assertIsNone(s.look(5000, 2))
+        s.add('d1', 10000, 13400), s.add('d2', 10100, 13000)
+        self.assertIsNone(s.look(14000, 2))             # espera por si sigue
+        self.assertEqual(s.look(16000, 2), 'Dejó a la vez de llegar video de d1 3.4 s y d2 2.9 s. La Belabox no estaba buscando redes')
+        self.assertIsNone(s.look(17000, 2))
+        s.add('d1', 20000, 22000), s.add('d1', 24000, 25100)
+        self.assertIsNone(s.look(29000, 2))             # tampoco llena la bitácora
+        searches.done.append(('wlan0', 19900, 22100, False))
+        self.assertEqual(s.look(32000, 2), 'Dejó de llegar video de d1 2.0 s, las demás siguieron (y otra vez). '
+                                           'En ese momento buscaba otras redes: wlan0 (2.2 s)')
+        s.add('d1', 60000, 62000)
+        self.assertEqual(s.look(70000, 1), 'Dejó de llegar video de d1 2.0 s. La Belabox no estaba buscando redes')
+
     def test_wifi_measurements_without_a_destination(self):
         def denied(*args):
             raise PermissionError()

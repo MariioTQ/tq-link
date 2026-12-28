@@ -795,6 +795,37 @@ class Paces(unittest.TestCase):
         self.assertGreater(len(shown), 480)
 
 
+class Running(unittest.TestCase):
+    def test_time_goes_on_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(os.environ, STATE_DIRECTORY=folder):
+            file, boot = os.path.join(folder, 'reloj'), tq.this_boot()
+
+            def saved(clock):
+                clock.writer.join(5)
+                with open(file) as f:
+                    return f.read()
+            a = tq.Clock()
+            self.assertEqual(a.resume(5000), 5000)
+            self.assertEqual(saved(a), '%s 5000 5000' % boot)
+            for now in range(5100, 64900, 100):
+                a.keep(5000, now)
+            self.assertEqual(saved(a), '%s 5000 5000' % boot)               # la tarjeta de memoria se gasta: una vez por minuto
+            a.keep(5000, 65000)
+            self.assertEqual(saved(a), '%s 5000 65000' % boot)
+            self.assertEqual(a.resume(65300), 5000)                         # BELABOX se volvió a conectar
+            self.assertEqual(tq.Clock().resume(120000), 5000)               # se volvió a abrir el programa
+            self.assertEqual(tq.Clock().resume(5000 + 65000 + tq.Clock.LONG), 670000)       # ya es otro directo
+            for text in ('%s 5000 130000' % boot, 'otra 5000 65000', 'basura', '', '%s nan nan' % boot, '%s 1 2 3' % boot, '5000 65000'):
+                with open(file, 'w') as f:
+                    f.write(text)
+                self.assertEqual(tq.Clock().resume(120000), 120000)         # la Box se reinició, o no se entiende
+        gone = tq.Clock()
+        gone.path = os.path.join(folder, 'reloj')                           # ya no hay dónde guardar: no estorba
+        self.assertEqual(gone.resume(7), 7)
+        gone.writer.join(5)
+        self.assertEqual(tq.Clock().resume(7), 7)
+
+
 class Covered(unittest.TestCase):
     """Tapar el directo: negro y silencio sin cortar la señal."""
     BLACK = [b for c in (tq.Cover(1080), tq.Cover(720)) for b in (c.avc, *c.frames)]
@@ -899,7 +930,9 @@ class Covered(unittest.TestCase):
         r.run(4)
         r.s.out.transport.close()
         r.run(4)
-        self.assertEqual(sum(k == 18 and ts == 0 for _, k, ts, _ in r.out), 2)
+        self.assertEqual(sum(k == 18 for _, k, ts, _ in r.out), 2)
+        times = [ts for _, k, ts, _ in r.out if k == 9]
+        self.assertEqual(times, sorted(times))          # la hora sigue de corrido: si regresa a cero, la voz queda corrida
         self.assertTrue(all(self.seen(r.out)) and self.silent(r.out))
 
     def test_never_an_image_from_before(self):
