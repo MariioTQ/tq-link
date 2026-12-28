@@ -28,8 +28,11 @@ class Installer(unittest.TestCase):
         self.stub('systemctl', 'echo "$*" >> "%s/log"\n[ "$1" != is-active ] || exit ${ACTIVE:-0}' % self.root)
         self.stub('id', 'echo ${WHO:-0}')
         self.stub('sleep', ':')
+        self.stub('pgrep', 'exit ${STREAM:-1}')
         self.stub('journalctl', 'echo motivo')
-        self.stub('python3', 'case "$*" in *create_connection*) exit ${ENTRY:-0};; esac\nexec "%s" "$@"' % sys.executable.replace('\\', '/'))
+        self.stub('python3', 'case "$*" in *create_connection*) exit ${ENTRY:-0};; '
+                  '*" perfil "*) echo "shmsrc socket-path=/run/tq-programa/audio is-live=true"; exit ${PROFILE:-0};; '
+                  'esac\nexec "%s" "$@"' % sys.executable.replace('\\', '/'))
         if not shutil.which('install', path=os.path.dirname(SH)):   # el sh de Git para Windows no lo trae
             self.stub('install', 'while [ $# -gt 2 ]; do shift; done\ncp "$1" "$2"')
         for x in ('usr/bin/ip', 'usr/sbin/avahi-daemon'):
@@ -76,6 +79,41 @@ class Installer(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(any(map(os.path.exists, self.files())))
         self.assertFalse(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))
+
+    def test_virtual_preflight_and_restore(self):
+        main = self.files()[1] + '.d/70-tq-virtual.conf'
+        mix = self.files()[3] + '.d/70-tq-virtual.conf'
+        profile = os.path.join(self.dir, 'usr/share/belacoder/pipelines/custom/TQ Link directo 1080p30')
+        for option in (dict(PROFILE='1'), dict(STREAM='0')):
+            self.assertNotEqual(self.sh('virtual', **option)[0], 0)
+            self.assertFalse(any(map(os.path.exists, [main, mix, profile] + self.files())))
+        for mode in ('virtual', 'v4l2'):
+            code, out = self.sh(mode)
+            self.assertEqual(code, 0, out)
+            self.assertIn('TQ Link directo', out)
+            self.assertIn(b'TQ_VIRTUAL=' + (b'memoria' if mode == 'virtual' else b'v4l2'), read(main))
+            self.assertNotIn(b'DeviceAllow', read(main))
+            self.assertEqual(b'DeviceAllow=/dev/video42 rw' in read(mix), mode == 'v4l2')
+            self.assertIn(b'limpiar-virtual', read(mix))
+            self.assertIn(b'RuntimeDirectoryMode=0700', read(mix))
+            self.assertTrue(os.path.isfile(profile))
+            self.assertNotEqual(self.sh()[0], 0)
+        self.assertEqual(self.sh('normal')[0], 0)
+        self.assertFalse(any(map(os.path.exists, (main, mix, profile))))
+        self.assertEqual(self.sh('virtual')[0], 0)
+        self.assertEqual(self.sh('quitar')[0], 0)
+        self.assertFalse(any(map(os.path.exists, (main, mix, profile))))
+
+    def test_leaves_other_profiles_alone(self):
+        profiles = os.path.join(self.dir, 'usr/share/belacoder/pipelines/custom')
+        os.makedirs(profiles)
+        profile = os.path.join(profiles, 'TQ Link directo 1080p30')
+        with open(profile, 'wb') as dest:
+            dest.write(b'ajeno')
+        self.assertNotEqual(self.sh('virtual')[0], 0)
+        self.assertEqual(self.sh('normal')[0], 0)
+        self.assertEqual(self.sh('quitar')[0], 0)
+        self.assertEqual(read(profile), b'ajeno')
 
     def test_says_if_the_cameras_have_no_way_in(self):
         code, out = self.sh(ENTRY='1')

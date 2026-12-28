@@ -728,13 +728,15 @@ class Live(unittest.TestCase):
                     except OSError:
                         pass
                     await asyncio.sleep(max(0, start + i / 950 - time.monotonic()))
+            # Medir la subida al terminar el envío. Un solo paquete perdido obliga a esperar
+            # otros tres segundos sin tráfico, cuando el promedio ya ha bajado.
+            report = server.report()['telefonos'][0]
             got += await collect(path.tun.bela, len(sent) - len(got), 3)
             back = {tq.unpack(p)[2] for p in got}
             missing = len(sent) - len(back & {tq.unpack(p)[2] for p in sent})
             print('10 Mbps ida y vuelta: %d enviados, %d perdidos, %.1f s' % (len(sent), missing, time.monotonic() - start))
             self.assertLess(missing, 15)
             self.assertEqual({tq.unpack(p)[:2] for p in got}, {(DEST[1], (path.tun.ip, 40001))})
-            report = server.report()['telefonos'][0]
             self.assertEqual((report['bateria'], report['compania'], report['tipo'], report['sumando']), (65, 'Telcel', '5G', True))
             self.assertTrue(4 < report['mbps'] < 12, report['mbps'])
             out = tq.summary(server.report())

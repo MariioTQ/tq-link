@@ -1,6 +1,9 @@
 #!/bin/sh
 # Instala TQ Link en BELABOX. Todo va dentro de este archivo: no descarga nada.
 #   sudo sh install.sh          instala o actualiza
+#   sudo sh install.sh virtual  prueba la salida directa en memoria
+#   sudo sh install.sh v4l2     requiere la cámara virtual TQ Link en video42
+#   sudo sh install.sh normal   deja la salida RTMP habitual
 #   sudo sh install.sh regresar   vuelve a la versión que tenías antes de esta, con tus mismos ajustes
 #   sudo sh install.sh quitar   lo retira y deja BELABOX como estaba
 set -eu
@@ -10,13 +13,32 @@ mdns=/etc/avahi/services/tq-link.service
 inset=/etc/systemd/system/tq-recuadro.service
 door=/etc/systemd/system/tq-recuadro.socket
 saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
+mainconf=$unit.d/70-tq-virtual.conf
+mixconf=$inset.d/70-tq-virtual.conf
+profiles=/usr/share/belacoder/pipelines/custom
+profile="$profiles/TQ Link directo 1080p30"
+mode=
 
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
+retirar_perfil() {
+  for item in "$mainconf" "$mixconf"; do
+    if [ -f "$item" ] && grep -qx '# TQ Link virtual' "$item"; then rm -f "$item"; fi
+  done
+  if [ -f "$profile" ] && grep -qF 'socket-path=/run/tq-programa/audio ' "$profile"; then rm -f "$profile"; fi
+}
+[ $# -le 1 ] || { echo "Usa una sola opción."; exit 1; }
+if [ -f "$mixconf" ] || [ "${1:-}" = virtual ] || [ "${1:-}" = v4l2 ]; then
+  if pgrep -x belacoder >/dev/null 2>&1; then
+    echo "Detén el directo en BELABOX antes de cambiar la salida."
+    exit 1
+  fi
+fi
 if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-link 2>/dev/null || true
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
+  retirar_perfil
   rm -f "$bin" "$unit" "$mdns" "$inset" "$door"
   rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro "$saved"
   systemctl daemon-reload
@@ -29,8 +51,15 @@ if [ "${1:-}" = regresar ]; then
   for x in bin unit mdns inset door; do
     [ -s "$saved/$x" ] || { echo "No hay una versión anterior guardada. No se cambió nada."; exit 1; }
   done
-elif [ $# != 0 ]; then
+elif [ "${1:-}" = virtual ]; then
+  mode=memoria
+elif [ "${1:-}" = v4l2 ]; then
+  mode=v4l2
+elif [ "${1:-normal}" != normal ]; then
   echo "Opción desconocida: $1"
+  exit 1
+elif [ $# = 0 ] && [ -f "$mixconf" ]; then
+  echo "Ya usas una salida especial. Indica virtual, v4l2 o normal para elegir la salida."
   exit 1
 fi
 
@@ -68,6 +97,30 @@ if version(sys.argv[1]) > version(sys.argv[2]):
     sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
 ' "$bin" "$tmp/bin"
 fi
+if [ -n "$mode" ]; then
+  for item in "$mainconf" "$mixconf"; do
+    if [ -e "$item" ] && ! grep -qx '# TQ Link virtual' "$item"; then
+      echo "Ya existe otra configuración en $item. No se cambió nada."
+      exit 1
+    fi
+  done
+  if [ -e "$profile" ] && ! grep -qF 'socket-path=/run/tq-programa/audio ' "$profile"; then
+    echo "Ya existe otro perfil con ese nombre. No se cambió nada."
+    exit 1
+  fi
+  python3 -I -B "$tmp/bin" perfil "$mode" > "$tmp/perfil"
+  grep -qF 'socket-path=/run/tq-programa/audio ' "$tmp/perfil" || exit 1
+  printf '# TQ Link virtual\n[Service]\nEnvironment=TQ_VIRTUAL=%s\n' "$mode" > "$tmp/mainconf"
+  cp "$tmp/mainconf" "$tmp/mixconf"
+  cat >> "$tmp/mixconf" <<'FIN_VIRTUAL'
+RuntimeDirectory=tq-programa
+RuntimeDirectoryMode=0700
+ReadWritePaths=/dev/shm
+UMask=0077
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
+FIN_VIRTUAL
+  if [ "$mode" = v4l2 ]; then echo "DeviceAllow=/dev/video42 rw" >> "$tmp/mixconf"; fi
+fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
   mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
@@ -80,6 +133,17 @@ salida() {
 if [ -f "$bin" ] && ! cmp -s "$bin" "$tmp/bin"; then
   guardar 2>/dev/null || echo "OJO: no se pudo guardar la versión anterior."
 fi
+if [ -f "$mixconf" ] || [ -n "$mode" ]; then
+  # El servicio anterior debe soltar la memoria con su propia versión y sus propios permisos.
+  systemctl stop tq-link tq-recuadro.socket tq-recuadro.service 2>/dev/null || true
+  retirar_perfil
+fi
+if [ -n "$mode" ]; then
+  mkdir -p "$unit.d" "$inset.d" "$profiles"
+  install -m 644 "$tmp/perfil" "$profile"
+  install -m 644 "$tmp/mainconf" "$mainconf"
+  install -m 644 "$tmp/mixconf" "$mixconf"
+fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
@@ -90,7 +154,13 @@ systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
 systemctl stop tq-recuadro.service 2>/dev/null || true
 systemctl enable tq-recuadro.socket 2>/dev/null || true
-systemctl restart tq-recuadro.socket || echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
+if ! systemctl restart tq-recuadro.socket; then
+  if [ -n "$mode" ]; then
+    echo "Falló la salida directa. Usa este instalador con la opción normal."
+    exit 1
+  fi
+  echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
+fi
 systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
@@ -121,6 +191,12 @@ socket.create_connection(("127.0.0.1", 1937), 2).close()
     sleep 1
   done
   echo "TQ Link $("$bin" --version) está listo. Ya recibe varias cámaras a la vez."
+  if [ -n "$mode" ]; then
+    echo "Prueba por $mode. Enciende primero las cámaras y elige TQ Link directo 1080p30 en BELABOX."
+    echo "Para volver al RTMP usa este archivo con la opción normal y el perfil h265_rtmp_localhost_publish_live_30fps."
+  elif [ $# != 0 ]; then
+    echo "En BELABOX elige h265_rtmp_localhost_publish_live_30fps."
+  fi
   echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"

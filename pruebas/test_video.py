@@ -930,6 +930,19 @@ class Insets(unittest.TestCase):
         m.decoder, m.watch = lambda *a: Deco(), lambda *a: None
         return m, opened
 
+    def test_virtual_replaces_main_decoder_without_closing_output(self):
+        m, opened = self.bench()
+        m.program, eye = object(), m.eyes[m.main]
+        with unittest.mock.patch.object(tq, 'picture', lambda c: (1920, 1080)):
+            m.open(eye, 1, b'uno')
+            eye.line.wrong = 'atascado'
+            self.assertIsNone(m.check_decoder(eye, eye.line, 1))
+            kind, request, _ = eye.inbox.get_nowait()
+            self.assertEqual(kind, b'R')
+            m.repair_if_needed(eye, request)
+            self.assertTrue(eye.blind)
+            self.assertEqual((len(opened), opened[0].on, eye.gen), (2, False, 1))
+
     def test_reconnection_keeps_the_decoder(self):
         """Se va la cámara y vuelve igual: mismo decodificador, y lo de antes de irse ya no cuenta."""
         m, opened = self.bench()

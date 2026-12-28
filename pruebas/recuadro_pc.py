@@ -201,8 +201,13 @@ async def trial(mode, cameras, returning):
     def order(**values):
         send(b'J', 0, 0, json.dumps(values).encode())
 
+    ready = asyncio.Event()
+
     async def feed():
         order(lienzo=[1280, 720], latencia=65, modo=mode)
+        # Como la app, iniciar el reloj de la señal tras cargar las piezas. De otro modo
+        # una PC ocupada consume parte de la pausa de dos segundos durante el arranque.
+        await ready.wait()
         for i, (config, _) in enumerate(cameras):
             send(b'C', i, i + 1, config)
         start = time.monotonic()
@@ -236,6 +241,8 @@ async def trial(mode, cameras, returning):
                 info = json.loads(body)
                 if 'error' in info:
                     raise RuntimeError(info)
+                if info.get('listo'):
+                    ready.set()
                 painted = info.get('pintado', painted)
                 if 'grande' in info and painted:
                     assert (info['grande'], painted) in ((1, 2), (2, 1), (2, 3)), info

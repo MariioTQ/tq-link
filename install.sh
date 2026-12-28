@@ -1,6 +1,9 @@
 #!/bin/sh
 # Instala TQ Link en BELABOX. Todo va dentro de este archivo: no descarga nada.
 #   sudo sh install.sh          instala o actualiza
+#   sudo sh install.sh virtual  prueba la salida directa en memoria
+#   sudo sh install.sh v4l2     requiere la cámara virtual TQ Link en video42
+#   sudo sh install.sh normal   deja la salida RTMP habitual
 #   sudo sh install.sh regresar   vuelve a la versión que tenías antes de esta, con tus mismos ajustes
 #   sudo sh install.sh quitar   lo retira y deja BELABOX como estaba
 set -eu
@@ -10,13 +13,32 @@ mdns=/etc/avahi/services/tq-link.service
 inset=/etc/systemd/system/tq-recuadro.service
 door=/etc/systemd/system/tq-recuadro.socket
 saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
+mainconf=$unit.d/70-tq-virtual.conf
+mixconf=$inset.d/70-tq-virtual.conf
+profiles=/usr/share/belacoder/pipelines/custom
+profile="$profiles/TQ Link directo 1080p30"
+mode=
 
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
+retirar_perfil() {
+  for item in "$mainconf" "$mixconf"; do
+    if [ -f "$item" ] && grep -qx '# TQ Link virtual' "$item"; then rm -f "$item"; fi
+  done
+  if [ -f "$profile" ] && grep -qF 'socket-path=/run/tq-programa/audio ' "$profile"; then rm -f "$profile"; fi
+}
+[ $# -le 1 ] || { echo "Usa una sola opción."; exit 1; }
+if [ -f "$mixconf" ] || [ "${1:-}" = virtual ] || [ "${1:-}" = v4l2 ]; then
+  if pgrep -x belacoder >/dev/null 2>&1; then
+    echo "Detén el directo en BELABOX antes de cambiar la salida."
+    exit 1
+  fi
+fi
 if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-link 2>/dev/null || true
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
+  retirar_perfil
   rm -f "$bin" "$unit" "$mdns" "$inset" "$door"
   rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro "$saved"
   systemctl daemon-reload
@@ -29,8 +51,15 @@ if [ "${1:-}" = regresar ]; then
   for x in bin unit mdns inset door; do
     [ -s "$saved/$x" ] || { echo "No hay una versión anterior guardada. No se cambió nada."; exit 1; }
   done
-elif [ $# != 0 ]; then
+elif [ "${1:-}" = virtual ]; then
+  mode=memoria
+elif [ "${1:-}" = v4l2 ]; then
+  mode=v4l2
+elif [ "${1:-normal}" != normal ]; then
   echo "Opción desconocida: $1"
+  exit 1
+elif [ $# = 0 ] && [ -f "$mixconf" ]; then
+  echo "Ya usas una salida especial. Indica virtual, v4l2 o normal para elegir la salida."
   exit 1
 fi
 
@@ -78,7 +107,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.6.1'
+VERSION = '1.7.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1832,7 +1861,7 @@ class Image:
 
 class Line:
     """Una fila de piezas de GStreamer: por un lado entra y por el otro sale."""
-    def __init__(self, gst, text, caps=None):
+    def __init__(self, gst, text, caps=None, before_start=None):
         error, self.gst, self.on = gst.c.c_void_p(), gst, True
         self.line = gst.g.gst_parse_launch(text.encode(), gst.c.byref(error))
         if not self.line or error:
@@ -1841,6 +1870,8 @@ class Line:
         self.bus = gst.g.gst_element_get_bus(self.line)
         if caps:
             self.caps(caps)
+        if before_start:
+            before_start(self.sink)
         if not gst.g.gst_element_set_state(self.line, 4):
             raise RuntimeError(self.trouble() or 'no arrancó')
 
@@ -1860,6 +1891,20 @@ class Line:
     def trouble(self):
         m = self.gst.g.gst_bus_timed_pop_filtered(self.bus, 0, 2)
         return self.gst.failure(m) or 'error' if m else None
+
+    def rendered(self):
+        """Solo para las salidas directas. Contar lo aceptado por el destino, no lo enviado a appsrc."""
+        g = self.gst
+        stats = g.base.gst_base_sink_get_stats(self.sink)
+        count = g.c.c_uint64()
+        if not stats:
+            raise RuntimeError('sin estadísticas de salida')
+        try:
+            if not g.g.gst_structure_get_uint64(stats, b'rendered', g.c.byref(count)):
+                raise RuntimeError('sin contador de salida')
+            return count.value
+        finally:
+            g.g.gst_structure_free(stats)
 
     def close(self):
         """Aparte, porque una pieza atorada puede tardar en soltarse."""
@@ -1892,6 +1937,222 @@ class Shot:
 
 
 PIECE = struct.Struct('!cBdI')       # qué es, de qué lugar, a qué hora va (ms), cuánto mide
+
+
+# ---------- Salida directa opcional ----------
+
+PROGRAM = '/run/tq-programa'
+CANVAS = 'video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1,interlace-mode=progressive,colorimetry=bt709,pixel-aspect-ratio=1/1'
+PCM = 'audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved'
+
+
+def direct_mode():
+    # Solo lo decide el servicio local. Las órdenes de red nunca contienen rutas ni tuberías de GStreamer.
+    mode = os.environ.get('TQ_VIRTUAL')
+    return mode if mode in ('memoria', 'v4l2') else None
+
+
+def direct_plugins(g, mode):
+    """Comprueba las dos mitades del enlace antes de cambiar el perfil de BELABOX."""
+    decoder = next((x for x in ('avdec_aac', 'faad', 'fdkaacdec') if g.has(x)), None)
+    names = ['appsrc', 'appsink', 'h264parse', 'aacparse', 'audioconvert', 'audioresample', 'shmsink', 'shmsrc',
+             'queue', 'identity', 'volume', 'voaacenc', 'mpegtsmux', 'h265parse']
+    if mode == 'v4l2':
+        names += ['v4l2sink', 'v4l2src']
+        if not os.path.exists('/dev/video42') or not os.path.isdir('/sys/devices/virtual/video4linux/video42'):
+            raise RuntimeError('falta la cámara virtual /dev/video42')
+        with open('/sys/devices/virtual/video4linux/video42/name', encoding='utf-8') as f:
+            if f.read().strip() != 'TQ Link':
+                raise RuntimeError('video42 no es la cámara virtual de TQ Link')
+    if not os.environ.get('TQ_PC'):
+        names += ['mppvideodec', 'mpph265enc', 'textoverlay']
+    missing = [n for n in names if not g.has(n)]
+    if not decoder:
+        missing.append('decodificador AAC')
+    if missing:
+        raise RuntimeError('faltan ' + ', '.join(missing))
+    c = g.c
+    g.base = c.CDLL('libgstbase-1.0.so.0')
+    g.base.gst_base_sink_get_stats.argtypes = [c.c_void_p]
+    g.base.gst_base_sink_get_stats.restype = c.c_void_p
+    g.g.gst_structure_get_uint64.argtypes = [c.c_void_p, c.c_char_p, c.POINTER(c.c_uint64)]
+    g.g.gst_structure_get_uint64.restype = c.c_int
+    g.g.gst_structure_free.argtypes = [c.c_void_p]
+    g.g.gst_structure_free.restype = None
+    return decoder
+
+
+def direct_profile(mode, folder=PROGRAM):
+    """Perfil de entrada para belacoder. Los nombres de las piezas son parte de su interfaz."""
+    def source(name):
+        return 'shmsrc socket-path=%s/%s is-live=true do-timestamp=true' % (folder, name)
+    video = source('video') + ' ! ' + CANVAS
+    if mode == 'v4l2':
+        video = ('v4l2src device=/dev/video42 ! ' + CANVAS + ' ! identity name=ptsfixup signal-handoffs=true'
+                 ' ! identity drop-buffer-flags=GST_BUFFER_FLAG_DROPPABLE')
+    # Liberar pronto los cuadros compartidos, incluso si el codificador se atrasa.
+    return (video + ' ! identity name=v_delay signal-handoffs=true ! '
+            'textoverlay name=overlay text="" valignment=top halignment=right font-desc="Monospace, 5" ! '
+            'queue leaky=downstream max-size-buffers=2 ! mpph265enc name=venc_bps gop=60 zero-copy-pkt=0 qp-max=51 ! '
+            'h265parse config-interval=-1 ! queue ! mux.\n' +
+            source('audio') + ' ! ' + PCM + ' ! identity name=a_delay signal-handoffs=true ! volume volume=1.0 ! '
+            'audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue ! mux.\n'
+            'mpegtsmux name=mux ! appsink name=appsink')
+
+
+def cleanup_program(folder=PROGRAM, shm='/dev/shm'):
+    """ExecStopPost. Si el mezclador muere, shmsink puede dejar su memoria reservada."""
+    import stat
+    try:
+        with open(os.path.join(folder, 'pid'), encoding='ascii') as f:
+            pid = int(f.read(16))
+    except (OSError, ValueError):
+        return
+    if pid <= 0:
+        return
+    for name in os.listdir(shm):
+        if re.fullmatch(r'shmpipe\.%5d\. *[0-9]+' % pid, name):
+            path = os.path.join(shm, name)
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def adts(config, raw):
+    """Un cuadro AAC-LC de la DJI, con su frecuencia y número de canales, para aacparse."""
+    n = len(raw) + 7
+    if len(config) != 2 or not raw or n > 8191 or not quiet(b'\xaf\0' + config):
+        return None
+    rate = (config[0] & 7) * 2 + (config[1] >> 7)
+    channels = (config[1] >> 3) & 15
+    return bytes((255, 241, 64 | rate << 2, channels << 6 | n >> 11, n >> 3 & 255, (n & 7) << 5 | 31, 252)) + raw
+
+
+class Program:
+    """NV12 sin recomprimir y sonido PCM continuo. El codificador final pertenece a BELABOX."""
+    def __init__(self, mixer, mode):
+        self.mixer, self.frames = mixer, collections.deque(maxlen=64)
+        g = mixer.gst
+        decoder = direct_plugins(g, mode)
+        folder = PROGRAM
+        with open(os.path.join(folder, 'pid'), 'w', encoding='ascii') as f:
+            f.write(str(os.getpid()))
+        self.muted = False
+        self.readers = {'audio': set()}
+        self.callbacks = []  # GObject conserva los punteros, Python debe conservar las funciones
+        if mode == 'memoria':
+            self.readers['video'] = set()
+
+        def sink(name, capacity):
+            return ('shmsink name=sale sync=false async=false wait-for-connection=false enable-last-sample=false '
+                    'perms=384 socket-path=%s/%s shm-size=%d' % (folder, name, capacity))
+        # El máximo protege frente a un consumidor lento. Sin lector, shmsink sigue aceptando cuadros.
+        start = 'appsrc name=entra is-live=true format=time block=true max-bytes=%d ! '
+        size = 1920 * 1080 * 3 // 2
+        video = ('v4l2sink name=sale device=/dev/video42 io-mode=rw sync=false async=false enable-last-sample=false'
+                 if mode == 'v4l2' else sink('video', 6 * size + 65536))
+        self.video = Line(g, start % (2 * size) + video, CANVAS,
+                          self.monitor('video') if mode == 'memoria' else None)
+        self.audio = Line(g, start % 16384 + 'aacparse ! ' + decoder + ' ! audioconvert ! audioresample ! ' +
+                          PCM + ' ! ' + sink('audio', 512 * 1024),
+                          'audio/mpeg,mpegversion=4,stream-format=adts', self.monitor('audio'))
+        self.video.rendered()
+        self.audio.rendered()
+
+    def monitor(self, name):
+        """El destino local acepta imágenes aunque belacoder aún no las lea. Distinguir esos casos."""
+        g, clients = self.mixer.gst, self.readers[name]
+        c = g.c
+        callback = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_void_p)
+        connect = g.o.g_signal_connect_data
+        connect.argtypes = [c.c_void_p, c.c_char_p, callback, c.c_void_p, c.c_void_p, c.c_int]
+        connect.restype = c.c_ulong
+
+        def watch(sink):
+            for signal, update in ((b'client-connected', clients.add), (b'client-disconnected', clients.discard)):
+                fn = callback(lambda _, fd, data, change=update: change(fd))
+                self.callbacks.append(fn)
+                if not connect(sink, signal, fn, None, None, 0):
+                    raise RuntimeError('no se pudo comprobar el lector de ' + name)
+        return watch
+
+    def receive(self, at, body):
+        config, raw = body[:2], body[2:]
+        data = adts(config, raw)
+        if not data:
+            if not self.muted:
+                self.mixer.note('audio incompatible con la salida directa, se mantiene silencio')
+            self.muted = True
+            return
+        self.muted = False
+        self.frames.append((at, config, data))
+
+    def sound(self):
+        """Un reloj propio para el audio. Respetar la espera de la imagen y cubrir los huecos con silencio."""
+        m, due, config = self.mixer, ms(), QUIET[2:]
+        began, total = due, 0
+        while True:
+            now = ms()
+            if due > now:
+                time.sleep((due - now) / 1000)
+            due = max(due, ms() - 40)
+            target, data = due - m.wait - m.drift, None
+            while self.frames and self.frames[0][0] <= target + 10:
+                at, config, data = self.frames.popleft()
+                if at < target - 80:
+                    data = None
+            silence, duration = quiet(b'\xaf\0' + config)
+            b = m.gst.buffer(data or adts(config, silence[2:]))
+            self.audio.push(m.gst.stamp(b, int((due - began) * 1e6)))
+            total += 1
+            due += duration
+            if total % 50 == 0:
+                error = self.audio.trouble()
+                if error:
+                    raise RuntimeError(error)
+
+    def confirm(self):
+        """Cuenta los cuadros entregados al dispositivo o a memoria, incluso sin espectador."""
+        m, done, audio, heard = self.mixer, 0, 0, ms()
+        previous = None
+        while True:
+            reading = {k: bool(v) for k, v in self.readers.items()}
+            if reading != previous:
+                m.say(b'J', json.dumps({'lectores': reading}).encode())
+                m.note('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()))
+                previous = reading
+            count = self.video.rendered()
+            sent = self.audio.rendered()
+            if sent != audio:
+                audio, heard = sent, ms()
+            elif ms() - heard > 3000:
+                raise RuntimeError('audio de la salida directa detenido')
+            while done < count:
+                with m.turn:
+                    at, big, small = m.submitted.popleft()
+                    m.progress(big, small, ms())
+                    m.written += 1
+                m.say(b'P', struct.pack('!II', big[0], small[0] if small else 0), m.base + at)
+                done += 1
+            time.sleep(.008)
+
+
+class Local:
+    """En modo directo, Studio ya manda el video de cada cámara al mezclador. Aquí solo falta su voz."""
+    def __init__(self, studio):
+        self.studio, self.on, self.wrong = studio, True, None
+
+    def send(self, kind, at, body):
+        s = self.studio
+        if kind == 8 and body[1] == 1 and s.voiced and s.inset.awake and s.inset.link:
+            s.inset.link.send(b'A', 0, s.epoch + at, s.voiced[2:4] + body[2:])
+
+    def close(self):
+        self.on = False
+        self.studio.lost(self)
 
 
 def heat():
@@ -1970,7 +2231,7 @@ class Mixer:
     Las imágenes originales son de sólo lectura. Cada una se copia al salir del chip (la grande) o se achica (la del recuadro),
     y espera su hora en memoria propia: así ninguna de las dos pierde cuadros aunque lleguen disparejos.
     J configura, C empieza una sesión, V y G llevan video y X retira una cámara.
-    Si falla este proceso, Studio vuelve a la cámara directa."""
+    Con RTMP, Studio puede volver a la cámara directa. En modo virtual se conserva el lector al reparar una entrada."""
     GLIDE, FADE = 0.24, 0.15
     PATIENCE = 185, 350         # lo más que se espera por un WiFi disparejo, en milisegundos: a la grande y a la chica
     STEP = 1000 / 30
@@ -1978,6 +2239,7 @@ class Mixer:
 
     def __init__(self, sock):
         self.sock, self.lock, self.turn = sock, threading.Lock(), threading.Condition()
+        self.program = None
         self.main, self.inset, self.look, self.trip, self.fade = -1, -1, None, None, 0
         self.eyes = [Eye(i) for i in range(Inset.SLOTS)]
         self.tools, self.clean, self.stamp, self.shape = {}, None, None, None
@@ -2012,6 +2274,9 @@ class Mixer:
 
     def build(self, m):
         self.chip, self.size, self.wait = m.get('modo') != 'copia', tuple(m['lienzo']), m['latencia']
+        mode = direct_mode()
+        if mode != m.get('virtual') or mode and self.size != (1920, 1080):
+            raise RuntimeError('el servicio y el mezclador usan perfiles distintos')
         if not self.chip:
             os.environ['GST_MPP_NO_RGA'] = '1'      # que el codificador tampoco use la parte del chip que falló
         # Si el chip se queja, se guarda aquí para decir por qué. El archivo no deja rastro: se borra en cuanto queda abierto.
@@ -2024,6 +2289,12 @@ class Mixer:
             os.remove(path)
         except OSError:
             pass
+        if mode:
+            self.kind, self.base = 'NV12', ms()
+            self.program = Program(self, mode)
+            self.out = self.program.video
+            self.note('salida directa 1080p30 por ' + mode)
+            return
         lost = [x for x in (() if self.pc else ('mppvideodec', 'mpph264enc')) + ('appsrc', 'appsink', 'h264parse') if not g.has(x)]
         if lost:
             # La lista de piezas se guarda. Si una vez se hizo mal, que la próxima se haga de nuevo.
@@ -2109,12 +2380,12 @@ class Mixer:
         self.note('entrada %d, %dx%d para %s de %dx%d' % (eye.i, w, h, self.kind, *self.size))
 
     def mend(self, eye, why):
-        """Si falla el decodificador de la chica se cambia solo el suyo, y la grande ni se entera. Si es el de la grande, o si vuelve a
-        fallar, mejor avisar: sigue la cámara directa y se empieza de nuevo."""
+        """En RTMP la principal puede salir sin mezclar. En modo virtual reparar también su decodificador
+        en el sitio, sin cerrar las conexiones que está leyendo belacoder."""
         while eye.mended and ms() - eye.mended[0] > 60000:
             eye.mended.popleft()
         with self.turn:
-            if eye.i == self.main or not eye.config or len(eye.mended) >= 2:
+            if (eye.i == self.main and not self.program) or not eye.config or len(eye.mended) >= 2:
                 raise RuntimeError(why)
         eye.mended.append(ms())
         self.note('entrada %d, %s: se cambia su decodificador' % (eye.i, why))
@@ -2144,7 +2415,7 @@ class Mixer:
             if not error and (eye.pending < 12 or now - eye.since <= 3000):
                 return
             why = error or 'decodificador detenido (%s)' % ('principal' if eye.i == self.main else 'secundaria')
-            if eye.i == self.main:
+            if eye.i == self.main and not self.program:
                 return why
             request = (now, why, None if error else eye.since)
             try:
@@ -2509,7 +2780,10 @@ class Mixer:
             send = g.g.gst_buffer_copy_region(self.again, 15, 0, 2 ** 64 - 1)
             with self.turn:
                 self.spent['junta'].append(time.perf_counter() - began)
-                self.submitted.append((at, (clean.gen, clean.at), (stamp.gen, stamp.at) if stamp and clear > 0 else None))
+                # Al reconectar, el primer cuadro clave puede caer en plena transición
+                # de 150 ms. Confirmar la pequeña solo cuando ya se ve por completo.
+                visible = (stamp.gen, stamp.at) if stamp and clear == 1 else None
+                self.submitted.append((at, (clean.gen, clean.at), visible))
                 self.made += 1
             big = small = clean = stamp = None
             self.out.push(g.stamp(send, int(at * 1e6)))
@@ -2616,9 +2890,10 @@ class Mixer:
         fast_cores()
         self.again = self.diary = None
         self.guard(self.build, json.loads(self.hear(n)))
-        for job in (self.pull, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
+        self.say(b'J', json.dumps({'listo': True, 'virtual': direct_mode()}).encode())
+        outputs = (self.program.confirm, self.program.sound) if self.program else (self.pull,)
+        for job in (*outputs, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
             threading.Thread(target=self.guard, args=job if isinstance(job, tuple) else (job,), daemon=True).start()
-        self.say(b'J', b'{"listo": true}')        # ya puede recibir video
         while True:
             kind, i, at, n = PIECE.unpack(self.hear(PIECE.size))
             body = self.hear(n)
@@ -2626,6 +2901,8 @@ class Mixer:
                 with self.turn:
                     self.arrange(json.loads(body))
                     self.turn.notify_all()
+            elif kind == b'A' and self.program:
+                self.program.receive(at, body)
             else:
                 try:
                     eye = self.eyes[i]
@@ -2740,8 +3017,9 @@ class Inset:
 
     def __init__(self, studio):
         self.studio, self.conf, self.link, self.live = studio, dict(self.START), None, False
+        self.virtual = direct_mode()
         self.slots, self.gen, self.fails, self.delay = {}, 0, 0, 65
-        self.again = self.needed = self.hidden = float('-inf')
+        self.again = self.needed = self.hidden = self.retry_small = float('-inf')
         self.wrong = self.avc = self.owed = None
         self.width = self.height = self.way = self.good = 0
         self.opening = self.awake = False
@@ -2765,6 +3043,8 @@ class Inset:
 
     def partner(self, now):
         """La cámara que va en chiquito, si está mandando. Si tuvo que entrar en grande, en su lugar regresa la que se fue."""
+        if now < self.retry_small:
+            return None
         s, key = self.studio, self.conf['k']
         if s.air and s.air.key == key:
             key = s.chosen if s.chosen != key else None
@@ -2778,9 +3058,9 @@ class Inset:
 
     def tick(self, now):
         """Regresa True cuando hay que abrir el mezclador."""
-        s, partner = self.studio, self.partner(now)
-        on = self.conf['on'] and s.out and s.out.on
-        if on and partner:
+        s, partner = self.studio, self.partner(now) if self.conf['on'] else None
+        on = (self.virtual or self.conf['on']) and s.out and s.out.on
+        if on and (partner or self.virtual):
             self.needed = now
         if not on or now - self.needed > self.GIVE_UP:
             if self.link:
@@ -2803,7 +3083,7 @@ class Inset:
                 log('Al aire: %s' % best.key.split('-', 1)[-1])
                 s.air = best
                 self.pending_since = None
-                partner = self.partner(now)
+                partner = self.partner(now) if self.conf['on'] else None
             if s.air and s.air.key == s.chosen:
                 s.picked = False
             if not s.air:
@@ -2820,7 +3100,9 @@ class Inset:
         else:
             self.pending_since = None
         # Solo cuenta si le llegó a tiempo algo de la grande y no lo devuelve: cuando es la cámara la que se calla, no es culpa suya.
-        if self.live and (self.owed and now - self.owed > self.delay + 650 or now - self.beat > 3000):
+        if self.virtual and not self.live and now - self.beat > 6000 and s.air and s.air.alive(now):
+            self.fail('la salida directa no entrega imágenes')
+        elif self.live and (self.owed and now - self.owed > self.delay + 650 or now - self.beat > 3000):
             self.fail('se detuvo')
         elif partner and now - max(self.since, self.waiting) > 12000 and s.air and s.air.alive(now) and (not self.live or not self.painted()):
             # El mezclador puede devolver video sin llegar a dibujar la chica.
@@ -2901,7 +3183,7 @@ class Inset:
         # Una tercera cámara o la del recuadro no deben subir la resolución
         # del programa. El segundo intento reduce la mezcla a 720p.
         main = self.studio.air
-        self.width, self.height = (1920, 1080) if main and main.width > 1280 and not self.way else (1280, 720)
+        self.width, self.height = (1920, 1080) if self.virtual or main and main.width > 1280 and not self.way else (1280, 720)
         self.link, self.slots, self.state, self.laid, self.avc, self.seen, self.awake = link, {}, {}, None, None, False, False
         self.beat = self.since = self.waiting = ms()
         self.confirmed = self.pending_since = None
@@ -2909,7 +3191,8 @@ class Inset:
         self.behind = self.stopped = self.blank = 0
         self.motion = collections.deque(maxlen=3)
         self.owed = None
-        link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay, 'modo': self.WAYS[self.way]}).encode())
+        link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay,
+                                          'modo': self.WAYS[self.way], 'virtual': self.virtual}).encode())
 
     def main_ready(self):
         # El mezclador anterior solo confirmaba la pequeña.
@@ -2930,7 +3213,16 @@ class Inset:
 
     def hear(self, kind, at, body):
         s, now = self.studio, ms()
-        if kind == b'C':
+        if kind == b'P' and self.virtual:
+            main, small = struct.unpack('!II', body)
+            self.state.update(grande=main, pintado=small)
+            self.beat, self.owed = now, None
+            if not self.live:
+                self.live, self.entered, self.wrong, self.good = True, now, None, self.way
+                log('Salida directa preparada por ' + self.virtual)
+            if s.air and self.main_ready():
+                self.confirmed, self.pending_since = s.air.key, None
+        elif kind == b'C':
             self.avc = b'\x17\0\0\0\0' + body
         elif kind == b'J':
             self.news(json.loads(body), now)
@@ -2994,6 +3286,8 @@ class Inset:
     def news(self, m, now):
         if 'suceso' in m:
             return log('Mezclador: %s' % str(m['suceso'])[:160])
+        if m.get('listo') and self.virtual != m.get('virtual'):
+            return self.fail('perfiles distintos')
         self.state.update(m)
         if m.get('error'):
             return self.fail(m['error'])
@@ -3003,7 +3297,7 @@ class Inset:
         if 'fps' not in m:
             return
         self.state['muestraPip'] = int(now)
-        if not self.avc:
+        if not self.avc and not self.virtual:
             return
         # No comparar segundos sueltos: una ráfaga al final de uno sale al principio del siguiente.
         # Contar también la salida del codificador, que puede ir más lento que el dibujo.
@@ -3016,8 +3310,11 @@ class Inset:
             small = self.laid['inset'] if self.laid else -1
             frozen = small >= 0 and m['leidos'][small] >= 10 and m['pequena'] == 0
             self.blank = self.blank + 1 if frozen else 0
-            if self.stopped >= 3 or self.blank >= 3:
-                return self.fail('imagen principal detenida' if self.stopped else 'sin imagen secundaria')
+            # En modo virtual darle tiempo al vigilante para cambiar el decodificador y esperar un cuadro clave.
+            if self.stopped >= (7 if self.virtual else 3):
+                return self.fail('imagen principal detenida')
+            if self.blank >= 3:
+                return self.fail('sin imagen secundaria')
         if self.goal() <= 10 and now - self.beat < 2000:
             # Si la entrada mejora después de mucho tiempo a pocos cuadros,
             # todavía hace falta esperar el próximo cuadro completo.
@@ -3036,6 +3333,9 @@ class Inset:
         if not self.live:
             return
         self.live = False
+        if self.virtual:
+            self.confirmed = None
+            return
         if not (s.out and s.out.on):
             return
         log('Recuadro fuera: sigue la cámara directa')
@@ -3060,6 +3360,12 @@ class Inset:
             link.close()
 
     def fail(self, why):
+        if self.virtual and self.live and why == 'sin imagen secundaria' and self.main_ready():
+            # Un reinicio completo rompería las dos conexiones de belacoder. Desocupar solo el recuadro.
+            log('Salida directa: se vuelve a preparar solo el recuadro')
+            self.blank, self.retry_small = 0, ms() + 2000
+            self.arrange(ms(), None)
+            return
         way, live, tried = self.way, self.live, self.link and not why.startswith('faltan')
         # Un fallo al abrir el socket no pertenece al último modo que sí alcanzó a medir.
         measured = self.numbers() if self.link else self.WAYS[way]
@@ -3082,6 +3388,8 @@ class Inset:
         weak = (how == 'prepara' and self.link is not None and len(self.rates) >= 3
                 and max(y for _, _, y in list(self.rates)[-3:]) <= 10)
         return {**self.conf, 'estado': how, 'mal': self.wrong if how == 'falla' else None,
+                **({'virtual': self.virtual, 'errorVirtual': self.wrong,
+                    'lectores': self.state.get('lectores') if self.link else None} if self.virtual else {}),
                 'muestraPip': self.state.get('muestraPip') if self.link else None,
                 'pausaGrandeMs': self.state.get('pausaGrandeMs') if self.link else None,
                 'pausaChicaMs': self.state.get('pausaChicaMs') if self.link else None,
@@ -3528,7 +3836,7 @@ class Studio:
         talker = self.talks(now)
         self.tone(talker.aac if talker else QUIET)
         out.send(9, 0, camera.still)
-        log('BELABOX ya recibe el video: %s' % camera.key.split('-', 1)[-1])
+        log(('Preparando salida directa: %s' if self.inset.virtual else 'BELABOX ya recibe el video: %s') % camera.key.split('-', 1)[-1])
 
     def lost(self, out):
         if self.out is out:
@@ -3537,6 +3845,10 @@ class Studio:
             self.wrong, self.again = out.wrong, ms() + (2000 if out.wrong else 300)
 
     async def open(self):
+        if self.inset.virtual:
+            self.out = Local(self)
+            self.begin(self.out)
+            return
         try:
             _, self.out = await asyncio.wait_for(asyncio.get_running_loop().create_connection(lambda: Outgoing(self.begin, self.lost), *self.target), 3)
         except (OSError, asyncio.TimeoutError):
@@ -3552,7 +3864,7 @@ class Studio:
             if now - self.out.since > 6000:
                 self.out.transport.abort()
             return False
-        if self.out.transport.get_write_buffer_size() > 8 << 20:
+        if not self.inset.virtual and self.out.transport.get_write_buffer_size() > 8 << 20:
             self.out.transport.abort()   # BELABOX dejó de leer: se empieza de nuevo
             return False
         quiet_for = now - self.real
@@ -3565,7 +3877,7 @@ class Studio:
             self.cut = True
             self.shown = here
             self.out.send(9, here, self.frozen)
-        if now - self.spoke > self.MUTE:
+        if not self.inset.virtual and now - self.spoke > self.MUTE:
             made = quiet(self.voiced)
             if not made:
                 self.tone(QUIET)
@@ -3676,6 +3988,12 @@ class Studio:
         """(la cámara que se ve, cómo va la señal)."""
         if not (self.out and self.out.on):
             return None, self.wrong or 'espera'
+        if self.inset.virtual:
+            if not self.inset.live:
+                # «averia» impediría que Android volviese a encender las cámaras por el 1937.
+                return None, 'sin' if self.inset.wrong else 'espera'
+            if now - self.inset.beat >= self.FREEZE:
+                return None, 'fija'
         if not self.air or now - self.real >= self.FREEZE:
             return None, 'fija'
         # La orden cambia el destino enseguida. Al teléfono se le confirma cuando
@@ -4248,7 +4566,7 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed', 'video', 'recuadro'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; video y recuadro: los usa el propio servicio')
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'video', 'recuadro', 'perfil', 'limpiar-virtual'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; las demás opciones son de uso interno')
     p.add_argument('token', nargs='?')
     p.add_argument('--puerto', type=int, default=PORT)
     p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
@@ -4259,6 +4577,22 @@ if __name__ == '__main__':
         sys.exit(asyncio.run(studio()))
     if args.orden == 'recuadro':
         sys.exit(mixer())
+    if args.orden == 'limpiar-virtual':
+        cleanup_program()
+        sys.exit(0)
+    if args.orden == 'perfil':
+        if args.token not in ('memoria', 'v4l2'):
+            sys.exit('Modo desconocido')
+        try:
+            os.environ.pop('TQ_PC', None)
+            direct_plugins(Gst(), args.token)
+            space = os.statvfs('/dev/shm')
+            if space.f_bavail * space.f_frsize < ((24 if args.token == 'memoria' else 1) << 20):
+                raise RuntimeError('falta espacio en /dev/shm')
+            print(direct_profile(args.token))
+        except (OSError, RuntimeError, AttributeError) as e:
+            sys.exit('Salida directa no disponible. %s. No se cambió nada.' % e)
+        sys.exit(0)
     if args.orden:
         try:
             sys.exit(link(args.token, DATA))
@@ -4370,6 +4704,30 @@ if version(sys.argv[1]) > version(sys.argv[2]):
     sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
 ' "$bin" "$tmp/bin"
 fi
+if [ -n "$mode" ]; then
+  for item in "$mainconf" "$mixconf"; do
+    if [ -e "$item" ] && ! grep -qx '# TQ Link virtual' "$item"; then
+      echo "Ya existe otra configuración en $item. No se cambió nada."
+      exit 1
+    fi
+  done
+  if [ -e "$profile" ] && ! grep -qF 'socket-path=/run/tq-programa/audio ' "$profile"; then
+    echo "Ya existe otro perfil con ese nombre. No se cambió nada."
+    exit 1
+  fi
+  python3 -I -B "$tmp/bin" perfil "$mode" > "$tmp/perfil"
+  grep -qF 'socket-path=/run/tq-programa/audio ' "$tmp/perfil" || exit 1
+  printf '# TQ Link virtual\n[Service]\nEnvironment=TQ_VIRTUAL=%s\n' "$mode" > "$tmp/mainconf"
+  cp "$tmp/mainconf" "$tmp/mixconf"
+  cat >> "$tmp/mixconf" <<'FIN_VIRTUAL'
+RuntimeDirectory=tq-programa
+RuntimeDirectoryMode=0700
+ReadWritePaths=/dev/shm
+UMask=0077
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
+FIN_VIRTUAL
+  if [ "$mode" = v4l2 ]; then echo "DeviceAllow=/dev/video42 rw" >> "$tmp/mixconf"; fi
+fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
   mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
@@ -4382,6 +4740,17 @@ salida() {
 if [ -f "$bin" ] && ! cmp -s "$bin" "$tmp/bin"; then
   guardar 2>/dev/null || echo "OJO: no se pudo guardar la versión anterior."
 fi
+if [ -f "$mixconf" ] || [ -n "$mode" ]; then
+  # El servicio anterior debe soltar la memoria con su propia versión y sus propios permisos.
+  systemctl stop tq-link tq-recuadro.socket tq-recuadro.service 2>/dev/null || true
+  retirar_perfil
+fi
+if [ -n "$mode" ]; then
+  mkdir -p "$unit.d" "$inset.d" "$profiles"
+  install -m 644 "$tmp/perfil" "$profile"
+  install -m 644 "$tmp/mainconf" "$mainconf"
+  install -m 644 "$tmp/mixconf" "$mixconf"
+fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
@@ -4392,7 +4761,13 @@ systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
 systemctl stop tq-recuadro.service 2>/dev/null || true
 systemctl enable tq-recuadro.socket 2>/dev/null || true
-systemctl restart tq-recuadro.socket || echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
+if ! systemctl restart tq-recuadro.socket; then
+  if [ -n "$mode" ]; then
+    echo "Falló la salida directa. Usa este instalador con la opción normal."
+    exit 1
+  fi
+  echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
+fi
 systemctl restart tq-link
 sleep 4
 if systemctl is-active --quiet tq-link; then
@@ -4423,6 +4798,12 @@ socket.create_connection(("127.0.0.1", 1937), 2).close()
     sleep 1
   done
   echo "TQ Link $("$bin" --version) está listo. Ya recibe varias cámaras a la vez."
+  if [ -n "$mode" ]; then
+    echo "Prueba por $mode. Enciende primero las cámaras y elige TQ Link directo 1080p30 en BELABOX."
+    echo "Para volver al RTMP usa este archivo con la opción normal y el perfil h265_rtmp_localhost_publish_live_30fps."
+  elif [ $# != 0 ]; then
+    echo "En BELABOX elige h265_rtmp_localhost_publish_live_30fps."
+  fi
   echo "En los próximos 10 minutos abre TQ Link en tu teléfono y toca Buscar mi BELABOX."
 else
   echo "TQ Link no arrancó. Esto dice:"
