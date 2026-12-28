@@ -108,7 +108,15 @@ class Installer(unittest.TestCase):
             self.assertIn(b'limpiar-virtual', read(keeper))
             self.assertIn(b'RuntimeDirectoryMode=0700', read(keeper))
             self.assertTrue(os.path.isfile(profile))
-            self.assertNotEqual(self.sh()[0], 0)
+            before = [read(x) for x in (main, mix, keeper, profile)]
+            code, out = self.sh()           # el botón de la app no lleva opciones: actualizar conserva la salida elegida
+            self.assertEqual(code, 0, out)
+            self.assertIn('Se conserva la salida directa', out)
+            self.assertEqual(before, [read(x) for x in (main, mix, keeper, profile)])
+        with open(mix, 'w') as dest:
+            dest.write('[Service]\n')
+        self.assertNotEqual(self.sh()[0], 0)
+        os.remove(mix)
         self.assertEqual(self.sh('normal')[0], 0)
         self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
         self.assertEqual(self.sh('virtual')[0], 0)

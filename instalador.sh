@@ -19,6 +19,7 @@ keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
 mode=
+me=$([ -f "$0" ] && echo "$0" || echo install.sh)
 
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
@@ -34,7 +35,7 @@ retirar_perfil() {
   if [ -f "$profile" ] && grep -qF 'socket-path=/run/tq-programa/audio ' "$profile"; then rm -f "$profile"; fi
 }
 [ $# -le 1 ] || { echo "Usa una sola opción."; exit 1; }
-if [ -f "$mixconf" ] || [ "${1:-}" = virtual ] || [ "${1:-}" = v4l2 ]; then
+if [ -f "$mixconf" ] || [ -f "$mainconf" ] || [ "${1:-}" = virtual ] || [ "${1:-}" = v4l2 ]; then
   if pgrep -x belacoder >/dev/null 2>&1; then
     echo "Detén el directo en BELABOX antes de cambiar la salida."
     exit 1
@@ -65,8 +66,10 @@ elif [ "${1:-normal}" != normal ]; then
   echo "Opción desconocida: $1"
   exit 1
 elif [ $# = 0 ] && [ -f "$mixconf" ]; then
-  echo "Ya usas una salida especial. Indica virtual, v4l2 o normal para elegir la salida."
-  exit 1
+  # Actualizar no cambia lo que ya estaba elegido.
+  mode=$(sed -n 's/^Environment=TQ_VIRTUAL=\(memoria\|v4l2\)$/\1/p' "$mixconf" | head -n 1)
+  [ -n "$mode" ] || { echo "No reconozco $mixconf. No se cambió nada."; exit 1; }
+  echo "Se conserva la salida directa de prueba. Para quitarla: sudo sh $me normal"
 fi
 
 # Se revisa todo antes de tocar algo.
@@ -131,12 +134,12 @@ guardar() {
     cp "$tmp/old/unit" "$tmp/old/mdns" "$tmp/old/inset" "$tmp/old/door" "$saved/" && cp "$tmp/old/bin" "$saved/bin"
 }
 salida() {
-  [ -n "$back" ] || [ ! -s "$saved/bin" ] || echo "Para volver a la versión que tenías: sudo sh $([ -f "$0" ] && echo "$0" || echo install.sh) regresar"
+  [ -n "$back" ] || [ ! -s "$saved/bin" ] || echo "Para volver a la versión que tenías: sudo sh $me regresar"
 }
 if [ -f "$bin" ] && ! cmp -s "$bin" "$tmp/bin"; then
   guardar 2>/dev/null || echo "OJO: no se pudo guardar la versión anterior."
 fi
-if [ -f "$mixconf" ] || [ -n "$mode" ]; then
+if [ -n "$mode" ] || [ -f "$mixconf" ] || [ -f "$mainconf" ] || [ -f "$keeper" ]; then   # aunque una instalación haya quedado a medias
   # El servicio anterior debe soltar la memoria con su propia versión y sus propios permisos.
   systemctl stop tq-link tq-recuadro.socket tq-recuadro.service 2>/dev/null || true
   retirar_perfil
@@ -171,7 +174,7 @@ sostener() {
 }
 if ! systemctl restart tq-recuadro.socket || ! sostener; then
   if [ -n "$mode" ]; then
-    echo "Falló la salida directa. Usa este instalador con la opción normal."
+    echo "Falló la salida directa. Para volver a lo de siempre: sudo sh $me normal"
     exit 1
   fi
   echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."

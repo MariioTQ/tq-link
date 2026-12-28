@@ -4862,7 +4862,6 @@ class Trial:
     """`sudo tq-link medir`: dos cámaras de mentira contra el mezclador de verdad, con el chip de verdad y sin tocar tu directo.
     Compara lo que cuesta achicar con el procesador y con el achicador del chip."""
     SECONDS, SETTLE = 10, 4
-    USAGE = '/sys/fs/cgroup/system.slice/tq-recuadro.service/cpu.stat'
 
     def __init__(self):
         self.gst, self.pc = Gst(), os.environ.get('TQ_PC')
@@ -4892,11 +4891,15 @@ class Trial:
             raise RuntimeError('el video de prueba salió incompleto')
         return config, frames
 
-    def used(self):
+    @staticmethod
+    def used():
+        """Segundos de procesador que lleva gastados el mezclador, sumando todos los núcleos."""
         try:
-            with open(self.USAGE) as f:
-                return int(f.readline().split()[1]) / 1e6
-        except (OSError, ValueError, IndexError):
+            pid = subprocess.run(['systemctl', 'show', '-p', 'MainPID', '--value', 'tq-recuadro.service'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2).stdout.decode().strip()
+            with open('/proc/%d/stat' % int(pid)) as f:
+                return sum(map(int, f.read().rsplit(')', 1)[1].split()[11:13])) / os.sysconf('SC_CLK_TCK')
+        except (OSError, ValueError, subprocess.SubprocessError):
             return None
 
     def run(self, films, rga):
@@ -4971,7 +4974,7 @@ class Trial:
         if not steady:
             raise RuntimeError('el mezclador no dio medidas')
         mean = {k: sum(m.get(k) or 0 for m in steady) / len(steady) for k in ('nuevos', 'pequena', 'sale', 'junta', 'copia', 'achica', 'calor')}
-        mean['cpu'] = 100 * (spent - before[1]) * 1000 / (now - before[0]) if None not in (spent, before[1]) else None
+        mean['cpu'] = 100 * (spent - before[1]) * 1000 / (now - before[0]) / os.cpu_count() if None not in (spent, before[1]) else None
         mean['chip'] = any(m.get('rga') for m in steady[-1:]) and any('con el chip' in x for x in told)
         return mean, [x for x in told if 'chip' in x or ' ms' in x]
 
@@ -5048,7 +5051,7 @@ def measure():
                 else:
                     print('  Con el %s: grande %.0f, chica %.0f cuadros, %.1f ms%s%s' % (
                         label, m['nuevos'], m['pequena'], m['junta'] + m['copia'] + m['achica'],
-                        ', ocupa %.0f %%' % m['cpu'] if m['cpu'] is not None else '', ', %.0f °C' % m['calor'] if m['calor'] else ''), flush=True)
+                        ', ocupa %.1f %% del procesador' % m['cpu'] if m['cpu'] is not None else '', ', %.0f °C' % m['calor'] if m['calor'] else ''), flush=True)
                 time.sleep(2)
             results.append(pair)
     except (OSError, RuntimeError) as e:

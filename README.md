@@ -4,7 +4,7 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para probar **1.7.1**, usa el botón **Actualizar Belabox** de la app 0.6.159 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.7.1.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
+Para probar **1.7.1**, usa el botón **Actualizar Belabox** de la app 0.6.160 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.7.1.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
 
     sudo sh tq-link-1.7.1.sh
     tq-link --version
@@ -86,7 +86,7 @@ Y se quita con `sudo tq-link chip no`. Cuenta desde la próxima vez que prendas 
 
 ### Salida directa experimental (desde la 1.7.0)
 
-Pruébala fuera de un directo y conserva el instalador. La primera vez que arrancas con el instalador sin opciones se usa RTMP. Si ya tienes la salida especial, indica el modo al actualizar.
+Pruébala fuera de un directo y conserva el instalador. La primera vez que arrancas con el instalador sin opciones se usa RTMP. Si ya tienes la salida especial, actualizar sin opciones la conserva.
 
 Con el PiP habitual, la Box comprime la mezcla en H.264, la envía al puerto local 1935 y vuelve a abrirla para codificar el directo. En la prueba, el mezclador entrega la imagen ya preparada y el sonido por memoria compartida. BELABOX hace la compresión final. Las entradas de las cámaras siguen en 1937 y se manejan con los mismos controles de Android.
 
