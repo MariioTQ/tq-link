@@ -172,11 +172,17 @@ sostener() {
     sleep 1
   done
 }
-if ! systemctl restart tq-recuadro.socket || ! sostener; then
-  if [ -n "$mode" ]; then
-    echo "Falló la salida directa. Para volver a lo de siempre: sudo sh $me normal"
-    exit 1
-  fi
+fallo=
+if [ -n "$mode" ] && { ! systemctl restart tq-recuadro.socket || ! sostener; }; then
+  # Que una prueba fallida nunca deje la Belabox sin TQ Link.
+  echo "Falló la salida directa. Se vuelve sola a la de siempre."
+  systemctl stop tq-recuadro.socket tq-recuadro.service 2>/dev/null || true
+  retirar_perfil
+  systemctl daemon-reload
+  fallo=1
+  mode=
+fi
+if [ -z "$mode" ] && ! systemctl restart tq-recuadro.socket; then
   echo "OJO: el recuadro no quedó disponible. Tus cámaras funcionan igual."
 fi
 systemctl restart tq-link
@@ -209,7 +215,10 @@ socket.create_connection(("127.0.0.1", 1937), 2).close()
     sleep 1
   done
   echo "TQ Link $("$bin" --version) está listo. Ya recibe varias cámaras a la vez."
-  if [ -n "$mode" ]; then
+  if [ -n "$fallo" ]; then
+    echo "La salida directa NO quedó. En BELABOX elige h265_rtmp_localhost_publish_live_30fps."
+    exit 1
+  elif [ -n "$mode" ]; then
     echo "Prueba por $mode. Enciende primero las cámaras y elige TQ Link directo 1080p30 en BELABOX."
     echo "Para volver al RTMP usa este archivo con la opción normal y el perfil h265_rtmp_localhost_publish_live_30fps."
   elif [ $# != 0 ]; then

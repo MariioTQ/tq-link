@@ -42,6 +42,12 @@ class Direct(unittest.TestCase):
         with patch.dict(os.environ, TQ_VIRTUAL='memoria'):
             with self.assertRaisesRegex(RuntimeError, 'perfiles distintos'):
                 tq.Mixer(None).build(dict(lienzo=[1280, 720], latencia=65, virtual='memoria'))
+            # El relevo no puede abrir el chip: ahí esas piezas no existen y no debe pedirlas
+            sees = SimpleNamespace(has=lambda n: not n.startswith('mpp'), c=SimpleNamespace(CDLL=Mock(side_effect=KeyError)))
+            with self.assertRaises(KeyError):           # pasó la revisión
+                tq.direct_plugins(sees, 'memoria')
+            with self.assertRaisesRegex(RuntimeError, 'faltan mppvideodec, mpph265enc$'):
+                tq.direct_plugins(sees, 'memoria', chip=True)
             with self.assertRaisesRegex(RuntimeError, 'faltan .*shmsink.*decodificador AAC'):
                 tq.direct_plugins(SimpleNamespace(has=lambda n: False), 'memoria')
 

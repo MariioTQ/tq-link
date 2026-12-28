@@ -369,6 +369,35 @@ class Cams(unittest.TestCase):
             self.assertEqual([tq.air(x, f.name) for x in ('wlan0', 'ap0', 'usb1', 'rara')],
                              [{'dbm': -56, 'ahorro': saves}, {'ahorro': saves}, {'dbm': -59, 'ahorro': saves}, {'ahorro': saves}])
 
+    def test_notices_a_new_address_right_away(self):
+        here, seen = {'wlan0': '192.168.1.114'}, {'wlan0': ['192.168.1.114/24'], 'wlan1': ['10.42.0.1/24'], 'state': 'connected'}
+
+        def cards(*args):
+            self.asked.append(args)
+            if 'device' in args and 'show' not in args:
+                return ['wlan0:wifi:%s:u-casa' % seen['state']]
+            return seen[args[-1]] if args[-1] in seen else ['casa', 'infrastructure']
+        cams = tq.Cameras(cards, lambda: self.xml, lambda dev: 5, lambda dev: {}, places=lambda: dict(here))
+        ips = lambda now: [n['ip'] for n in cams.read(now, False)['redes']]
+        self.assertEqual(ips(0), ['192.168.1.114'])
+        asked = len(self.asked)
+        self.assertEqual((ips(2), ips(14), len(self.asked)), (['192.168.1.114'], ['192.168.1.114'], asked))
+        here.clear()                                    # se apagó el hotspot
+        seen['state'] = 'disconnected'
+        self.assertEqual(ips(15), [])
+        here['wlan0'], seen['state'] = '192.168.191.23', 'connecting (getting IP configuration)'
+        self.assertEqual(ips(17), [])                   # ya tiene dirección, pero NetworkManager todavía no lo dice
+        seen['state'], seen['wlan0'] = 'connected', ['192.168.191.23/24']
+        self.assertEqual(ips(19), ['192.168.191.23'])
+        # Si NetworkManager nunca la da por buena no se le pregunta a cada rato
+        here['wlan0'], before = '192.168.191.99', len(self.asked)
+        seen['state'] = 'disconnected'
+        for now in range(20, 80):
+            cams.read(now, False)
+        self.assertLess(len(self.asked) - before, 12)
+        self.assertIsInstance(tq.places(), dict)
+        self.assertEqual(tq.places('/no/existe'), {})
+
     def test_the_wifi_stays_awake_only_if_asked(self):
         saves, orders, want, diary = {'wlan0': True, 'wlan1': True}, [], [False], []
 

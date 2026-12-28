@@ -94,6 +94,10 @@ class Installer(unittest.TestCase):
         code, out = self.sh('virtual', KEEPER='1')      # el relevo no abre: decirlo, no dar por buena la salida
         self.assertNotEqual(code, 0)
         self.assertIn('Falló la salida directa', out)
+        self.assertIn('está listo', out)                # y TQ Link sigue prendido, con la salida de siempre
+        self.assertIn('h265_rtmp_localhost_publish_live_30fps', out)
+        self.assertIn(b'restart tq-link\n', read(self.dir, 'log'))
+        self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
         self.assertEqual(self.sh('normal')[0], 0)
         self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
         for mode in ('virtual', 'v4l2'):

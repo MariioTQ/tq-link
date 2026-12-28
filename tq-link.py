@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.4'
+VERSION = '1.8.5'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -974,6 +974,22 @@ def nmcli(*args):
     return r.stdout.splitlines()
 
 
+def places(root='/sys/class/net'):
+    """{WiFi: su dirección} en este momento. Cuesta casi nada, así que se puede mirar a cada rato para notar que cambió."""
+    found = {}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for name in os.listdir(root):
+                if os.path.exists(os.path.join(root, name, 'wireless')) or os.path.exists(os.path.join(root, name, 'phy80211')):
+                    try:
+                        found[name] = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack('16s16x', name.encode()[:15]))[20:24])      # SIOCGIFADDR
+                    except OSError:
+                        pass        # sin dirección por ahora
+    except OSError:
+        pass
+    return found
+
+
 def band(device):
     """En qué banda está ese WiFi: 2.4 o 5 (GHz). None si el sistema no lo dice."""
     try:
@@ -1030,7 +1046,8 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False):
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}):
+        self.places, self.here, self.tries = places, {}, 0
         self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
         self.radios, self.woken, self.asked = [], set(), False
@@ -1094,12 +1111,18 @@ class Cameras:
         return out
 
     def read(self, now, video=True):
-        if now >= self.next or self.awake() != self.asked:
-            self.next, self.asked = now + 15, self.awake()
+        # Al reiniciarse el hotspot la dirección es otra: las cámaras no pueden esperar 15 s para saber a cuál mandar.
+        here = self.places()
+        if now >= self.next or here != self.here or self.awake() != self.asked:
+            self.tries = 0 if here != self.here else self.tries
+            self.next, self.asked, self.here = now + 15, self.awake(), here
             try:
                 self.nets = self.wifis()
             except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
                 self.nets = []
+            # NetworkManager tarda un momento en darla por conectada: se le vuelve a preguntar pronto, sin insistir para siempre.
+            if set(here.values()) - {n['ip'] for n in self.nets} and self.tries < 5:
+                self.next, self.tries = now + 2, self.tries + 1
             self.radios = [] if self.nets else self.signals()
         if not video:
             return {'redes': self.nets, 'radios': self.radios}
@@ -2098,8 +2121,9 @@ def direct_mode():
     return mode if mode in ('memoria', 'v4l2') else None
 
 
-def direct_plugins(g, mode):
-    """Comprueba las dos mitades del enlace antes de cambiar el perfil de BELABOX."""
+def direct_plugins(g, mode, chip=False):
+    """Comprueba las dos mitades del enlace antes de cambiar el perfil de BELABOX.
+    `chip`: también las piezas de Rockchip. Solo existen para quien puede abrir el chip, y el relevo no puede ni las usa."""
     decoder = next((x for x in ('avdec_aac', 'faad', 'fdkaacdec') if g.has(x)), None)
     names = ['appsrc', 'appsink', 'h264parse', 'aacparse', 'audioconvert', 'audioresample', 'shmsink', 'shmsrc',
              'queue', 'identity', 'volume', 'voaacenc', 'mpegtsmux', 'h265parse']
@@ -2110,7 +2134,7 @@ def direct_plugins(g, mode):
         with open('/sys/devices/virtual/video4linux/video42/name', encoding='utf-8') as f:
             if f.read().strip() != 'TQ Link':
                 raise RuntimeError('video42 no es la cámara virtual de TQ Link')
-    if not os.environ.get('TQ_PC'):
+    if chip:
         names += ['mppvideodec', 'mpph265enc', 'textoverlay']
     missing = [n for n in names if not g.has(n)]
     if not decoder:
@@ -5461,7 +5485,7 @@ async def main(a):
     server.video = Video(server.folder)
     server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
-    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake)))
+    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places)))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))
@@ -5512,7 +5536,7 @@ if __name__ == '__main__':
             sys.exit('Modo desconocido')
         try:
             os.environ.pop('TQ_PC', None)
-            direct_plugins(Gst(), args.token)
+            direct_plugins(Gst(), args.token, chip=True)
             space = os.statvfs('/dev/shm')
             if space.f_bavail * space.f_frsize < ((24 if args.token == 'memoria' else 1) << 20):
                 raise RuntimeError('falta espacio en /dev/shm')
