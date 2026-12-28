@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.1'
+VERSION = '1.8.2'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -549,11 +549,36 @@ class Phone:
             self.goal, self.next = dest, now + 8
             self.ask('startTunnel', {'address': dest[0], 'port': dest[1]})
 
+    ROOM = 4000     # la app corta la conexión si un informe pasa de 4096 letras
+
+    @staticmethod
+    def size(m):
+        """Las letras que cuenta la app, con lo que se le pone alrededor."""
+        return len(json.dumps(m, ensure_ascii=False, separators=(',', ':')).encode('utf-16-le', 'replace')) // 2 + 60
+
+    def fit(self, m):
+        """El informe de tus cámaras tiene que caber siempre. Si son muchas, se va primero lo que menos falta hace."""
+        inset = m.get('recuadro') or {}
+        if self.size(m) > self.ROOM - 400 and inset.get('intentos'):
+            m = {**m, 'recuadro': {**inset, 'intentos': []}}
+        if self.size(m) > self.ROOM - 400:
+            m = {k: v for k, v in m.items() if k != 'radios'}
+        first = [m.get('aire'), m.get('elegida'), inset.get('k'), m.get('voz')]
+        while self.size(m) > self.ROOM and m.get('entradas'):
+            spare = [i for i, e in enumerate(m['entradas']) if e['k'] not in first] or [len(m['entradas']) - 1]
+            m = {**m, 'entradas': [e for i, e in enumerate(m['entradas']) if i != spare[-1]]}
+        return m
+
     def tell_cameras(self):
         m = self.server.about_cameras()
         if m:
-            self.cameras = time.monotonic()
-            news = self.server.diary.since(self.told) if self.server.diary else []
+            self.cameras, m = time.monotonic(), self.fit(m)
+            room, news = self.ROOM - self.size(m) - 13, []
+            for row in self.server.diary.since(self.told) if self.server.diary else ():
+                room -= self.size(row) - 59
+                if room < 0:
+                    break           # lo demás va en el siguiente informe
+                news.append(row)
             if news:
                 m, self.told = {**m, 'sucesos': news}, news[-1][0]
             self.ask('cameras', m)

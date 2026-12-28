@@ -4,12 +4,12 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para probar **1.8.1**, usa el botón **Actualizar Belabox** de la app 0.6.162 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.8.1.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
+Para probar **1.8.2**, usa el botón **Actualizar Belabox** de la app 0.6.163 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.8.2.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
 
-    sudo sh tq-link-1.8.1.sh
+    sudo sh tq-link-1.8.2.sh
     tq-link --version
 
-Comprueba que diga `1.8.1`. La app 0.6.158 y las anteriores ofrecen la 1.6.0: con esas no uses su botón de actualizar ni el de volver. La versión de `main` es anterior y carece del recuadro.
+Comprueba que diga `1.8.2`. La app 0.6.158 y las anteriores ofrecen la 1.6.0: con esas no uses su botón de actualizar ni el de volver. La versión de `main` es anterior y carece del recuadro.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
@@ -102,10 +102,10 @@ Pruébala fuera de un directo y conserva el instalador. La primera vez que arran
 
 Con el PiP habitual, la Box comprime la mezcla en H.264, la envía al puerto local 1935 y vuelve a abrirla para codificar el directo. En la prueba, el mezclador entrega la imagen ya preparada y el sonido por memoria compartida. BELABOX hace la compresión final. Las entradas de las cámaras siguen en 1937 y se manejan con los mismos controles de Android.
 
-1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.8.1.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
+1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.8.2.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
 2. Enciende las cámaras con TQ Link y espera a que llegue su video. Actualiza el panel de BELABOX y elige **TQ Link directo 1080p30** en los perfiles personalizados. Haz una transmisión de prueba a tu monitor. Si el perfil no aparece, vuelve al modo normal.
 3. Con las dos a 1080p, 6 Mbps y el mismo búfer, graba una palmada, mueve las manos en ambas tomas y cambia de cámara diez veces. Prueba apagar y prender el recuadro. Desconecta y reconecta solo la pequeña, después prueba el dron en grande. Revisa la grabación y el Registro del PiP. Compara con RTMP a los mismos ajustes, en especial las imágenes nuevas, las pausas y la sincronía de la voz.
-4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.8.1.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
+4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.8.2.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
 
 **Límites.** La imagen se mantiene en 1920 × 1080 a 30 fps incluso con una sola cámara o una entrada de 720p. Se procesa audio AAC-LC mono o estéreo y se entrega sonido estéreo de 48 kHz. Si falta audio válido, se genera silencio. Las conexiones locales bajo `/run/tq-programa` son privadas para root y requieren que el codificador las pueda leer. Una confirmación significa que se entregó el cuadro a la salida local. La vista de OBS permite verificar que el codificador lo está leyendo.
 
@@ -113,7 +113,7 @@ En la bitácora busca «Lectores locales». Es normal que diga «sin lector» an
 
 El mezclador sigue activo al apagar el recuadro. Si pierde la pequeña intenta recuperarla sola. Desde la 1.7.1, BELABOX no lee del mezclador sino de un programa chico aparte, `tq-salida`. Si el mezclador truena o se reinicia TQ Link, ese programa sigue mandando la última imagen y silencio hasta 20 segundos, y el codificador no se entera. Mientras no haya imagen se reintenta cada 2 segundos como máximo. Si apagas todas las cámaras o se agota la espera, se cierra la conexión de memoria para que entre tu pantalla de espera. Puede ser necesario iniciar otra vez la transmisión de prueba tras recuperar el video. Cambiar el perfil en BELABOX requiere detener la transmisión. Mantén el modo habitual para directos importantes hasta validar todo esto en tu Orange Pi.
 
-**Opción avanzada.** `sudo sh tq-link-1.8.1.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
+**Opción avanzada.** `sudo sh tq-link-1.8.2.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
 
 ### Si vuelve a fallar
 
@@ -163,7 +163,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Al actualizar se guarda completa la versión que tenías. Si la nueva te falla, regresa a ella con el mismo archivo, sin internet y con tus ajustes:
 
-    sudo sh tq-link-1.8.1.sh regresar
+    sudo sh tq-link-1.8.2.sh regresar
 
 Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
 
@@ -171,7 +171,7 @@ Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva,
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.8.1.sh quitar
+    sudo sh tq-link-1.8.2.sh quitar
 
 ## Ver qué hace
 

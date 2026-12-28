@@ -774,6 +774,37 @@ class Live(unittest.TestCase):
 
 
 class Bitacora(unittest.TestCase):
+    def test_the_report_always_fits(self):
+        """La app corta la conexión con un informe de más de 4096 letras. Con la bitácora llena entraba y salía sin parar."""
+        def letters(m):
+            return len(json.dumps(m, ensure_ascii=False, separators=(',', ':')).encode('utf-16-le')) // 2
+
+        def entry(n):
+            return {'k': 'k7m2p-d%06d' % n, 't': 'dji', 'con': True, 'ok': True, 'kbps': 6123, 'ancho': 1920, 'alto': 1080, 'fps': 30, 'audio': True,
+                    'iniciando': False, 'cortes': 12, 'corte': 'desconexion', 'sinVideoMs': 0, 'pausaEntradaMs': 310, 'pausaBuferMs': 120, 'oye': False,
+                    'tarde': 310, 'espera': 1500, 'mal': None, 'n': 'Osmo Pocket 3 \U0001f3a5'}
+        for cams in (1, 3, 14):
+            with self.subTest(camaras=cams), tempfile.TemporaryDirectory() as folder:
+                state = {'aire': 'k7m2p-d000003', 'elegida': 'k7m2p-d000003', 'voz': None, 'entradas': [entry(n) for n in range(cams)],
+                         'recuadro': {'on': True, 'k': 'k7m2p-d000007', 'intentos': ['copia · ' + 'x' * 180] * 3, 'prueba': 'y' * 200},
+                         'radios': [{'ghz': 5, 'dbm': -61, 'cal': 70}] * 3}
+                diary = tq.Diary(folder)
+                for n in range(150):
+                    diary.add('%d \U0001f3a5 "Recuadro" ' % n + 'ñ' * (n * 7 % 190))
+                server, sent = types.SimpleNamespace(diary=diary, about_cameras=lambda: state), []
+                p = tq.Phone(server, types.SimpleNamespace(send=lambda m: sent.append(m)), '', '', 'uno', 'Poco', tq.Envelope('k', 'reto', 'nonce'))
+                for _ in range(400):
+                    p.tell_cameras()
+                self.assertLessEqual(max(len(m['tq'].encode('utf-16-le')) // 2 for m in sent), 4096)
+                self.assertLessEqual(max(map(letters, sent)), 8192)
+                got = [json.loads(m['tq'])['request']['data']['cameras'] for m in sent]
+                keys = {e['k'] for e in got[-1]['entradas']}
+                self.assertTrue(keys >= {e['k'] for e in state['entradas']} & {state['aire'], state['recuadro']['k']})
+                self.assertGreaterEqual(len(keys), min(cams, 8))
+                if cams < 14:       # con tantas cámaras puede no quedar lugar para la bitácora
+                    self.assertEqual([r[0] for m in got for r in m.get('sucesos', ())], list(range(1, 151)))       # completa, en orden y sin repetir
+                self.assertEqual(len(state['entradas']), cams)         # el informe de verdad no se toca
+
     def test_survives_a_restart_and_hides_addresses(self):
         with tempfile.TemporaryDirectory() as folder:
             d = tq.Diary(folder)
