@@ -51,6 +51,15 @@ class Pipe:
     abort = close
 
 
+def shot(body, kind=9):
+    """Cuándo se grabó lo que trae ese cuadro o ese pedacito de voz: una hora, o dos si viene con recuadro. El silencio no trae."""
+    if kind == 8:
+        return struct.unpack('!d', body[6:14]) if len(body) == 14 else ()
+    if body[9] < 100:
+        return struct.unpack('!d', body[10:18])
+    return [t for t in struct.unpack('!dd', body[10:26]) if t >= 0]
+
+
 class FakeMixer:
     """Hace lo que el mezclador de verdad: abre cada cámara en un ratito y regresa 30 cuadros por segundo, D ms después."""
     D = 250
@@ -59,7 +68,10 @@ class FakeMixer:
         self.rig, self.fps, self.late, self.asked, self.bad, self.transport = rig, fps, late, asked, bad, Pipe()
         self.on, self.stuck, self.gens, self.fed, self.laid = True, False, {}, {}, None
         self.n = self.sent = 0
-        self.ready = []
+        self.taken = {}                         # cuándo se grabó lo último de cada cámara
+        self.drawn = {'main': (0, -1), 'inset': (0, -1)}         # lo que está dibujado en cada lugar: su generación y esa hora
+        self.baking = collections.deque(maxlen=3)       # lo que dibuja sale codificado un poco después
+        self.ready, self.said, self.mute = [], None, False
         self.began = self.told = rig.now
         self.boot, self.awake, self.early = rig.now + boot, False, 0       # cuánto tarda en cargar, y lo que le mandaron antes
 
@@ -67,6 +79,7 @@ class FakeMixer:
         self.early += not self.awake and kind != b'J'
         if kind == b'C':
             self.gens[slot], self.fed[slot] = [int(at), float('inf')], None
+            self.taken.pop(slot, None)          # sigue dibujada la de antes, hasta que abra la nueva
         elif kind == b'X':
             self.gens.pop(slot, None)
             self.fed.pop(slot, None)
@@ -75,6 +88,7 @@ class FakeMixer:
                 assert body[0] >> 4 == 1, 'cada cámara empieza en un cuadro completo'
                 self.gens[slot][1] = self.rig.now + 60
             self.fed[slot] = at
+            self.taken[slot] = struct.unpack('!d', body[10:18])[0]
         else:
             m = json.loads(body)
             if 'lienzo' in m:
@@ -100,7 +114,17 @@ class FakeMixer:
             if self.n == 0:
                 inset.hear(b'C', 0, AVC[5:])
             key = self.n % 30 == 0
-            inset.hear(b'V' if key else b'v', self.began + self.n * 1000 / self.fps, struct.pack('!IB', self.n, 100 + self.laid['main'] * 10 + self.laid['inset'] + 1))
+            for place in ('main', 'inset'):
+                slot = self.laid[place]
+                if slot in self.gens and self.gens[slot][1] <= now and slot in self.taken:     # si no, sigue lo que ya estaba dibujado
+                    self.drawn[place] = self.gens[slot][0], self.taken[slot]
+            self.baking.append((self.drawn['main'], self.drawn['inset'] if self.laid['inset'] >= 0 else (0, -1)))
+            (big, main), (small, over) = self.baking[0]
+            if (big, small) != self.said and not self.mute:
+                self.said = big, small
+                inset.hear(b'J', 0, json.dumps({'grande': big, 'pintado': small}).encode())
+            inset.hear(b'V' if key else b'v', self.began + self.n * 1000 / self.fps, struct.pack('!IB', self.n, 100 + self.laid['main'] * 10 + self.laid['inset'] + 1)
+                       + struct.pack('!dd', main, over))
             self.n += 1
         if self.on and now - self.told >= 1000:
             m = {'listos': [g for g, t in self.gens.values() if t <= now], 'atraso': self.late, 'fps': self.n - self.sent}
@@ -153,10 +177,10 @@ class Rig:
             t = (self.now - c.t0) * c.speed - c.lag
             while c.n * 100 / 3 <= t:
                 key = c.n % c.gop == 0
-                self.put(c, 9, int(c.n * 100 / 3), (b'\x17' if key else b'\x27') + b'\1\0\0\0' + struct.pack('!IB', c.n, c.id) + bytes(9000 if key else 400))
+                self.put(c, 9, int(c.n * 100 / 3), (b'\x17' if key else b'\x27') + b'\1\0\0\0' + struct.pack('!IBd', c.n, c.id, self.now) + bytes(9000 if key else 400))
                 c.n += 1
             while c.audio and c.a * 64 / 3 <= t:
-                self.put(c, 8, int(c.a * 64 / 3), b'\xaf\x01' + struct.pack('!I', c.a))
+                self.put(c, 8, int(c.a * 64 / 3), b'\xaf\x01' + struct.pack('!Id', c.a, self.now))
                 c.a += 1
         if int(self.now) % 100 == 0:
             if self.s.tick():
@@ -335,7 +359,7 @@ class Air(unittest.TestCase):
         rig.run(4)
         self.assertEqual(rig.air(), A)
         self.assertTrue(rig.s.report()['entradas'][0]['oye'])
-        self.assertGreater(sum(b[:2] == b'\xaf\x01' and len(b) == 6 for _, _, _, b in rig.run(2)), 80)   # audio de verdad, no silencio
+        self.assertGreater(sum(b[:2] == b'\xaf\x01' and len(b) == 14 for _, _, _, b in rig.run(2)), 80)   # audio de verdad, no silencio
         self.check(rig)
 
     def test_same_camera_again(self):
@@ -574,8 +598,8 @@ class Buffer(unittest.TestCase):
             rig.s.order(m)
             rig.run(8)
             _, _, ts, b = next(x for x in reversed(rig.out) if x[1] == 9 and len(x[3]) > 300)
-            _, _, heard, a = next(x for x in reversed(rig.out) if x[1] == 8 and len(x[3]) == 6)
-            self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:])[0] * 64 / 3)), 5)
+            _, _, heard, a = next(x for x in reversed(rig.out) if x[1] == 8 and len(x[3]) == 14)
+            self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:6])[0] * 64 / 3)), 5)
             self.assertLess(abs(self.delay(rig) - wait), 40)
 
     def test_changed_while_on_air(self):
@@ -781,7 +805,11 @@ class Covered(unittest.TestCase):
     def silent(self, out):
         return all(b[2:] == tq.quiet(AAC)[0][2:] for _, k, _, b in out if k == 8 and b[1] == 1)
 
-    def even(self, out, most=130):
+    def old(self, out, asked):
+        """Cuánto antes de pedirlo se grabó la imagen más vieja que se enseñó. Lo que tapabas nunca se debe ver."""
+        return max([asked - taken for _, k, _, b in out if k in (8, 9) and b[1] == 1 and b not in self.BLACK for taken in shot(b, k)], default=0)
+
+    def even(self, out, most=140):
         for kind in (8, 9):
             at = [ts for _, k, ts, b in out if k == kind and b[1] == 1]
             self.assertFalse([b - a for a, b in zip(at, at[1:]) if not 0 < b - a <= most])
@@ -816,8 +844,8 @@ class Covered(unittest.TestCase):
         self.assertTrue(all(self.seen(r.out[since:])) and self.silent(r.out[since:]))
         back = len(r.out)
         r.s.order({'tapado': False})
-        r.run(1)
-        new = [b for _, k, _, b in r.out[back:] if k == 9]
+        r.run(2.5)
+        new = [b for _, k, _, b in r.out[back:] if k == 9 and b not in self.BLACK]
         self.assertEqual((new[0][1], new[1][0], new[1][9]), (0, 0x17, 1))        # encabezado, cuadro completo y ya es la otra
         self.assertFalse(self.silent(r.out[back:]))
         r.run(4)
@@ -874,6 +902,103 @@ class Covered(unittest.TestCase):
         self.assertEqual(sum(k == 18 and ts == 0 for _, k, ts, _ in r.out), 2)
         self.assertTrue(all(self.seen(r.out)) and self.silent(r.out))
 
+    def test_never_an_image_from_before(self):
+        """Al destapar solo sale lo que se grabó después de pedirlo: ni lo del búfer, ni la última imagen de una cámara que se cortó."""
+        for inset in (False, True):
+            for wait in (0, 1500):
+                with self.subTest(recuadro=inset, bufer=wait):
+                    r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True, buferes={A: wait, B: wait}, recuadro={'on': inset, 'k': B})
+                    cams = [r.cam(k, gop=60) for k in (A, B)]
+                    r.run(8)
+                    r.s.order({'tapado': True})
+                    r.run(3.3)
+                    back, asked = len(r.out), r.now
+                    r.s.order({'tapado': False})
+                    self.assertTrue(r.s.report()['destapa'])
+                    r.run(6)
+                    self.assertEqual((self.seen(r.out)[-1], r.s.report()['destapa'], r.s.report()['tapado']), (False, False, False))
+                    self.assertLessEqual(self.old(r.out[back:], asked), 0)
+                    first = next(t for t, k, _, b in r.out[back:] if k == 9 and b not in self.BLACK)
+                    self.assertLess(first - asked, wait + 2100)        # lo que tarda el búfer y el próximo cuadro completo
+                    # Se cortan las dos estando tapado, pides destapar y vuelven
+                    r.s.order({'tapado': True})
+                    r.run(1)
+                    for c in cams:
+                        c.on = False
+                    r.run(4)
+                    back, asked = len(r.out), r.now
+                    r.s.order({'tapado': False})
+                    r.run(5)
+                    self.assertTrue(all(self.seen(r.out[back:])))
+                    self.assertTrue(r.s.report()['negro'])
+                    for c in cams:
+                        r.s.leave(c.link)
+                    for k in (A, B):
+                        r.cam(k, gop=60)
+                    r.run(12)
+                    self.assertEqual((r.closed, self.seen(r.out)[-1], r.s.report()['tapado']), (0, False, False))
+                    self.assertLessEqual(self.old(r.out[back:], asked), 0)
+
+    def test_the_mixer_repeats_what_it_had(self):
+        """El mezclador sigue dando su última imagen hasta que le llega un cuadro completo nuevo: esa no se enseña, se pida cuando se pida."""
+        r = Insets('smooth').on()
+        for part in range(8):
+            r.s.order({'tapado': True})
+            r.run(1.9)
+            back, asked = len(r.out), r.now
+            r.s.order({'tapado': False})
+            r.run(4.3 + part / 4)
+            self.assertFalse(self.seen(r.out)[-1])
+            self.assertLessEqual(self.old(r.out[back:], asked), 0)
+        self.assertEqual((r.closed, len(r.mixers)), (0, 1))
+
+    def test_belabox_comes_back_while_uncovering(self):
+        """Sin señal no hay qué destapar, pero al volver tampoco entra con lo que venía en el búfer."""
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True, buferes={A: 7000})
+        r.cam(A)
+        r.run(10)
+        r.s.order({'tapado': True})
+        r.run(1)
+        answer, r.belabox = r.belabox, lambda: None
+        r.s.out.transport.close()
+        back, asked, closed = len(r.out), r.now, r.closed
+        r.s.order({'tapado': False})
+        r.run(5.5)
+        self.assertEqual((r.s.report()['tapado'], r.s.cameras[A].old), (False, True))
+        r.belabox = answer
+        r.run(6)
+        self.assertEqual((r.closed, self.seen(r.out)[-1]), (closed, False))
+        self.assertLessEqual(self.old(r.out[back:], asked), 0)
+
+    def test_nobody_comes_back(self):
+        """Con el recuadro puesto y sin cámaras: 20 s en negro y tu pantalla de espera, nunca lo último que se vio."""
+        r = Insets('smooth').on()
+        r.s.order({'tapado': True})
+        r.run(2)
+        for c in r.cams.values():
+            c.on = False
+        r.run(4)
+        back = len(r.out)
+        r.s.order({'tapado': False})
+        r.run(19)
+        self.assertEqual(r.closed, 0)
+        r.run(4)
+        self.assertEqual((r.closed, r.s.report()['tapado']), (1, False))
+        self.assertTrue(all(self.seen(r.out[back:])))
+
+    def test_changed_your_mind(self):
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True, buferes={A: 1000})
+        r.cam(A)
+        r.run(5)
+        r.s.order({'tapado': True})
+        since = len(r.out)
+        r.run(2)
+        r.s.order({'tapado': False})
+        r.run(.3)
+        r.s.order({'tapado': True})
+        r.run(10)
+        self.assertEqual((r.s.report()['destapa'], r.s.report()['negro'], all(self.seen(r.out[since:]))), (False, True, True))
+
     def test_remembered_until_the_box_is_turned_off(self):
         with tempfile.TemporaryDirectory() as folder:
             video = tq.Video(folder)
@@ -905,7 +1030,7 @@ class Covered(unittest.TestCase):
         self.assertTrue(all(self.seen(r.out[since:])))
         back = len(r.out)
         r.s.order({'tapado': False})
-        r.run(3)
+        r.run(4.5)
         new = [b for _, k, _, b in r.out[back:] if k == 9 and b not in self.BLACK]
         self.assertEqual((new[0][1], new[1][0]), (0, 0x17))
         self.assertEqual(Insets.who(r), (A, B))
@@ -974,6 +1099,7 @@ class Insets(unittest.TestCase):
         r = self.on()
         i = r.s.inset
         a, b = i.slots[A].gen, i.slots[B].gen
+        r.mixers[0].mute = True                     # aquí las confirmaciones las da la prueba
         i.news({'grande': a, 'pintado': b}, r.now)
         r.s.order({'aire': B})
         self.assertEqual((self.who(r), r.air()), ((A, B), A))
@@ -1290,6 +1416,7 @@ class Insets(unittest.TestCase):
     def test_repeating_previous_view_falls_back_to_new_direct_source(self):
         r = self.on()
         i = r.s.inset
+        r.mixers[0].mute = True
         i.news({'grande': i.slots[A].gen, 'pintado': i.slots[B].gen}, r.now)
         r.s.order({'aire': B})
         r.run(1.8)
@@ -1428,6 +1555,7 @@ class Insets(unittest.TestCase):
         r = self.on()
         inset = r.s.inset
         old = inset.slots[B].gen
+        r.mixers[0].mute = True
         inset.news({'pintado': old}, r.now)
         self.assertTrue(inset.painted())
         r.cam(B)
@@ -2120,7 +2248,7 @@ class Stability(unittest.TestCase):
         r.run(8)
         self.assertEqual(r.closed, 0)
         Air.check(self, r, start, gap=100)
-        self.assertEqual(q.queued, sum(len(b) for _, _, b in q.line))
+        self.assertEqual(q.queued, sum(len(b) for _, _, b, _ in q.line))
 
     def test_max_pending_and_abort(self):
         c = tq.Chunks()

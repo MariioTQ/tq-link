@@ -28,7 +28,7 @@ class Session:
         self.rig = r = Rig(aire=d.choice((A, None)), tipos={A: 'dji', B: 'dji', DRON: 'fly'}, registrada=True, respaldo=d.random() < 0.8,
                            voz=d.choice((None, A, B)), solo=d.random() < 0.3, recuadro={'on': d.random() < 0.7, 'k': d.choice(KEYS)},
                            buferes={k: d.choice((0, 0, 300, 500, 1500)) for k in KEYS}, autos=[k for k in KEYS if d.random() < 0.5])
-        self.log, self.still, self.hush, self.worst, self.covers = [], 0, 0, [0, 0], []
+        self.log, self.still, self.hush, self.worst, self.covers, self.asked = [], 0, 0, [0, 0], [], []
         plain = r.step
 
         def step():
@@ -58,7 +58,8 @@ class Session:
         """Cada décima de segundo: si hay una cámara sana, tiene que verse algo nuevo y oírse una voz."""
         r, s, now = self.rig, self.rig.s, self.rig.now
         well = [k for k, c in r.cams.items() if c.on and not c.held and c.link.camera and k not in s.off and s.cameras.get(k)
-                and s.cameras[k].good and now - s.cameras[k].good > 1000 and s.cameras[k].alive(now)]
+                and s.cameras[k].good and now - s.cameras[k].good > 1000 and s.cameras[k].alive(now)
+                and not s.cameras[k].old]             # recién destapado, todavía no manda un cuadro completo nuevo
         on = s.out and s.out.on
         if s.hidden:                                # tapado: negro parejo aunque no haya cámaras
             self.still = self.hush = 0
@@ -69,7 +70,7 @@ class Session:
             return
         should = well and (s.spare or s.chosen in well or not s.chosen)
         self.still = self.still + 100 if should and (not on or now - s.real > 400) else 0
-        heard = [k for k in well if s.cameras[k].aac and now - s.cameras[k].sound < 200]
+        heard = [k for k in well if s.cameras[k].aac and now - s.cameras[k].sound < 200 and s.cameras[k].taken >= s.clean]
         should = s.voice in heard or not (s.voice and s.only) and any(s.cameras[k].kind != 'fly' for k in heard) and \
             (s.spare or s.air and s.air.key in heard and s.air.kind != 'fly')
         self.hush = self.hush + 100 if should and on and now - s.spoke > 400 else 0
@@ -96,7 +97,7 @@ class Session:
         elif q < 0.32:
             order = {'apagadas': [k for k in KEYS if d.random() < 0.2]}
         elif q < 0.36:
-            order = {'tapado': not s.hidden}
+            order = {'tapado': len(self.covers) % 2 == 0}
         elif q < 0.38:
             order = {'buferes': {k: d.choice((0, 0, 300, 500, 1500, 3000)) for k in KEYS}, 'autos': [k for k in KEYS if d.random() < 0.5]}
         elif q < 0.40:
@@ -159,6 +160,8 @@ class Session:
             self.note(order)
             if 'tapado' in order:
                 self.covers.append(len(r.out))
+                if not order['tapado']:
+                    self.asked.append(r.now)
             s.order(order)
         r.run(d.choice((0.1, 0.3, 1, 3, 10)))
 
@@ -169,8 +172,9 @@ class Session:
         r.kind = {}
         r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'solo': False, 'buferes': {k: 500 for k in KEYS},
                    'autos': [k for k in KEYS if self.dice.random() < 0.5], 'recuadro': {'on': True, 'k': B}})
-        if r.s.hidden:
+        if len(self.covers) % 2:
             self.covers.append(len(r.out))
+            self.asked.append(r.now)
             r.s.order({'tapado': False})
         for key in (A, B):
             self.connect(key)
@@ -210,6 +214,10 @@ class Session:
                 fresh = b[1] == 0
             elif kind == 8 and hidden and b[1] == 1:
                 assert b[2:] in SILENCE, 'se oyó una cámara estando tapado, en %.1f' % ((now - 1e6) / 1000)
+            if kind in (8, 9) and b[1] == 1 and not black:
+                asked = max((t for n, t in zip(self.covers[1::2], self.asked) if n <= i), default=0)
+                old = asked - min(base.shot(b, kind), default=asked)
+                assert old <= 0, 'salió algo (%d) de %d ms antes de destapar, en %.1f' % (kind, old, (now - 1e6) / 1000)
 
     def play(self, events=60):
         for _ in range(events):

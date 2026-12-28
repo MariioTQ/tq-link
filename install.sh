@@ -119,7 +119,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.0'
+VERSION = '1.8.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1509,7 +1509,7 @@ class Camera:
         self.wait = 0                # su búfer, en milisegundos
         self.auto, self.extra = False, 0.0      # búfer automático: lo que ya creció solo, encima de lo que elegiste
         self.busy = float('-inf')    # la última vez que ese extra hizo falta
-        self.line = collections.deque()   # lo que ya llegó y espera su hora: (hora, tipo, contenido)
+        self.line = collections.deque()   # lo que ya llegó y espera su hora: (hora, tipo, contenido, su propio reloj)
         self.start()
 
     def start(self):
@@ -1529,6 +1529,9 @@ class Camera:
         self.count = [0, 0]          # cuadros y bytes de este segundo
         self.fps = self.kbps = 0.0
         self.gop = None              # todo desde su último cuadro completo: con eso entra sin esperar al siguiente
+        self.base = [0]              # la hora de aquí a la que su reloj marcaba cero, sin sumarle búfer ni retrasos
+        self.taken = float('-inf')   # cuándo se grabó lo último que salió de la fila
+        self.old = False             # su último cuadro completo es de cuando el directo estaba tapado
 
     def reconnect(self):
         self.received = self.keyframe = float('-inf')
@@ -1538,7 +1541,7 @@ class Camera:
         # Lo ya recibido aún pertenece a la conexión anterior. No mezclar sus
         # encabezados con los de la nueva ni vaciar varios segundos de video.
         if self.line[-1][1] != 0:
-            self.line.append((self.line[-1][0], 0, b''))
+            self.line.append((self.line[-1][0], 0, b'', None))
         self.arrivals = Pauses()
         self.offset = self.lag = self.good = self.floor = None
         self.last, self.least = float('-inf'), float('inf')
@@ -1551,6 +1554,7 @@ class Camera:
             # El primer paquete puede tardar más de diez segundos. Un reloj nuevo
             # tampoco debe heredar las medidas de retraso de la sesión anterior.
             self.offset = self.floor = now - ts
+            self.base = [self.floor]      # lo que ya está en la fila se queda con la del reloj anterior
             self.turn, self.least = now, float('inf')
             self.missed = [0] * 10
             self.worst, self.half = [0] * 10, (float('-inf'), 0, float('inf'))
@@ -1566,7 +1570,7 @@ class Camera:
                 self.offset += 20
             self.floor = min(self.floor + 20, self.offset)
             self.turn, self.least = now, float('inf')
-        self.floor = min(self.floor, self.offset)
+        self.floor = self.base[0] = min(self.floor, self.offset)
         # Descontar la protección disponible al llegar, antes de que grow cambie el búfer.
         # Un aumento posterior no arregla un tirón que ya se vio.
         self.worst[-1] = max(self.worst[-1], now - ts - self.floor)
@@ -1592,7 +1596,7 @@ class Camera:
         self.move(much)
 
     def move(self, much):
-        self.line = collections.deque((at + much, kind, body) for at, kind, body in self.line)
+        self.line = collections.deque((at + much, *rest) for at, *rest in self.line)
 
     def there(self):
         """Sigue conectada, o se acaba de ir y todavía queda algo suyo en la fila."""
@@ -2300,7 +2304,7 @@ class Keeper:
     def __init__(self, gst, mode):
         self.gst, self.mode, self.delay = gst, mode, 65
         self.fresh, self.lock = queue.Queue(SLOTS * 2), threading.Lock()
-        self.program = self.peer = self.last = None
+        self.program = self.peer = self.last = self.stale = None
         self.dark, self.turn = [], 0            # con lo que se tapa
         self.sent, self.seen = collections.deque(), ms()
         self.covered = self.shaded = False      # tapado: lo que se pidió y lo que ya salió
@@ -2380,7 +2384,7 @@ class Keeper:
                 elif kind == b'T':
                     # Aquí y no en el mezclador: así sigue tapado aunque ese truene o se vuelva a abrir.
                     if self.covered and not slot:
-                        self.seen = ms()
+                        self.seen, self.stale = ms(), self.last     # la que quedó de antes ya no se enseña
                     self.covered = bool(slot)
                 elif kind == b'X':
                     print('Salida directa: terminó', file=sys.stderr, flush=True)
@@ -2401,7 +2405,8 @@ class Keeper:
 
     def push(self, tag):
         """Entrega la última imagen. Se manda la misma memoria con otra hora: nunca se modifica después de salir."""
-        g, covered, picture = self.gst, self.covered, self.last
+        g, picture = self.gst, self.last
+        covered = self.covered or picture is self.stale
         if covered:
             self.turn = (self.turn + 1) % Cover.MANY
             if len(self.dark) < Cover.MANY:             # uno por cuadro, para no detener la salida
@@ -3883,7 +3888,7 @@ class Inset:
         log('Recuadro fuera: sigue la cámara directa')
         s.cut = True
         if s.air and not s.hidden:
-            s.frozen = s.air.still
+            s.frozen = None if s.air.old else s.air.still
             if s.air.gop and s.air.avc:
                 group = s.air.gop
                 # Si el último cuadro completo acaba de llegar, hay un hueco
@@ -3984,7 +3989,8 @@ class Studio:
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
         self.real = self.spoke = float('-inf')
-        self.hidden = None                # la tapa, mientras el directo está tapado
+        self.hidden = self.leaving = None         # la tapa, mientras el directo está tapado, y cuándo pediste quitarla
+        self.clean, self.sure = float('-inf'), None      # nada grabado antes de esa hora se enseña, y desde cuándo el mezclador ya va limpio
         self.inset = Inset(self)
 
     # --- Entradas ---
@@ -4075,8 +4081,9 @@ class Studio:
                 at += self.grow(camera, now - at, now)
         else:
             at = camera.line[-1][0] if camera.line else now
+        own = (ts, camera.base) if timed else None
         if not camera.line and at - now < 1:
-            return self.play(camera, kind, at, body)
+            return self.play(camera, kind, at, body, own)
         if (len(camera.line) >= self.FRAME_LIMIT or camera.queued + len(body) > self.QUEUE_LIMIT
                 or sum(c.queued for c in self.cameras.values()) + len(body) > self.TOTAL_LIMIT):
             log('Búfer lleno: se reconecta solo la entrada afectada')
@@ -4087,11 +4094,11 @@ class Studio:
                 link.transport.abort()
             return
         camera.queued += len(body)
-        camera.line.append((at, kind, body))
+        camera.line.append((at, kind, body, own))
         if len(camera.line) == 1:
             self.alarm(at)
 
-    def play(self, camera, kind, at, body):
+    def play(self, camera, kind, at, body, own=None):
         if kind == 0:   # aquí termina la parte guardada de la conexión anterior
             self.inset.discontinuity(camera)
             camera.playback = Pauses()
@@ -4100,6 +4107,8 @@ class Studio:
             if self.air is camera:
                 self.cut = True
             return
+        if own:
+            camera.taken = own[0] + own[1][0]
         (self.sound if kind == 8 else self.video)(camera, at, body)
 
     def flow(self):
@@ -4124,9 +4133,9 @@ class Studio:
 
     @staticmethod
     def next(camera):
-        at, kind, body = camera.line.popleft()
+        at, kind, body, own = camera.line.popleft()
         camera.queued -= len(body)
-        return kind, at, body
+        return kind, at, body, own
 
     def grow(self, camera, late, now):
         """Búfer automático. Llegó tarde y la imagen ya se detuvo ese tanto: en vez de saltarse lo que venía, se queda así de atrás,
@@ -4174,13 +4183,13 @@ class Studio:
             while camera.line and camera.line[0][0] <= now:
                 skipped.append(self.next(camera))
             # De lo saltado se aprovecha desde el último cuadro completo: así la imagen brinca al presente sin quedarse quieta.
-            start = max((i for i, (kind, _, body) in enumerate(skipped) if kind == 9 and len(body) > 5 and body[0] >> 4 == 1 and body[1] == 1), default=0)
+            start = max((i for i, (kind, _, body, _) in enumerate(skipped) if kind == 9 and len(body) > 5 and body[0] >> 4 == 1 and body[1] == 1), default=0)
             camera.lag = None
-            for i, (kind, at, body) in enumerate(skipped):
+            for i, (kind, at, body, own) in enumerate(skipped):
                 if kind == 0 or body[1:2] == b'\0':
-                    self.play(camera, kind, at, body)
+                    self.play(camera, kind, at, body, own)
                 elif kind == 9 and i >= start:
-                    self.play(camera, kind, at, body)
+                    self.play(camera, kind, at, body, own)
                 elif kind == 9:
                     self.inset.discontinuity(camera)
                     camera.gop = None
@@ -4219,6 +4228,9 @@ class Studio:
         camera.count[0] += 1
         if key:
             camera.still = body
+        if camera.taken < self.clean:     # de cuando estaba tapado: eso ya no se enseña, aunque salga después del búfer
+            return self.forget(camera)
+        camera.old = camera.old and not key
         if self.inset.link and (self.inset.live or camera is not self.air):
             # La directa ya sabe ponerse al día cuando viene siempre atrasada. Con el recuadro nadie más lo haría, y se quedaría fija.
             much = camera.always(now - at, now)
@@ -4239,6 +4251,8 @@ class Studio:
             camera.gop = None
         if not (self.out and self.out.on):
             return
+        if self.leaving is not None and self.clear(camera, key):
+            self.uncover()
         if self.inset.live:               # lo que se ve ya viene del mezclador
             if camera is self.air:
                 self.real = now
@@ -4306,19 +4320,49 @@ class Studio:
 
     def hide(self, on):
         """Tapa el directo sin cortarlo: imagen negra y silencio, aunque no haya ninguna cámara. Lo de adentro sigue andando."""
-        if on == bool(self.hidden):
+        if not on:
+            if self.hidden and self.leaving is None:
+                # La quita video(), con la primera imagen de ahora. Lo del búfer, o lo último de una cámara que se cortó,
+                # puede ser justo lo que estabas tapando.
+                self.leaving = self.clean = ms()
+                self.sure = None
+                for c in self.cameras.values():
+                    self.forget(c)
             return
-        log('Directo tapado' if on else 'Directo destapado')
-        now, self.hidden = ms(), Cover(self.dimensions[1] if self.dimensions else 1080) if on else None
+        self.leaving = None
+        if self.hidden:
+            return
+        log('Directo tapado')
+        self.hidden = Cover(self.dimensions[1] if self.dimensions else 1080)
         self.inset.cover()
-        if not (self.out and self.out.on):
-            return
-        self.spoke = float('-inf') if on else self.spoke      # el silencio empieza ya, sin esperar a que falte la voz
-        if on:
-            self.blacken(now)
-            return
-        # Si no hay ninguna cámara, se espera lo de siempre antes de soltar la señal, todavía en negro.
-        self.real = now
+        if self.out and self.out.on:
+            self.spoke = float('-inf')    # el silencio empieza ya, sin esperar a que falte la voz
+            self.blacken(ms())
+
+    def forget(self, camera):
+        camera.old, camera.gop = True, None
+        self.inset.discontinuity(camera)
+
+    def clear(self, camera, key):
+        """Mientras se destapa: ¿lo que se vería ya es de después de que lo pediste? video() solo deja pasar lo nuevo, pero
+        el mezclador repite su última imagen mientras no le llega otra: que confirme que ya dibujó lo nuevo de las dos."""
+        now, i = ms(), self.inset
+        if camera is not self.want(now):
+            return False
+        if not i.live and not i.virtual:
+            return key
+        small = i.partner(now) if i.conf['on'] else None
+        # A la chica se le espera un rato. Si no llega se destapa sin ella.
+        drawn = i.live and camera is self.air and 'grande' in i.state and i.main_ready() and (
+            i.painted() if i.seen else not small or now - self.leaving > 8000)
+        self.sure = (self.sure or now) if drawn else None
+        return bool(drawn and now - self.sure > i.delay + 100)
+
+    def uncover(self):
+        log('Directo destapado')
+        self.hidden = self.leaving = self.frozen = None
+        self.inset.cover()
+        self.real = ms()
         self.cut = self.cut or not self.inset.live
 
     def blacken(self, now):
@@ -4347,7 +4391,7 @@ class Studio:
         if not camera.aac:
             return
         camera.sound = now
-        if not (self.out and self.out.on) or self.hidden or camera is not self.talks(now):
+        if not (self.out and self.out.on) or self.hidden or camera.taken < self.clean or camera is not self.talks(now):
             return
         at -= self.epoch
         if at <= self.heard:
@@ -4421,11 +4465,13 @@ class Studio:
         """BELABOX aceptó la señal: van los encabezados y la última imagen completa."""
         now = ms()
         camera = self.want(now)
-        if not camera or not camera.still:
+        if not camera or not camera.still or camera.old and not self.hidden:
             return out.close()
         if camera.key == self.chosen:
             self.picked = False
         self.epoch, self.shown, self.heard = now, 0.0, 0.0
+        if self.hidden:
+            self.hidden = Cover(camera.height)
         first = self.hidden or camera
         self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, first.still, now, now
         self.header, self.voiced, self.wrong = first.avc, None, None
@@ -4457,7 +4503,10 @@ class Studio:
         now = ms()
         self.health(now)
         if not self.out:
-            return now >= self.again and self.want(now) is not None
+            if self.leaving is not None and now - self.leaving > 5000:
+                self.uncover()            # no hay señal que destapar
+            camera = self.want(now)
+            return bool(now >= self.again and camera and (self.hidden or not camera.old))
         if not self.out.on:
             if now - self.out.since > 6000:
                 self.out.transport.abort()
@@ -4466,12 +4515,17 @@ class Studio:
             self.out.transport.abort()   # BELABOX dejó de leer: se empieza de nuevo
             return False
         quiet_for = now - self.real
-        if self.hidden:
+        if self.leaving is not None:
+            quiet_for = min(quiet_for, now - self.leaving)
+        if self.hidden and self.leaving is None:
             self.blacken(now)
         elif quiet_for > (2500 if self.air and self.air.key in self.off and not self.usable(now) else self.HOLD):
             log('Sin cámaras: se suelta la señal')
+            self.hidden = self.leaving = None
             self.out.close()
             return False
+        elif self.hidden:
+            self.blacken(now)
         here = now - self.epoch
         if self.frozen and not self.hidden and quiet_for > self.FREEZE and here - self.shown > 200 and not self.inset.live:
             self.cut = True
@@ -4608,7 +4662,7 @@ class Studio:
         talker = self.talks(now)
         shown, how = self.showing(now)
         return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
-                'tapado': bool(self.hidden), 'negro': self.covered(),
+                'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
@@ -4651,7 +4705,7 @@ async def studio(port=Studio.PORT):
                     await s.open()
                 if s.inset.tick(ms()):
                     asyncio.ensure_future(s.inset.open())
-                now = (s.showing(ms()), s.inset.live and s.inset.painted(), s.covered())
+                now = (s.showing(ms()), s.inset.live and s.inset.painted(), s.covered(), s.leaving)
                 if ms() - said > 1000 or now != seen:
                     said, seen = ms(), now
                     print(json.dumps(s.report()), flush=True)
@@ -4773,7 +4827,7 @@ class Video:
         before, self.state = self.state or {}, state
         # El teléfono acaba de pedir algo, o cambió lo que se ve: se le dice luego luego.
         recovered, self.stale = self.stale, False
-        if (state.pop('orden', False) or recovered or any(state.get(k) != before.get(k) for k in ('aire', 'salida', 'negro'))
+        if (state.pop('orden', False) or recovered or any(state.get(k) != before.get(k) for k in ('aire', 'salida', 'negro', 'tapado', 'destapa'))
                 or state['recuadro']['estado'] != before.get('recuadro', {}).get('estado')):
             self.told()
 

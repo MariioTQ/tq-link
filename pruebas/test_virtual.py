@@ -126,7 +126,7 @@ class Direct(unittest.TestCase):
         g = SimpleNamespace(gst_buffer_new_allocate=lambda *a: [None], gst_mini_object_unref=freed.append,
                             gst_buffer_fill=lambda b, at, data, n: b.__setitem__(0, ctypes.cast(data, ctypes.POINTER(ctypes.c_ubyte))[0]),
                             gst_buffer_copy_region=lambda b, *a: b[0])
-        k = tq.Keeper(SimpleNamespace(c=ctypes, g=g, stamp=lambda b, at: (tq.ms(), b, at), buffer=lambda data: ['oscuro' if 16 <= min(data[:2073600]) and max(data) == 128 else 'otra cosa']), 'memoria')
+        k = tq.Keeper(SimpleNamespace(c=ctypes, g=g, stamp=lambda b, at: (tq.ms(), b, at), buffer=lambda data: ['oscuro' if 16 <= min(data[:2073600:997]) and max(data[::997]) == 128 else 'otra cosa']), 'memoria')
         k.HOLD, k.freed, k.left = 700, freed, threading.Event()
         heard = []
 
@@ -164,6 +164,12 @@ class Direct(unittest.TestCase):
         self.addCleanup(quiet.__exit__, None, None, None)
         threading.Thread(target=run, daemon=True).start()
         return k, folder.name, out, heard
+
+    @staticmethod
+    def wait(ready, most=2):
+        until = time.monotonic() + most
+        while not ready() and time.monotonic() < until:
+            time.sleep(.005)
 
     def relay(self, folder):
         m = SimpleNamespace(gst=SimpleNamespace(c=ctypes, g=SimpleNamespace(
@@ -209,7 +215,7 @@ class Direct(unittest.TestCase):
         time.sleep(.02)
         since = len(out)
         first.push(2)
-        time.sleep(.05)
+        self.wait(lambda: k.shaded)
         self.assertTrue(k.shaded)
         first.sock.shutdown(socket.SHUT_RDWR)
         time.sleep(1.2)                             # más de lo que aguanta sin tapar (0.7 s en esta prueba)
@@ -221,11 +227,12 @@ class Direct(unittest.TestCase):
         self.assertEqual({b for _, b, _ in out[since:]}, {'oscuro'})
         since = len(out)
         second.cover(False)
-        time.sleep(.02)
+        time.sleep(.2)                              # mientras no llega la nueva sigue la tapa
+        self.assertEqual({b for _, b, _ in out[since:]}, {'oscuro'})
         second.push(4)
-        time.sleep(.05)
+        self.wait(lambda: out[-1][1] == 4 and not k.shaded)
         self.assertEqual((out[-1][1], k.shaded), (4, False))
-        self.assertNotIn(1, [b for _, b, _ in out[since:]])       # nunca una imagen de antes de taparse
+        self.assertEqual({b for _, b, _ in out[since:]}, {'oscuro', 4})       # nunca una que ya estaba guardada: ni la 1 ni la 3
         self.assertTrue(k.left.wait(2))                          # destapado y sin mezclador: otra vez suelta la señal
 
     def test_the_mixer_starts_covered(self):
