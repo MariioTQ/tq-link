@@ -369,6 +369,57 @@ class Cams(unittest.TestCase):
             self.assertEqual([tq.air(x, f.name) for x in ('wlan0', 'ap0', 'usb1', 'rara')],
                              [{'dbm': -56, 'ahorro': saves}, {'ahorro': saves}, {'dbm': -59, 'ahorro': saves}, {'ahorro': saves}])
 
+    def test_the_wifi_stays_awake_only_if_asked(self):
+        saves, orders, want, diary = {'wlan0': True, 'wlan1': True}, [], [False], []
+
+        def power(device, saving):
+            orders.append((device, saving))
+            if device != 'terco':
+                saves[device] = saving
+        cams = tq.Cameras(self.cards, lambda: self.xml, lambda dev: 5, lambda dev: {'ahorro': saves[dev]}, power, lambda: want[0])
+        tq.log.heard = diary.append
+        self.addCleanup(setattr, tq.log, 'heard', None)
+        seen = lambda now: {n['propio']: n['ahorro'] for n in cams.read(now, False)['redes']}
+        self.assertEqual(seen(0), {True: True, False: True})
+        self.assertEqual(seen(20), {True: True, False: True})
+        self.assertFalse(orders)                                # si no lo pides no se toca nada
+        want[0] = True
+        self.assertEqual(seen(21), {True: True, False: False})  # luego luego, y el WiFi que crea la Box ni se toca
+        self.assertEqual(orders, [('wlan0', False)])
+        seen(40)
+        self.assertEqual(len(orders), 1)
+        saves['wlan0'] = True                                   # se reconectó y el sistema se lo volvió a poner
+        self.assertEqual(seen(60), {True: True, False: False})
+        self.assertEqual((len(orders), len(diary)), (2, 1))
+        want[0] = False
+        self.assertEqual(seen(61), {True: True, False: True})   # queda como estaba
+        self.assertEqual(orders[-1], ('wlan0', True))
+        seen(80)
+        self.assertEqual(len(orders), 3)
+        # El programa se reinició con la opción puesta: al quitarla también queda como estaba
+        saves['wlan0'], want[0] = False, True
+        cams = tq.Cameras(self.cards, lambda: self.xml, lambda dev: 5, lambda dev: {'ahorro': saves[dev]}, power, lambda: want[0])
+        seen(0)
+        self.assertEqual(len(orders), 3)
+        want[0] = False
+        self.assertEqual(seen(1), {True: True, False: True})
+        # Una antena que no se deja: se dice la verdad y no se apunta como hecho
+        saves['terco'], want[0] = True, True
+        with tempfile.NamedTemporaryFile('w') as f:
+            f.write('terco: 0000 54. -56. -256 0 0\n')
+            f.flush()
+            cams.asked = True
+            self.assertEqual(cams.signals(f.name), [{'ghz': 5, 'ahorro': True}])
+        self.assertEqual(len(diary), 1)
+        # Lo que se le manda al sistema, y sin permiso no pasa nada
+        real, sent = tq.fcntl.ioctl, []
+        self.addCleanup(setattr, tq.fcntl, 'ioctl', real)
+        tq.fcntl.ioctl = lambda fd, code, data: sent.append((code, len(data), data[:5], data[21]))
+        tq.power('wlan0', False), tq.power('wlan0', True)
+        self.assertEqual(sent, [(0x8B2C, 32, b'wlan0', 1), (0x8B2C, 32, b'wlan0', 0)])
+        tq.fcntl.ioctl = real
+        tq.power('no-existe', False)
+
     def test_wifi_measurements_without_a_destination(self):
         def denied(*args):
             raise PermissionError()

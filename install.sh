@@ -119,7 +119,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.3'
+VERSION = '1.8.4'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1092,6 +1092,15 @@ def air(device, levels='/proc/net/wireless'):
     return out
 
 
+def power(device, saving):
+    """Que ese WiFi ahorre energía o no. Dura hasta que se reconecte o se apague la Box: no cambia ningún archivo."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            fcntl.ioctl(s.fileno(), 0x8B2C, struct.pack('=16siBBH8x', device.encode()[:15], 0, 0, not saving, 0))      # SIOCSIWPOWER
+    except OSError:
+        pass
+
+
 def stats():
     with urllib.request.urlopen('http://127.0.0.1:1936/', timeout=2) as r:
         return r.read(1 << 20)
@@ -1103,10 +1112,26 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air):
-        self.nmcli, self.stats, self.band, self.air = nmcli, stats, band, air
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False):
+        self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
-        self.radios = []
+        self.radios, self.woken, self.asked = [], set(), False
+
+    def look(self, device):
+        """Cómo está ese WiFi. Si pediste que no ahorre energía, se le quita: el sistema se lo vuelve a poner cada que se reconecta."""
+        seen = self.air(device)
+        if self.asked and seen.get('ahorro'):
+            self.power(device, False)
+            seen = self.air(device)
+            if not seen.get('ahorro') and device not in self.woken:
+                log('El WiFi de tu Belabox ya no ahorra energía')
+        if self.asked and seen.get('ahorro') is False:
+            self.woken.add(device)          # también si este programa se reinició: al quitarlo tiene que quedar como estaba
+        elif not self.asked and device in self.woken:
+            self.woken.discard(device)
+            self.power(device, True)
+            seen = self.air(device)
+        return seen
 
     def signals(self, levels='/proc/net/wireless'):
         """Sin nombre o dirección en NetworkManager aún puede haber señal en el kernel.
@@ -1114,7 +1139,7 @@ class Cameras:
         try:
             with open(levels) as f:
                 devices = [line.partition(':')[0].strip() for line in f if ':' in line][:4]
-            return [dict(ghz=self.band(dev), **self.air(dev)) for dev in devices]
+            return [dict(ghz=self.band(dev), **self.look(dev)) for dev in devices]
         except (OSError, ValueError, OverflowError):
             return []
 
@@ -1128,7 +1153,8 @@ class Cameras:
             address = self.nmcli('-e', 'no', '-g', 'IP4.ADDRESS', 'device', 'show', dev)
             ip = address[0].split(' ')[0].split('/')[0] if address else ''
             if info and info[0] and ip:
-                found.append({'ssid': info[0], 'ip': ip, 'propio': len(info) > 1 and info[1] == 'ap', 'ghz': self.band(dev), **self.air(dev)})
+                own = len(info) > 1 and info[1] == 'ap'
+                found.append({'ssid': info[0], 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev)})
         # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato.
         return sorted(found, key=lambda n: not n['propio'])[:4]
 
@@ -1150,8 +1176,8 @@ class Cameras:
         return out
 
     def read(self, now, video=True):
-        if now >= self.next:
-            self.next = now + 15
+        if now >= self.next or self.awake() != self.asked:
+            self.next, self.asked = now + 15, self.awake()
             try:
                 self.nets = self.wifis()
             except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
@@ -4826,7 +4852,7 @@ class Video:
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])
-        for name in ('respaldo', 'solo'):
+        for name in ('respaldo', 'solo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]
         if isinstance(m.get('tapado'), bool):
@@ -4841,6 +4867,10 @@ class Video:
         if order:
             self.tell(order)
             self.keep()
+
+    def awake(self):
+        """Pediste que el WiFi de la Box no ahorre energía."""
+        return self.saved.get('despierto') is True
 
     def hear(self, state):
         if state['elegida'] != self.saved.get('aire'):
@@ -4873,7 +4903,7 @@ class Video:
         mine = next((e for e in self.state['entradas'] if e['k'] == old), {})
         names = self.saved['lista']
         return {**self.state, 'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + old,
-                **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')},
+                **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')}, 'despierto': self.awake(),
                 'entradas': [{**e, 'n': names.get(e['k'], {}).get('n')} for e in self.state['entradas']]}
 
     HEARTBEAT = 8  # el hijo habla cada segundo, incluso sin cámaras
@@ -5513,7 +5543,7 @@ async def main(a):
     server.video = Video(server.folder)
     server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
-    cameras = asyncio.ensure_future(watch(server, Cameras()))
+    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake)))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))

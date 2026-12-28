@@ -1827,6 +1827,23 @@ class Telling(unittest.TestCase):
             self.assertEqual(told[0]['aire'], A)
             self.assertNotIn('sinInformeMs', told[0])
 
+    def test_remembers_to_keep_the_wifi_awake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            r = Rig(aire=A)
+            r.run(1)
+            v = tq.Video(folder)
+            v.hear(r.s.report())
+            self.assertIs(v.message()['despierto'], False)
+            for wrong in ('si', 1, None):
+                v.ask('tel', {'despierto': wrong})
+            self.assertFalse(v.awake())
+            v.ask('tel', {'despierto': True})
+            self.assertTrue(tq.Video(folder).awake())       # sigue al reiniciar la Box
+            self.assertIs(v.message()['despierto'], True)
+            v.ask('tel', {'despierto': False})
+            self.assertFalse(tq.Video(folder).awake())
+            r.s.order({'despierto': True})                  # al proceso de video no le dice nada
+
     def test_says_it_when_the_picture_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             video, told = tq.Video(folder), []
