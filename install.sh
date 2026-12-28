@@ -15,6 +15,7 @@ door=/etc/systemd/system/tq-recuadro.socket
 saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
 mainconf=$unit.d/70-tq-virtual.conf
 mixconf=$inset.d/70-tq-virtual.conf
+keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
 mode=
@@ -22,6 +23,11 @@ mode=
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
 retirar_perfil() {
+  if [ -f "$keeper" ]; then
+    systemctl disable --now tq-salida.service 2>/dev/null || true
+    rm -f "$keeper"
+    rm -rf /var/cache/tq-salida
+  fi
   for item in "$mainconf" "$mixconf"; do
     if [ -f "$item" ] && grep -qx '# TQ Link virtual' "$item"; then rm -f "$item"; fi
   done
@@ -91,6 +97,7 @@ import hashlib
 import hmac
 import json
 import math
+import mmap
 import os
 import queue
 import re
@@ -107,7 +114,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.7.0'
+VERSION = '1.7.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -225,22 +232,23 @@ class Diary:
             self.writer.join(1)
 
 
+def beat(text=b'WATCHDOG=1'):
+    """Le dice a systemd que este programa sigue vivo. Uno pasmado no se cae solo: sin esto un rato (WatchdogSec), lo vuelve a abrir."""
+    path = os.environ.get('NOTIFY_SOCKET', '')
+    if path and os.environ.get('WATCHDOG_USEC') and os.environ.get('WATCHDOG_PID', str(os.getpid())) == str(os.getpid()):
+        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.setblocking(False)
+            s.sendto(text, '\0' + path[1:] if path[0] == '@' else path)
+
+
 async def pulse(diary):
-    """Le dice a systemd que TQ Link sigue vivo. Un programa pasmado no se cae solo: sin esto en un minuto, lo vuelve a abrir."""
-    turn, path = 0, os.environ.get('NOTIFY_SOCKET', '')
-    watched = path and os.environ.get('WATCHDOG_USEC') and os.environ.get('WATCHDOG_PID', str(os.getpid())) == str(os.getpid())
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
-        s.setblocking(False)
-        while True:
-            if watched:
-                try:
-                    s.sendto(b'WATCHDOG=1', '\0' + path[1:] if path[0] == '@' else path)
-                except OSError:
-                    pass
-            if turn % 3 == 0:       # la tarjeta de memoria puede tardar: aparte
-                diary.flush()
-            turn += 1
-            await asyncio.sleep(5)
+    turn = 0
+    while True:
+        beat()
+        if turn % 3 == 0:       # la tarjeta de memoria puede tardar: aparte
+            diary.flush()
+        turn += 1
+        await asyncio.sleep(5)
 
 
 # ---------- Paquetes ----------
@@ -1843,6 +1851,7 @@ class Image:
         self.kind = next((k for k, v in gst.kinds.items() if v == c.c_int.from_address(c.c_void_p.from_buffer(self.raw).value).value), None)
         if (w and (w, h) != (self.w, self.h)) or not 0 < self.w <= self.strides[0]:
             raise RuntimeError('esta versión de GStreamer es distinta')
+        self.fd = None
 
     def at(self, base):
         for i in range(4):
@@ -1857,6 +1866,84 @@ class Image:
         if self.kind != 'AYUV':
             p.data[1] = self.data[1] + y // 2 * self.strides[1] + x
         return p
+
+
+class Rga:
+    """El achicador del chip, por la biblioteca que Rockchip ya dejó en la placa (librga). Le quita ese trabajo al procesador.
+    Es opcional: solo se usa si se pidió con `sudo tq-link chip`. Si se queja o su imagen no coincide, se sigue con el procesador."""
+    KINDS = {'NV12': 0xa00, 'NV21': 0xe00}      # los números de rga.h
+    MARK = '/var/cache/tq-recuadro/chip'
+
+    def __init__(self, gst, pc=None):
+        c, self.pc, self.fails = gst.c, pc, 0
+
+        class Buffer(c.Structure):      # rga_buffer_t: solo se pasa de una función a otra. Más grande que en cualquier versión
+            _fields_ = [('raw', c.c_uint64 * 64)]
+
+        class Rect(c.Structure):
+            _fields_ = [(k, c.c_int) for k in ('x', 'y', 'w', 'h')]
+        P, I = c.c_void_p, c.c_int
+        self.c, self.g, self.rect, self.none = c, gst.g, Rect, Buffer()
+        try:
+            lib = c.CDLL(pc or 'librga.so.2')
+            self.virtual, self.file, self.why, self.run = (getattr(lib, k) for k in ('wrapbuffer_virtualaddr_t', 'wrapbuffer_fd_t', 'imStrError_t', 'improcess'))
+            lib = c.CDLL('libgstallocators-1.0.so.0')
+            self.shared, self.number = lib.gst_is_dmabuf_memory, lib.gst_dmabuf_memory_get_fd
+        except (OSError, AttributeError) as e:
+            raise RuntimeError('no está completa la biblioteca (%s)' % str(e)[:80])
+        for f, back, *args in ((self.virtual, Buffer, P, I, I, I, I, I), (self.file, Buffer, I, I, I, I, I, I), (self.why, c.c_char_p, I),
+                               (self.run, I, Buffer, Buffer, Buffer, Rect, Rect, Rect, I), (self.shared, I, P), (self.number, I, P),
+                               (self.g.gst_memory_get_sizes, c.c_size_t, P, P, P)):
+            f.restype, f.argtypes = back, args
+
+    def fd(self, b):
+        """El número con que el chip conoce la memoria de un cuadro suyo."""
+        if self.pc:
+            return -1
+        memory, offset = self.g.gst_buffer_peek_memory(b, 0), self.c.c_size_t()
+        if self.g.gst_buffer_n_memory(b) != 1 or not self.shared(memory):
+            return None
+        self.g.gst_memory_get_sizes(memory, self.c.byref(offset), None)
+        return None if offset.value else self.number(memory)
+
+    def tidy(self, image):
+        """¿Está acomodada como la necesita? Renglones de 16 en 16, el color justo después de la luz y todo en pares."""
+        wide = image.strides[0]
+        return (image.kind in self.KINDS and wide % 16 == 0 and image.strides[1] == wide and image.offsets[1] % (2 * wide) == 0
+                and image.offsets[1] >= wide * image.h and image.offsets[0] == 0 and not (image.w % 2 or image.h % 2))
+
+    def fits(self, source, target, places):
+        a, b = places
+        return bool(source.fd is not None and target.data[0] % 64 == 0
+                    and source.kind == target.kind and self.tidy(source) and self.tidy(target)
+                    and b == (0, 0, target.w, target.h)         # con bandas negras, que lo haga el procesador
+                    and min(a[2], b[2]) >= 128 and min(a[3], b[3]) >= 64
+                    and all(b[i] <= 6 * a[i] and a[i] <= 6 * b[i] for i in (2, 3)))
+
+    def resize(self, source, target, places):
+        shape = [(x.w, x.h, x.strides[0], x.offsets[1] // x.strides[0], self.KINDS[x.kind]) for x in (source, target)]
+        code = self.run(self.file(source.fd, *shape[0]) if source.fd >= 0 else self.virtual(source.data[0], *shape[0]),
+                        self.virtual(target.data[0], *shape[1]), self.none, self.rect(*places[0]), self.rect(*places[1]), self.rect(), 1 << 19)
+        if code <= 0:
+            raise RuntimeError('código %d, %s' % (code, (self.why(code) or b'').decode(errors='replace').strip()[:100]))
+
+
+def unlike(c, a, b):
+    """Qué tan distintas son dos imágenes del mismo tamaño, por zonas. Cada escalador deja el detalle a su manera, pero el tono de
+    cada parte tiene que ser el mismo. También dice si la imagen tiene de dónde comparar."""
+    far, seen = 0, []
+    for plane, tall, step in ((0, a.h, 1), (1, a.h // 2, 2)):
+        for zone in range(8):
+            rows = range(tall * zone // 8, tall * (zone + 1) // 8, max(tall // 48, 1))
+            both = [[c.string_at(x.data[plane] + y * x.strides[plane], a.w) for y in rows] for x in (a, b)]
+            for part in range(8):
+                left, right = (a.w * k // 16 * 2 for k in (part, part + 1))
+                for first in range(step):
+                    one, two = (sum(sum(row[left + first:right:step]) for row in x) / (len(rows) * (right - left) / step) for x in both)
+                    far = max(far, abs(one - two))
+                    if not plane:
+                        seen.append(two)
+    return far, max(seen) - min(seen) > 24
 
 
 class Line:
@@ -1919,7 +2006,7 @@ class Line:
     def __del__(self):
         # _stop, watch y pace conservan la referencia mientras usan estos objetos.
         if not self.on:
-            for ptr in (self.source, self.sink, self.bus, self.line):
+            for ptr in filter(None, (self.source, self.sink, self.bus, self.line)):
                 self.gst.g.gst_object_unref(ptr)
 
 
@@ -1943,6 +2030,7 @@ PIECE = struct.Struct('!cBdI')       # qué es, de qué lugar, a qué hora va (m
 
 PROGRAM = '/run/tq-programa'
 CANVAS = 'video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1,interlace-mode=progressive,colorimetry=bt709,pixel-aspect-ratio=1/1'
+FRAME, SLOTS = 1920 * 1080 * 3 // 2, 6      # lo que mide un cuadro del lienzo y cuántos caben entre el mezclador y el relevo
 PCM = 'audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved'
 
 
@@ -2032,10 +2120,11 @@ def adts(config, raw):
 
 
 class Program:
-    """NV12 sin recomprimir y sonido PCM continuo. El codificador final pertenece a BELABOX."""
-    def __init__(self, mixer, mode):
-        self.mixer, self.frames = mixer, collections.deque(maxlen=64)
-        g = mixer.gst
+    """NV12 sin recomprimir y sonido PCM continuo. El codificador final pertenece a BELABOX.
+    `owner` es el programa que la sostiene (Keeper)."""
+    def __init__(self, owner, mode):
+        self.owner, self.frames = owner, collections.deque(maxlen=64)
+        g = self.gst = owner.gst
         decoder = direct_plugins(g, mode)
         folder = PROGRAM
         with open(os.path.join(folder, 'pid'), 'w', encoding='ascii') as f:
@@ -2051,10 +2140,9 @@ class Program:
                     'perms=384 socket-path=%s/%s shm-size=%d' % (folder, name, capacity))
         # El máximo protege frente a un consumidor lento. Sin lector, shmsink sigue aceptando cuadros.
         start = 'appsrc name=entra is-live=true format=time block=true max-bytes=%d ! '
-        size = 1920 * 1080 * 3 // 2
         video = ('v4l2sink name=sale device=/dev/video42 io-mode=rw sync=false async=false enable-last-sample=false'
-                 if mode == 'v4l2' else sink('video', 6 * size + 65536))
-        self.video = Line(g, start % (2 * size) + video, CANVAS,
+                 if mode == 'v4l2' else sink('video', 6 * FRAME + 65536))
+        self.video = Line(g, start % (2 * FRAME) + video, CANVAS,
                           self.monitor('video') if mode == 'memoria' else None)
         self.audio = Line(g, start % 16384 + 'aacparse ! ' + decoder + ' ! audioconvert ! audioresample ! ' +
                           PCM + ' ! ' + sink('audio', 512 * 1024),
@@ -2064,7 +2152,7 @@ class Program:
 
     def monitor(self, name):
         """El destino local acepta imágenes aunque belacoder aún no las lea. Distinguir esos casos."""
-        g, clients = self.mixer.gst, self.readers[name]
+        g, clients = self.gst, self.readers[name]
         c = g.c
         callback = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_void_p)
         connect = g.o.g_signal_connect_data
@@ -2084,7 +2172,7 @@ class Program:
         data = adts(config, raw)
         if not data:
             if not self.muted:
-                self.mixer.note('audio incompatible con la salida directa, se mantiene silencio')
+                self.owner.note('audio incompatible con la salida directa, se mantiene silencio')
             self.muted = True
             return
         self.muted = False
@@ -2092,21 +2180,21 @@ class Program:
 
     def sound(self):
         """Un reloj propio para el audio. Respetar la espera de la imagen y cubrir los huecos con silencio."""
-        m, due, config = self.mixer, ms(), QUIET[2:]
+        due, config = ms(), QUIET[2:]
         began, total = due, 0
         while True:
             now = ms()
             if due > now:
                 time.sleep((due - now) / 1000)
             due = max(due, ms() - 40)
-            target, data = due - m.wait - m.drift, None
+            target, data = due - self.owner.delay, None
             while self.frames and self.frames[0][0] <= target + 10:
                 at, config, data = self.frames.popleft()
                 if at < target - 80:
                     data = None
             silence, duration = quiet(b'\xaf\0' + config)
-            b = m.gst.buffer(data or adts(config, silence[2:]))
-            self.audio.push(m.gst.stamp(b, int((due - began) * 1e6)))
+            b = self.gst.buffer(data or adts(config, silence[2:]))
+            self.audio.push(self.gst.stamp(b, int((due - began) * 1e6)))
             total += 1
             due += duration
             if total % 50 == 0:
@@ -2114,30 +2202,278 @@ class Program:
                 if error:
                     raise RuntimeError(error)
 
+
+class Keeper:
+    """El relevo de la salida directa, en su propio programa (tq-salida.service). BELABOX se conecta a este y no al mezclador.
+    Si el mezclador truena, se atora o se vuelve a abrir, desde aquí siguen saliendo la última imagen y silencio, y el codificador
+    no se entera: sin esto cada falla del mezclador le cerraba la entrada a BELABOX y cortaba el directo.
+    Casi no hace nada, para que casi nada le pueda fallar: no toca el chip ni entiende de cámaras."""
+    HOLD, GAP, STEP = 20000, 120, 1000 / 30       # cuánto sostiene sin mezclador y cuánto espera antes de repetir
+
+    def __init__(self, gst, mode):
+        self.gst, self.mode, self.delay = gst, mode, 65
+        self.fresh, self.lock = queue.Queue(SLOTS * 2), threading.Lock()
+        self.program = self.peer = self.last = None
+        self.sent, self.seen = collections.deque(), ms()
+
+    def note(self, text):
+        print(text, file=sys.stderr, flush=True)
+        self.say(b'N', text.encode())
+
+    def say(self, kind, body=b'', slot=0, peer=None):
+        with self.lock:
+            if self.peer and peer in (None, self.peer):
+                try:
+                    # Sin esperar: un mezclador pasmado deja de leer y no debe detener la salida.
+                    self.peer.sendmsg([PIECE.pack(kind, slot, 0, len(body)) + body], [], socket.MSG_DONTWAIT)
+                except OSError:
+                    pass            # ya se fue: su hilo lo nota al leer
+
+    def guard(self, job, *args):
+        try:
+            job(*args)
+        except BaseException as e:
+            if not isinstance(e, RuntimeError):
+                import traceback
+                traceback.print_exc()
+            self.note('Salida directa: %s' % (str(e)[:160] or type(e).__name__))
+            os._exit(1)             # systemd lo abre limpio
+
+    def serve(self, door):
+        """Atiende a un mezclador a la vez. El que llega sustituye al anterior."""
+        while True:
+            peer, _ = door.accept()
+            peer.settimeout(5)
+            try:
+                data, extra, _, _ = peer.recvmsg(PIECE.size, 256)
+                fds = [fd for level, kind, raw in extra if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+                       for fd in struct.unpack('%di' % (len(raw) // 4), raw[:len(raw) // 4 * 4])]
+                try:
+                    if len(data) != PIECE.size or len(fds) != 1 or os.fstat(fds[0]).st_size != SLOTS * FRAME:
+                        raise ValueError
+                    room = mmap.mmap(fds[0], SLOTS * FRAME)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
+            except (OSError, ValueError):
+                peer.close()
+                continue
+            peer.settimeout(None)
+            with self.lock:
+                old, self.peer = self.peer, peer
+            if old:
+                with contextlib.suppress(OSError):
+                    old.shutdown(socket.SHUT_RDWR)
+            threading.Thread(target=self.guard, args=(self.listen, peer, room), daemon=True).start()
+
+    def listen(self, peer, room):
+        def hear(n):
+            data = b''
+            while len(data) < n:
+                more = peer.recv(n - len(data))
+                if not more:
+                    raise ConnectionError
+                data += more
+            return data
+        try:
+            while True:
+                kind, slot, at, n = PIECE.unpack(hear(PIECE.size))
+                if n > 65536 or slot >= SLOTS:
+                    raise ConnectionError
+                body = hear(n)
+                if peer is not self.peer:
+                    return
+                if kind == b'V':
+                    self.delay = at
+                    self.fresh.put((peer, slot, room))
+                elif kind == b'A' and self.program:
+                    self.program.receive(at, body)
+                elif kind == b'X':
+                    print('Salida directa: terminó', file=sys.stderr, flush=True)
+                    os._exit(0)         # ya no hay qué mostrar: que BELABOX lo sepa y entre tu pantalla de espera
+        except OSError:
+            pass
+        finally:
+            with self.lock:
+                if self.peer is peer:
+                    self.peer = None
+            peer.close()
+
+    def open(self):
+        self.program = Program(self, self.mode)
+        for job in (self.program.sound, self.confirm):
+            threading.Thread(target=self.guard, args=(job,), daemon=True).start()
+        print('Salida directa 1080p30 por ' + self.mode, file=sys.stderr, flush=True)
+
+    def push(self, tag):
+        """Entrega la última imagen. Se manda la misma memoria con otra hora: nunca se modifica después de salir."""
+        g = self.gst
+        self.sent.append(tag)
+        send = g.g.gst_buffer_copy_region(self.last, 15, 0, 2 ** 64 - 1)
+        self.program.video.push(g.stamp(send, int((ms() - self.began) * 1e6)))
+
     def confirm(self):
         """Cuenta los cuadros entregados al dispositivo o a memoria, incluso sin espectador."""
-        m, done, audio, heard = self.mixer, 0, 0, ms()
-        previous = None
+        p, done, audio, heard, previous, told = self.program, 0, 0, ms(), None, None
         while True:
-            reading = {k: bool(v) for k, v in self.readers.items()}
-            if reading != previous:
-                m.say(b'J', json.dumps({'lectores': reading}).encode())
-                m.note('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()))
-                previous = reading
-            count = self.video.rendered()
-            sent = self.audio.rendered()
+            reading = {k: bool(v) for k, v in p.readers.items()}
+            if (reading, self.peer) != (previous, told):
+                if reading != previous:
+                    print('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()),
+                          file=sys.stderr, flush=True)
+                previous, told = reading, self.peer
+                self.say(b'J', json.dumps({'lectores': reading}).encode())
+            count, sent = p.video.rendered(), p.audio.rendered()
             if sent != audio:
                 audio, heard = sent, ms()
             elif ms() - heard > 3000:
                 raise RuntimeError('audio de la salida directa detenido')
-            while done < count:
+            while done < count and self.sent:
+                tag = self.sent.popleft()
+                done += 1
+                if tag:
+                    self.say(b'P', slot=tag[1], peer=tag[0])
+            time.sleep(.008)
+
+    def run(self, door):
+        threading.Thread(target=self.guard, args=(self.serve, door), daemon=True).start()
+        told, due, held = float('-inf'), None, 0
+        while True:
+            now = ms()
+            if now - told > 2000:
+                told = now
+                beat()
+            try:
+                wait = 1000 if not self.last else self.GAP if due is None else due - now
+                peer, slot, room = self.fresh.get(timeout=max(wait, 1) / 1000)
+            except queue.Empty:
+                if not self.last:
+                    continue
+                now = ms()
+                if now - self.seen > self.HOLD:
+                    self.note('Salida directa: %d s sin imágenes nuevas, se suelta la señal' % (self.HOLD / 1000))
+                    os._exit(0)
+                held += 1
+                due = max(due or now, now - self.STEP) + self.STEP
+                self.push(None)
+            else:
+                if peer is not self.peer:
+                    continue        # de un mezclador que ya se fue
+                if not self.program:
+                    self.began = ms()
+                    self.open()
+                c, g = self.gst.c, self.gst.g
+                b = g.gst_buffer_new_allocate(None, FRAME, None)
+                g.gst_buffer_fill(b, 0, c.cast(c.addressof(c.c_char.from_buffer(room, slot * FRAME)), c.c_char_p), FRAME)
+                old, self.last, self.seen = self.last, b, ms()
+                if old:
+                    g.gst_mini_object_unref(old)
+                if held:
+                    print('Salida directa: sostuvo %.1f s mientras volvía el mezclador' % (held * self.STEP / 1000), file=sys.stderr, flush=True)
+                due, held = None, 0
+                self.push((peer, slot))
+            error = self.program.video.trouble()
+            if error:
+                raise RuntimeError(error)
+
+
+def keeper():
+    """Lo abre systemd solo cuando se eligió la salida directa."""
+    mode = direct_mode()
+    if not mode:
+        sys.exit('La salida directa no está elegida')
+    gst = Gst()
+    direct_plugins(gst, mode)
+    path = os.path.join(PROGRAM, 'entrada')
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    door.bind(path)
+    os.chmod(path, 0o600)
+    door.listen(2)
+    k = Keeper(gst, mode)
+    k.guard(k.run, door)
+
+
+class Relay:
+    """Del lado del mezclador: le pasa cada cuadro al relevo por memoria compartida y espera su confirmación."""
+    def __init__(self, mixer):
+        self.mixer, self.lock, self.wrong = mixer, threading.Lock(), None
+        self.free = queue.Queue()
+        for i in range(SLOTS):
+            self.free.put(i)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3)
+        try:
+            self.sock.connect(os.path.join(PROGRAM, 'entrada'))
+        except OSError:
+            raise RuntimeError('la salida directa no abre')
+        self.sock.settimeout(None)
+        fd = os.memfd_create('tq-salida')
+        try:
+            os.ftruncate(fd, SLOTS * FRAME)
+            self.room = mmap.mmap(fd, SLOTS * FRAME)
+            self.sock.sendmsg([PIECE.pack(b'H', 0, 0, 0)], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', fd))])
+        finally:
+            os.close(fd)
+        c = mixer.gst.c
+        self.base = c.addressof(c.c_char.from_buffer(self.room))
+
+    def say(self, kind, slot=0, at=0.0, body=b''):
+        with self.lock:
+            self.sock.sendall(PIECE.pack(kind, slot, at, len(body)) + body)
+
+    def push(self, b):
+        """Se queda con el cuadro, como Line.push. Si el relevo no ha soltado ninguno se salta este: el reloj de la mezcla no espera."""
+        m, g = self.mixer, self.mixer.gst.g
+        try:
+            slot = self.free.get(timeout=.1)
+            g.gst_buffer_extract(b, 0, self.base + slot * FRAME, FRAME)
+        except queue.Empty:
+            with m.turn:
+                m.submitted.pop()
+            return
+        finally:
+            g.gst_mini_object_unref(b)
+        self.say(b'V', slot, m.wait + m.drift)
+
+    def receive(self, at, body):
+        self.say(b'A', at=at, body=body)
+
+    def finish(self):
+        self.say(b'X')
+
+    def trouble(self):
+        return self.wrong
+
+    def confirm(self):
+        """Solo cuenta lo que el relevo ya entregó."""
+        m = self.mixer
+
+        def hear(n):
+            data = b''
+            while len(data) < n:
+                more = self.sock.recv(n - len(data))
+                if not more:
+                    raise RuntimeError('se cerró la salida directa')
+                data += more
+            return data
+        while True:
+            kind, slot, _, n = PIECE.unpack(hear(PIECE.size))
+            body = hear(n)
+            if kind == b'J':
+                m.say(b'J', body)
+                reading = json.loads(body)['lectores']
+                m.note('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()))
+            elif kind == b'N':
+                m.note(body.decode(errors='replace')[:160])
+            elif kind == b'P':
                 with m.turn:
                     at, big, small = m.submitted.popleft()
                     m.progress(big, small, ms())
                     m.written += 1
+                self.free.put(slot)
                 m.say(b'P', struct.pack('!II', big[0], small[0] if small else 0), m.base + at)
-                done += 1
-            time.sleep(.008)
 
 
 class Local:
@@ -2230,7 +2566,7 @@ class Mixer:
     """Una decodificación por cámara y un reloj independiente para la salida.
     Las imágenes originales son de sólo lectura. Cada una se copia al salir del chip (la grande) o se achica (la del recuadro),
     y espera su hora en memoria propia: así ninguna de las dos pierde cuadros aunque lleguen disparejos.
-    J configura, C empieza una sesión, V y G llevan video y X retira una cámara.
+    J configura, C empieza una sesión, V y G llevan video, X retira una cámara y Z avisa que se terminó.
     Con RTMP, Studio puede volver a la cámara directa. En modo virtual se conserva el lector al reparar una entrada."""
     GLIDE, FADE = 0.24, 0.15
     PATIENCE = 185, 350         # lo más que se espera por un WiFi disparejo, en milisegundos: a la grande y a la chica
@@ -2239,7 +2575,7 @@ class Mixer:
 
     def __init__(self, sock):
         self.sock, self.lock, self.turn = sock, threading.Lock(), threading.Condition()
-        self.program = None
+        self.program = self.rga = None
         self.main, self.inset, self.look, self.trip, self.fade = -1, -1, None, None, 0
         self.eyes = [Eye(i) for i in range(Inset.SLOTS)]
         self.tools, self.clean, self.stamp, self.shape = {}, None, None, None
@@ -2291,8 +2627,8 @@ class Mixer:
             pass
         if mode:
             self.kind, self.base = 'NV12', ms()
-            self.program = Program(self, mode)
-            self.out = self.program.video
+            self.hire(m.get('rga'))
+            self.out = self.program = Relay(self)
             self.note('salida directa 1080p30 por ' + mode)
             return
         lost = [x for x in (() if self.pc else ('mppvideodec', 'mpph264enc')) + ('appsrc', 'appsink', 'h264parse') if not g.has(x)]
@@ -2302,6 +2638,7 @@ class Mixer:
                 os.remove(os.environ['GST_REGISTRY'])
             raise RuntimeError('faltan ' + ', '.join(lost))
         self.kind = 'NV12'
+        self.hire(m.get('rga'))
         canvas = Image(g, self.kind, *self.size)
         enco = 'videoconvert ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max=30 bitrate=8000' if self.pc else \
             g.knobs('mpph264enc', bps=16000000 if self.size[1] > 720 else 9000000, gop=30, zero_copy_pkt=0, qp_max=40)
@@ -2309,6 +2646,16 @@ class Mixer:
         self.out = Line(g, 'appsrc name=entra is-live=true format=time block=true max-bytes=%d ! %s ! h264parse config-interval=0 ! '
                         'video/x-h264,stream-format=avc,alignment=au ! appsink name=sale sync=false async=false max-buffers=12 enable-last-sample=false' % (canvas.size * 3, enco),
                         'video/x-raw,format=%s,width=%d,height=%d,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,colorimetry=bt709' % (self.kind, *self.size))
+
+    def hire(self, want):
+        """El achicador del chip, solo si se pidió en esta placa y en esta sesión no ha habido fallas."""
+        if want and (want == 'prueba' or self.pc or os.path.exists(Rga.MARK)):
+            path = os.environ.get('TQ_RGA') if self.pc else None
+            if path or not self.pc:
+                try:
+                    self.rga = Rga(self.gst, path)
+                except RuntimeError as e:
+                    self.note('achicador del chip: ' + str(e))
 
     def excuse(self):
         """De qué se quejó el chip al último."""
@@ -2325,7 +2672,7 @@ class Mixer:
     def decoder(self, size=None, kind=None):
         if self.pc:
             deco = (self.gst.knobs('avdec_h264', max_threads=1) if self.gst.has('avdec_h264')
-                    else 'openh264dec ! videoconvert ! video/x-raw,format=NV12')
+                    else 'openh264dec') + ('' if self.gst.has('avdec_h264') and not self.rga else ' ! videoconvert ! video/x-raw,format=NV12')
             if size:
                 deco += ' ! videoscale ! videoconvert ! video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,colorimetry=bt709' % (kind, *size)
         else:
@@ -2360,6 +2707,8 @@ class Mixer:
     def open(self, eye, gen, config, fresh=False):
         with self.turn:
             reuse = eye.line and eye.line.on and eye.config == config and not fresh and not eye.repair
+            if fresh or eye.repair:
+                self.rga = None         # algo del chip se atoró: ante la duda, el achicador lo hace el procesador
             if reuse:
                 self.clear(eye, gen)    # la misma cámara, igual que antes: sigue desde su próximo cuadro completo
         if reuse:
@@ -2370,6 +2719,10 @@ class Mixer:
             w, h = picture(config)
         except (ValueError, IndexError, struct.error):
             w, h = self.size
+        if w % 2 or h % 2 or not (128 <= w <= 4096 and 128 <= h <= 4096):
+            self.reset(eye, gen)        # un tamaño así puede trabar el chip completo: mejor sin esa cámara
+            self.note('entrada %d, %dx%d: tamaño fuera de lo normal, no se abre' % (eye.i, w, h))
+            return
         same = abs(w * self.size[1] - h * self.size[0]) < 0.02 * w * self.size[1]
         # En el modo de respaldo se pide una sola reducción al hardware.
         # Si no la admite o es video vertical, convert() lo adapta al lienzo.
@@ -2575,25 +2928,34 @@ class Mixer:
 
     # --- El dibujo ---
 
-    def convert(self, image, target, crop=False, fill=True):
-        """Copia una imagen en otra, del tamaño y con los colores de la otra. Con varios núcleos a la vez."""
+    @staticmethod
+    def fit(image, target, crop):
+        """Qué parte de una va en qué parte de la otra: recortada hasta llenarla, o completa y con bandas negras si no tiene la misma forma."""
+        if crop:
+            wide = min(image.w, round(image.h * target.w / target.h / 2) * 2)
+            return ((image.w - wide) // 4 * 2, 0, wide, image.h), (0, 0, target.w, target.h)
+        scale = min(target.w / image.w, target.h / image.h)
+        a, b = (round(v * scale / 2) * 2 for v in (image.w, image.h))
+        if target.w - a <= 4 and target.h - b <= 4:
+            a, b = target.w, target.h       # solo falta por el redondeo: llenarla, sin una rayita negra en la orilla
+        return (0, 0, image.w, image.h), ((target.w - a) // 4 * 2, (target.h - b) // 4 * 2, a, b)
+
+    @staticmethod
+    def tint(image, target):
         for a, b in ((8, 12), (40, 56), (64, 72)):      # conservar también en las imágenes intermedias que se reutilizan
             target.raw[a:b] = image.raw[a:b]
+
+    def convert(self, image, target, crop=False):
+        """Copia una imagen en otra, del tamaño y con los colores de la otra. Con varios núcleos a la vez."""
+        self.tint(image, target)
         key = (image.raw[:12], image.raw[40:56], image.raw[64:72], image.w, image.h, target.raw[:8], target.w, target.h, crop)
         mine = self.tools.setdefault(threading.get_ident(), {})        # cada hilo con los suyos: nadie suelta uno que otro está usando
         tool = mine.pop(key, None)
         if not tool:
             conf = 'GstVideoConverter, GstVideoConverter.threads=(uint)4, GstVideoConverter.resampler-method=(GstVideoResamplerMethod)linear'
             box = '%s-x=(int)%d', '%s-y=(int)%d', '%s-width=(int)%d', '%s-height=(int)%d'
-            wide, tall = (min(image.w, round(image.h * target.w / target.h / 2) * 2), image.h) if crop else (image.w, image.h)
-            if crop:
-                where = 'src', ((image.w - wide) // 4 * 2, 0, wide, tall)
-            else:       # completa, con bandas negras si no tiene la misma forma
-                scale = min(target.w / image.w, target.h / image.h)
-                a, b = (round(v * scale / 2) * 2 for v in (image.w, image.h))
-                where = 'dest', ((target.w - a) // 4 * 2, (target.h - b) // 4 * 2, a, b)
-            for text, v in zip(box, where[1]):
-                conf += ', GstVideoConverter.' + text % (where[0], v)
+            for text, v in zip(box, self.fit(image, target, crop)[not crop]):
+                conf += ', GstVideoConverter.' + text % ('src' if crop else 'dest', v)
             tool = self.gst.v.gst_video_converter_new(image.raw, target.raw, self.gst.g.gst_structure_from_string(conf.encode(), None))
             if not tool:
                 raise RuntimeError('no se pudo convertir la imagen')
@@ -2602,23 +2964,69 @@ class Mixer:
         mine[key] = tool
         self.gst.v.gst_video_converter_frame(tool, image.raw, target.raw)
 
+    def sheet(self, kind, w, h):
+        """Una imagen en memoria propia, acomodada como la pide el chip: al principio de una página y con renglones de 64 en 64."""
+        image, wide = Image(self.gst, kind, w, h), -(-w // 64) * 64
+        if kind in Rga.KINDS:
+            image.strides[0] = image.strides[1] = wide
+            image.offsets[1] = wide * h
+        room = mmap.mmap(-1, max(image.size, wide * (h + (h + 1) // 2)))
+        return image.at(self.gst.c.addressof(self.gst.c.c_char.from_buffer(room))), room
+
+    def prove(self, way, source, target, crop):
+        """Antes de confiar en el chip, sus primeras imágenes se comparan con las del procesador."""
+        probe, room = self.sheet(target.kind, target.w, target.h)
+        self.convert(source, probe, crop)
+        far, varied = unlike(self.gst.c, target, probe)
+        if far > 16:
+            self.rga = None
+            raise RuntimeError('su imagen no coincide (%d)' % far)
+        way['proof'] += 1 if varied else .1     # una imagen lisa casi no prueba nada
+
     def bring(self, kit, source, target, crop=False):
         """Achica (o agranda) un cuadro del chip. El chip los deja en memoria sin caché: copiarla de corrido es rápido, pero leerla
-        salteado, como hace falta para achicar, le cuesta al procesador muchas veces más. Aquí se mide de las dos maneras, derecho
-        y sobre una copia propia, y se queda la que tarde menos en esta placa."""
+        salteado, como hace falta para achicar, le cuesta al procesador muchas veces más. Aquí se mide de cada manera, derecho,
+        sobre una copia propia y, si se pidió, con el achicador del chip, y se queda la que convenga en esta placa."""
         key = source.kind, source.w, source.h, target.kind, target.w, target.h, crop
         way = kit.get('way')
         if not way or way['key'] != key:
             # Al intercambiar una toma de 720p con otra de 1080p vuelven a usarse los mismos dos tamaños.
             # Recordar solo las mediciones. Guardar una imagen de cada tamaño agotaría la memoria al arrastrar.
             ways = kit.setdefault('ways', {})
-            way = ways.pop(key, None) or {'key': key, 'took': ([], []), 'best': None}
+            way = ways.pop(key, None)
+            if not way:
+                way = {'key': key, 'took': {'derecho': []}, 'best': None, 'proof': 0}
+                if key[:3] != key[3:6]:
+                    way['took']['copia'] = []
+                if self.rga and self.rga.fits(source, target, self.fit(source, target, crop)):
+                    way['took']['chip'] = []
             if len(ways) >= 8:
                 ways.pop(next(iter(ways)))
             ways[key] = kit['way'] = way
-        use = way['best'] if way['best'] is not None else len(way['took'][0]) > len(way['took'][1])
+        took, rga = way['took'], self.rga
+        if 'chip' in took and not rga:
+            del took['chip']
+            way['best'] = None
+        use = way['best'] or min(took, key=lambda k: len(took[k]))
         began = time.perf_counter()
-        if use:
+        spent = None
+        if use == 'chip':
+            try:
+                rga.resize(source, target, self.fit(source, target, crop))
+                spent = time.perf_counter() - began
+                self.tint(source, target)
+                if way['proof'] < 3:
+                    self.prove(way, source, target, crop)
+            except RuntimeError as e:
+                # Este mismo cuadro se hace con el procesador: no se pierde ni se ve mal.
+                self.note('achicador del chip: ' + str(e))
+                rga.fails += 1
+                if rga.fails >= 3:
+                    self.rga = None
+                del took['chip']
+                way['best'], use, spent = None, 'derecho', None
+                began = time.perf_counter()
+        if use == 'copia':
             try:
                 if kit.get('copied') != key[:3]:
                     copy = Image(self.gst, source.kind, source.w, source.h)
@@ -2629,17 +3037,21 @@ class Mixer:
                 self.convert(kit['copy'], target, crop)
             except (RuntimeError, MemoryError):
                 # Probar la copia es opcional. Si falla, todavía se puede reducir directamente este mismo cuadro.
-                way['best'] = use = False
+                del took['copia']
+                use, way['best'] = 'derecho', None if 'chip' in took else 'derecho'
                 self.note('copia intermedia no disponible, se sigue en directo')
-        if not use:
+        if use == 'derecho':
             self.convert(source, target, crop)
         if way['best'] is None:
-            way['took'][use].append(time.perf_counter() - began)
-            if len(way['took'][1]) >= self.TRIES:
-                straight, copied = (1000 * sorted(x)[len(x) // 2] for x in way['took'])
-                way['best'] = copied < straight
-                self.note('de %dx%d a %dx%d, derecho %.1f ms, con copia %.1f ms' % (source.w, source.h, target.w, target.h, straight, copied))
-                if not way['best'] and not any(w['best'] for w in kit['ways'].values()):
+            took[use].append(time.perf_counter() - began if spent is None else spent)
+            if all(len(x) >= self.TRIES for x in took.values()):
+                cost = {k: 1000 * sorted(x)[len(x) // 2] for k, x in took.items()}
+                way['best'] = min(cost, key=cost.get)
+                if cost.get('chip', 9e9) < 8:
+                    way['best'] = 'chip'        # aunque el procesador empate, así queda libre para lo demás
+                self.note('de %dx%d a %dx%d, %s' % (source.w, source.h, target.w, target.h, ', '.join(
+                    '%s %.1f ms' % ({'copia': 'con copia', 'chip': 'con el chip'}.get(k, k), v) for k, v in cost.items())))
+                if way['best'] != 'copia' and not any(w['best'] == 'copia' for w in kit['ways'].values()):
                     for field in ('copied', 'copy', 'room'):
                         kit.pop(field, None)
 
@@ -2657,11 +3069,12 @@ class Mixer:
             image, room = self.spare.pop()
         except IndexError:
             image = Image(self.gst, self.kind, *self.size)
-            room = bytearray(image.size)
+            room = mmap.mmap(-1, image.size)
             image.at(self.gst.c.addressof(self.gst.c.c_char.from_buffer(room)))
-        source = shot.image()
+        source, rga = shot.image(), self.rga
         with self.gst.view(shot.buffer, source):
-            if source.kind in ('NV12', 'NV21', 'I420') and (source.w, source.h) != self.size:
+            source.fd = rga.fd(shot.buffer) if rga else None
+            if source.kind in ('NV12', 'NV21', 'I420') and (rga or (source.w, source.h) != self.size):
                 self.bring(kit, source, image)
             else:
                 self.convert(source, image)
@@ -2684,10 +3097,9 @@ class Mixer:
         if kit.get('scale') != key:
             kit.update(scale=key, mid=None, pixels=None)
             if source.kind in ('NV12', 'NV21', 'I420') and 2 * w * h <= source.w * source.h:
-                mid = Image(g, source.kind, w, h)
-                kit['pixels'] = bytearray(mid.size)
-                kit['mid'] = mid.at(c.addressof(c.c_char.from_buffer(kit['pixels'])))
+                kit['mid'], kit['pixels'] = self.sheet(source.kind, w, h)
         with g.view(shot.buffer, source):
+            source.fd = self.rga.fd(shot.buffer) if self.rga else None
             if kit['mid'] is not None:
                 try:
                     self.bring(kit, source, kit['mid'], crop=form != 'original')
@@ -2864,6 +3276,7 @@ class Mixer:
                 continue
             before, state = ready, {'listos': ready}
             if passed >= 1:
+                state['rga'] = bool(self.rga)
                 with self.turn:
                     spent = {k: round(1000 * sum(v) / len(v), 1) if v else 0 for k, v in self.spent.items()}
                     state.update(spent, fps=round(self.made / passed, 1), pide=round(self.asked / passed, 1),
@@ -2885,14 +3298,24 @@ class Mixer:
             if wrong:
                 os._exit(1)
 
+    def alive(self):
+        """Si se traba completo no puede ni cerrarse, y nadie más podría abrir otro: que lo cierre systemd.
+        Al abrir tiene los 20 s de su WatchdogSec, por si la placa está muy ocupada. Ya trabajando bastan 5."""
+        beat(b'WATCHDOG_USEC=5000000')
+        while True:
+            with self.turn:
+                pass
+            beat()
+            time.sleep(1)
+
     def run(self):
         kind, _, _, n = PIECE.unpack(self.hear(PIECE.size))
         fast_cores()
         self.again = self.diary = None
+        threading.Thread(target=self.alive, daemon=True).start()
         self.guard(self.build, json.loads(self.hear(n)))
         self.say(b'J', json.dumps({'listo': True, 'virtual': direct_mode()}).encode())
-        outputs = (self.program.confirm, self.program.sound) if self.program else (self.pull,)
-        for job in (*outputs, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
+        for job in (self.program.confirm if self.program else self.pull, self.pace, self.mix, *((self.serve, x) for x in self.eyes)):
             threading.Thread(target=self.guard, args=job if isinstance(job, tuple) else (job,), daemon=True).start()
         while True:
             kind, i, at, n = PIECE.unpack(self.hear(PIECE.size))
@@ -2903,6 +3326,10 @@ class Mixer:
                     self.turn.notify_all()
             elif kind == b'A' and self.program:
                 self.program.receive(at, body)
+            elif kind == b'Z':
+                if self.program:
+                    self.program.finish()
+                os._exit(0)
             else:
                 try:
                     eye = self.eyes[i]
@@ -2993,9 +3420,9 @@ class Pipe(asyncio.Protocol):
     def send(self, kind, slot, at, body):
         self.transport.write(PIECE.pack(kind, slot, at, len(body)) + body)
 
-    def close(self):
+    def close(self, flush=False):
         self.on = False
-        self.transport.abort()
+        self.transport.close() if flush else self.transport.abort()
 
 
 class Slot:
@@ -3022,7 +3449,7 @@ class Inset:
         self.again = self.needed = self.hidden = self.retry_small = float('-inf')
         self.wrong = self.avc = self.owed = None
         self.width = self.height = self.way = self.good = 0
-        self.opening = self.awake = False
+        self.opening = self.awake = self.plain = False
         self.confirmed = self.pending_since = None
         self.state, self.tries = {}, {}
 
@@ -3064,7 +3491,7 @@ class Inset:
             self.needed = now
         if not on or now - self.needed > self.GIVE_UP:
             if self.link:
-                self.close()
+                self.close(True)
             if not self.conf['on']:
                 self.fails, self.wrong, self.again, self.way, self.tries = 0, None, float('-inf'), self.good, {}
             return False
@@ -3192,7 +3619,8 @@ class Inset:
         self.motion = collections.deque(maxlen=3)
         self.owed = None
         link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay,
-                                          'modo': self.WAYS[self.way], 'virtual': self.virtual}).encode())
+                                          'modo': self.WAYS[self.way], 'virtual': self.virtual,
+                                          'rga': not self.plain}).encode())
 
     def main_ready(self):
         # El mezclador anterior solo confirmaba la pequeña.
@@ -3270,10 +3698,10 @@ class Inset:
             return self.WAYS[self.way] + (' · ' + s['nota'] if s.get('nota') else '')
         if 'nuevos' in s:
             return ('%s · %dp · entrada %d · nueva %d · chica %d · salida %d fps'
-                    ' · decodifica %d ms · mezcla %s ms · achica %s ms%s%s') % (
+                    ' · decodifica %d ms · mezcla %s ms · achica %s ms%s%s%s') % (
                 self.WAYS[self.way], self.height, round(s['pide']), round(s['nuevos']), s['pequena'],
                 round(s['sale']), s['atraso'], round(s['junta'] + s.get('copia', 0), 1), s.get('achica', '?'),
-                ' · entrada tardía %d ms' % max(s['llega']) if max(s['llega']) >= 100 else '',
+                ' con el chip' if s.get('rga') else '', ' · entrada tardía %d ms' % max(s['llega']) if max(s['llega']) >= 100 else '',
                 ' · %d °C' % s['calor'] if s.get('calor') else '')
         late = [(name, s['llega'][self.laid[k]]) for name, k in (('grande', 'main'), ('chica', 'inset')) if self.laid and s.get('llega') and self.laid[k] >= 0]
         return '%s · %d de %d cuadros · junta %s ms · achica %s ms · decodifica %s ms · %dp%s%s%s%s' % (
@@ -3353,10 +3781,13 @@ class Inset:
                     s.show(s.air, at - advance, body)
                 s.cut = False
 
-    def close(self):
+    def close(self, done=False):
         self.leave()
         link, self.link, self.slots = self.link, None, {}
-        if link:
+        if link and done and self.virtual:
+            link.send(b'Z', 0, 0, b'')      # fue a propósito: que el relevo no sostenga la última imagen
+            link.close(True)
+        elif link:
             link.close()
 
     def fail(self, why):
@@ -3375,12 +3806,15 @@ class Inset:
                       or why.startswith('decodificador detenido') or not live or self.fails):
             self.way = (way + 1) % len(self.WAYS)       # la siguiente vez, de la otra manera
         self.close()
+        self.plain = True       # después de cualquier falla se sigue sin el achicador del chip, hasta reiniciar TQ Link
         if self.way > way and not live:      # todavía no es una falla: falta probar la otra
-            self.again = ms() + 1000
+            self.again = ms() + (300 if self.virtual else 1000)
             return
         self.wrong = why
         self.fails += 1
-        self.again = ms() + (600000 if why.startswith('faltan') else (2000, 10000, 60000)[min(self.fails, 3) - 1])
+        # En la salida directa no hay cámara de respaldo. Esperar un minuto ahí es un minuto sin imagen.
+        pause = (300, 1000, 2000) if self.virtual else (2000, 10000, 60000)
+        self.again = ms() + (600000 if why.startswith('faltan') else pause[min(self.fails, 3) - 1])
 
     def report(self, now):
         how = ('apagado' if not self.conf['on'] else 'va' if self.live and self.painted() else 'espera' if not self.partner(now)
@@ -3397,6 +3831,7 @@ class Inset:
                 'leidosChica': self.state.get('leidosChica') if self.link else None,
                 'protege': self.state.get('protege') if self.link else None,
                 'modo': self.WAYS[self.way] if self.link else None,
+                'rga': self.state.get('rga') if self.link else None,
                 'entrada': self.state.get('pide') if self.link else None,
                 'mezcla': round(self.state['junta'] + self.state.get('copia', 0), 1) if self.link and 'junta' in self.state else None,
                 'achica': self.state.get('achica') if self.link else None,
@@ -3841,7 +4276,7 @@ class Studio:
     def lost(self, out):
         if self.out is out:
             self.out, self.air = None, None
-            self.inset.close()
+            self.inset.close(True)
             self.wrong, self.again = out.wrong, ms() + (2000 if out.wrong else 300)
 
     async def open(self):
@@ -4500,6 +4935,250 @@ async def tell(server, feed):
         await asyncio.sleep(1)
 
 
+# ---------- Prueba en la placa ----------
+
+class Trial:
+    """`sudo tq-link medir`: dos cámaras de mentira contra el mezclador de verdad, con el chip de verdad y sin tocar tu directo.
+    Compara lo que cuesta achicar con el procesador y con el achicador del chip."""
+    SECONDS, SETTLE = 10, 4
+    USAGE = '/sys/fs/cgroup/system.slice/tq-recuadro.service/cpu.stat'
+
+    def __init__(self):
+        self.gst, self.pc = Gst(), os.environ.get('TQ_PC')
+        lost = [x for x in ('videotestsrc', 'h264parse', 'appsink', 'x264enc' if self.pc else 'mpph264enc') if not self.gst.has(x)]
+        if lost:
+            raise RuntimeError('faltan ' + ', '.join(lost))
+
+    def film(self, w, h):
+        """Tres segundos de video de prueba, hechos con el codificador de la propia Belabox."""
+        enco = 'x264enc speed-preset=ultrafast tune=zerolatency key-int-max=30 bitrate=8000' if self.pc else \
+            self.gst.knobs('mpph264enc', bps=8000000, gop=30)
+        line = Line(self.gst, 'videotestsrc num-buffers=90 pattern=smpte horizontal-speed=6 ! video/x-raw,format=NV12,width=%d,height=%d,framerate=30/1 ! '
+                              '%s ! h264parse config-interval=0 ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sale sync=false max-buffers=200' % (w, h, enco))
+        config, frames = None, []
+        for _ in range(90):
+            shot = line.pull(5)
+            if not shot:
+                raise RuntimeError(line.trouble() or 'el codificador no entregó el video de prueba')
+            text = self.gst.g.gst_caps_to_string(self.gst.g.gst_sample_get_caps(shot.sample))
+            found = re.search(r'codec_data=\(buffer\)([0-9a-f]+)', self.gst.c.string_at(text).decode())
+            self.gst.g.g_free(text)
+            config = config or found and bytes.fromhex(found[1])
+            data = self.gst.read(shot.buffer)
+            frames.append((b'\x17' if whole(data) else b'\x27') + b'\1\0\0\0' + data)
+        line.close()
+        if not config or frames[0][0] != 0x17:
+            raise RuntimeError('el video de prueba salió incompleto')
+        return config, frames
+
+    def used(self):
+        try:
+            with open(self.USAGE) as f:
+                return int(f.readline().split()[1]) / 1e6
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def run(self, films, rga):
+        """Regresa lo que midió el mezclador ya parejo, y lo que dijo."""
+        mode, limit = installed_mode(), ms() + 15000
+        while mode and not os.path.exists(os.path.join(PROGRAM, 'entrada')) and ms() < limit:
+            time.sleep(.2)          # el relevo se vuelve a abrir después de cada vuelta
+        sock, lock, said, told, wrong = socket.socket(socket.AF_UNIX), threading.Lock(), [], [], []
+        sock.settimeout(15)
+        sock.connect(Inset.PATH)
+
+        def send(kind, slot, at, body):
+            with lock:
+                sock.sendall(PIECE.pack(kind, slot, at, len(body)) + body)
+
+        def hear(n):
+            data = b''
+            while len(data) < n:
+                more = sock.recv(n - len(data))
+                if not more:
+                    raise ConnectionError('el mezclador se cerró')
+                data += more
+            return data
+        awake, done = threading.Event(), threading.Event()
+
+        def listen():
+            try:
+                while True:
+                    kind, _, _, n = PIECE.unpack(hear(PIECE.size))
+                    body = hear(n)
+                    if kind == b'J':
+                        m = json.loads(body)
+                        if 'suceso' in m:
+                            told.append(m['suceso'])
+                        if m.get('error'):
+                            raise RuntimeError(m['error'])
+                        if m.get('listo'):
+                            awake.set()
+                        if 'fps' in m:
+                            said.append((ms(), m))
+            except (OSError, RuntimeError) as e:
+                if not done.is_set():
+                    wrong.append(str(e) or type(e).__name__)
+                awake.set()
+        threading.Thread(target=listen, daemon=True).start()
+        try:
+            send(b'J', 0, 0, json.dumps({'lienzo': [1920, 1080], 'latencia': 65, 'modo': 'copia', 'virtual': mode,
+                                         'rga': 'prueba' if rga else False}).encode())
+            if not awake.wait(12):
+                raise RuntimeError('el mezclador no abre')
+            for i, (config, _) in enumerate(films):
+                send(b'C', i, i + 1, config)
+            send(b'J', 0, 0, json.dumps({**Inset.START, 'main': 0, 'inset': 1, 'listos': [0, 1]}).encode())
+            began, before = ms(), None
+            for n in range(30 * self.SECONDS):
+                time.sleep(max(began + n * 1000 / 30 - ms(), 0) / 1000)
+                if wrong:
+                    raise RuntimeError(wrong[0])
+                if n == 30 * self.SETTLE:
+                    before = ms(), self.used()
+                for i, (_, frames) in enumerate(films):
+                    send(b'V', i, ms(), frames[n % len(frames)])
+            spent, now = self.used(), ms()
+            done.set()
+            send(b'Z', 0, 0, b'')
+        except OSError as e:
+            raise RuntimeError(wrong[0] if wrong else str(e))
+        finally:
+            done.set()
+            sock.close()
+        steady = [m for at, m in said if at > before[0] + 1000]
+        if not steady:
+            raise RuntimeError('el mezclador no dio medidas')
+        mean = {k: sum(m.get(k) or 0 for m in steady) / len(steady) for k in ('nuevos', 'pequena', 'sale', 'junta', 'copia', 'achica', 'calor')}
+        mean['cpu'] = 100 * (spent - before[1]) * 1000 / (now - before[0]) if None not in (spent, before[1]) else None
+        mean['chip'] = any(m.get('rga') for m in steady[-1:]) and any('con el chip' in x for x in told)
+        return mean, [x for x in told if 'chip' in x or ' ms' in x]
+
+
+def whole(data):
+    """¿Es un cuadro completo (IDR)? Las piezas vienen con su tamaño adelante."""
+    at = 0
+    while at + 4 < len(data):
+        if data[at + 4] & 31 == 5:
+            return True
+        at += 4 + int.from_bytes(data[at:at + 4], 'big')
+    return False
+
+
+def installed_mode():
+    """La salida elegida al instalar. Esta orden corre fuera del servicio y no hereda su configuración."""
+    try:
+        with open('/etc/systemd/system/tq-recuadro.service.d/70-tq-virtual.conf') as f:
+            return (re.findall(r'^Environment=TQ_VIRTUAL=(memoria|v4l2)$', f.read(), re.M) or [None])[0]
+    except OSError:
+        return direct_mode()
+
+
+def running(name):
+    for pid in os.listdir('/proc'):
+        with contextlib.suppress(OSError):
+            if pid.isdigit():
+                with open('/proc/%s/comm' % pid) as f:
+                    if f.read().strip() == name:
+                        return True
+    return False
+
+
+def busy():
+    try:
+        return subprocess.run(['systemctl', 'is-active', '--quiet', 'tq-recuadro.service']).returncode == 0
+    except OSError:
+        return False        # sin systemd, como al ensayar
+
+
+def measure():
+    if os.geteuid():
+        return 'Falta sudo. Usa: sudo tq-link medir'
+    if running('belacoder'):
+        return 'Estás transmitiendo. Detén el directo en BELABOX y vuelve a intentarlo.'
+    print('Prueba de TQ Link %s. Tarda como un minuto.' % VERSION, flush=True)
+    limit, told = ms() + 30000, False
+    while busy():       # al apagar las cámaras, el mezclador las espera 20 s antes de cerrarse
+        if ms() > limit:
+            return 'El mezclador está ocupado. Apaga el recuadro o tus cámaras y vuelve a intentarlo.'
+        if not told:
+            print('Esperando a que el mezclador se desocupe...', flush=True)
+        told = True
+        time.sleep(1)
+    try:
+        trial, results, notes = Trial(), [], []
+        for name, size in (('Dos cámaras en 1080p', (1920, 1080)), ('Dos cámaras en 720p', (1280, 720))):
+            print('\n' + name, flush=True)
+            films = [trial.film(*size)] * 2
+            pair = []
+            for rga in (False, True):
+                label = 'chip' if rga else 'procesador'
+                try:
+                    m, told = trial.run(films, rga)
+                except (OSError, RuntimeError) as e:
+                    print('  Con el %s: falló (%s)' % (label, e), flush=True)
+                    pair.append(None)
+                    time.sleep(3)
+                    continue
+                notes += [x for x in told if x not in notes]
+                pair.append(m if not rga or m['chip'] else None)
+                if rga and not m['chip']:
+                    print('  Con el chip: no se pudo, siguió el procesador', flush=True)
+                else:
+                    print('  Con el %s: grande %.0f, chica %.0f cuadros, %.1f ms%s%s' % (
+                        label, m['nuevos'], m['pequena'], m['junta'] + m['copia'] + m['achica'],
+                        ', ocupa %.0f %%' % m['cpu'] if m['cpu'] is not None else '', ', %.0f °C' % m['calor'] if m['calor'] else ''), flush=True)
+                time.sleep(2)
+            results.append(pair)
+    except (OSError, RuntimeError) as e:
+        return 'No se pudo hacer la prueba: %s' % e
+    print('\nDetalles:')
+    with contextlib.suppress(OSError, ValueError):
+        with open('/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor' % max(os.sched_getaffinity(0))) as f:
+            print('  procesador en modo ' + f.read().strip())
+    for x in notes[-12:]:
+        print('  ' + x)
+
+    def smooth(m):
+        return bool(m and m['nuevos'] > 28.5 and m['pequena'] >= 28.5)
+
+    def cost(m):
+        return m['cpu'] if m['cpu'] is not None else m['junta'] + m['copia'] + m['achica']
+    plain, chip = zip(*results)
+    print('\nResultado:')
+    if all(map(smooth, chip)) and all(not smooth(a) or cost(b) < 0.95 * cost(a) for a, b in results):
+        print('El chip funciona bien y le quita trabajo al procesador.')
+        print('Ya está activado.' if os.path.exists(Rga.MARK) else 'Para activarlo: sudo tq-link chip')
+    elif all(map(smooth, plain)):
+        print('El procesador alcanza bien. No hace falta activar el chip.')
+    elif all(map(smooth, results[1])):
+        print('En 720p va fluido. En 1080p todavía no alcanza.')
+    else:
+        print('No va fluido. Mándame una foto de esta pantalla.')
+    return 0
+
+
+def switch(value):
+    """sudo tq-link chip: pide el achicador del chip. sudo tq-link chip no: lo quita."""
+    if value not in (None, 'si', 'sí', 'no'):
+        return 'Usa: sudo tq-link chip, o sudo tq-link chip no'
+    try:
+        if value == 'no':
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(Rga.MARK)
+            print('Listo. El recuadro se achica con el procesador, como siempre.')
+        else:
+            os.makedirs(os.path.dirname(Rga.MARK), exist_ok=True)
+            with open(Rga.MARK, 'w'):
+                pass
+            print('Listo. El recuadro se achica con el chip. Si algo falla, regresa solo al procesador.')
+            print('Para quitarlo: sudo tq-link chip no')
+    except PermissionError:
+        return 'Falta sudo. Usa: sudo tq-link chip'
+    print('Cuenta desde la próxima vez que prendas el recuadro.')
+    return 0
+
+
 def link(token, folder, send=post):
     """tq-link kickfeed <token>"""
     file = os.path.join(folder, 'kickfeed')
@@ -4566,7 +5245,9 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed', 'video', 'recuadro', 'perfil', 'limpiar-virtual'], help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; las demás opciones son de uso interno')
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual'],
+                   help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; medir: probar el recuadro sin transmitir; '
+                        'chip: achicar con el chip; chip no: dejar de hacerlo; las demás opciones son de uso interno')
     p.add_argument('token', nargs='?')
     p.add_argument('--puerto', type=int, default=PORT)
     p.add_argument('--auto', type=float, default=10, help='minutos en que acepta teléfonos nuevos; -1 siempre, 0 nunca')
@@ -4577,6 +5258,12 @@ if __name__ == '__main__':
         sys.exit(asyncio.run(studio()))
     if args.orden == 'recuadro':
         sys.exit(mixer())
+    if args.orden == 'salida':
+        sys.exit(keeper())
+    if args.orden == 'medir':
+        sys.exit(measure())
+    if args.orden == 'chip':
+        sys.exit(switch(args.token))
     if args.orden == 'limpiar-virtual':
         cleanup_program()
         sys.exit(0)
@@ -4669,6 +5356,10 @@ DeviceAllow=/dev/rga rw
 DeviceAllow=char-dma_heap rw
 DeviceAllow=char-drm rw
 MemoryMax=700M
+# Si se traba completo, se cierra y se abre otro. Mientras tanto sigue la cámara directa.
+WatchdogSec=20
+WatchdogSignal=SIGKILL
+NotifyAccess=main
 TasksMax=200
 TimeoutStopSec=2
 Nice=-5
@@ -4687,6 +5378,44 @@ TriggerLimitIntervalSec=0
 [Install]
 WantedBy=sockets.target
 FIN_DE_LA_ENTRADA
+cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
+[Unit]
+Description=TQ Link: salida directa
+StartLimitIntervalSec=0
+
+[Service]
+# El relevo: BELABOX lee de aquí. Solo se instala con la salida directa. Sostiene la última imagen y silencio
+# mientras el mezclador se repara, y no toca el chip.
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link salida
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
+Restart=always
+RestartSec=1
+RestartPreventExitStatus=2
+WatchdogSec=15
+WatchdogSignal=SIGKILL
+NotifyAccess=main
+RuntimeDirectory=tq-programa
+RuntimeDirectoryMode=0700
+Environment=GST_REGISTRY=/var/cache/tq-salida/piezas
+CacheDirectory=tq-salida
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/dev/shm
+PrivateTmp=yes
+DevicePolicy=closed
+UMask=0077
+MemoryMax=300M
+TasksMax=100
+TimeoutStopSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
+FIN_DE_LA_SALIDA
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
 python3 -I -B "$tmp/bin" --version > /dev/null
 
@@ -4719,14 +5448,9 @@ if [ -n "$mode" ]; then
   grep -qF 'socket-path=/run/tq-programa/audio ' "$tmp/perfil" || exit 1
   printf '# TQ Link virtual\n[Service]\nEnvironment=TQ_VIRTUAL=%s\n' "$mode" > "$tmp/mainconf"
   cp "$tmp/mainconf" "$tmp/mixconf"
-  cat >> "$tmp/mixconf" <<'FIN_VIRTUAL'
-RuntimeDirectory=tq-programa
-RuntimeDirectoryMode=0700
-ReadWritePaths=/dev/shm
-UMask=0077
-ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
-FIN_VIRTUAL
-  if [ "$mode" = v4l2 ]; then echo "DeviceAllow=/dev/video42 rw" >> "$tmp/mixconf"; fi
+  sed -i "s/^\[Service\]\$/[Service]\nEnvironment=TQ_VIRTUAL=$mode/" "$tmp/keeper"
+  if [ "$mode" = v4l2 ]; then sed -i 's/^DevicePolicy=closed$/DevicePolicy=closed\nDeviceAllow=\/dev\/video42 rw/' "$tmp/keeper"; fi
+  grep -qx "Environment=TQ_VIRTUAL=$mode" "$tmp/keeper" || exit 1
 fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
@@ -4750,6 +5474,7 @@ if [ -n "$mode" ]; then
   install -m 644 "$tmp/perfil" "$profile"
   install -m 644 "$tmp/mainconf" "$mainconf"
   install -m 644 "$tmp/mixconf" "$mixconf"
+  install -m 644 "$tmp/keeper" "$keeper"
 fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
@@ -4761,7 +5486,18 @@ systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
 systemctl stop tq-recuadro.service 2>/dev/null || true
 systemctl enable tq-recuadro.socket 2>/dev/null || true
-if ! systemctl restart tq-recuadro.socket; then
+sostener() {
+  [ -n "$mode" ] || return 0
+  systemctl enable tq-salida.service 2>/dev/null
+  systemctl restart tq-salida.service || return 1
+  n=0
+  until [ -S /run/tq-programa/entrada ]; do
+    [ "$n" -lt 20 ] || { journalctl -u tq-salida -n 8 --no-pager -o cat; return 1; }
+    n=$((n + 1))
+    sleep 1
+  done
+}
+if ! systemctl restart tq-recuadro.socket || ! sostener; then
   if [ -n "$mode" ]; then
     echo "Falló la salida directa. Usa este instalador con la opción normal."
     exit 1

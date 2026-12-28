@@ -1,9 +1,15 @@
 """La salida directa es opcional. Estos ensayos no requieren el chip ni GStreamer."""
+import contextlib
+import ctypes
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -91,6 +97,128 @@ class Direct(unittest.TestCase):
         self.assertEqual(s.showing(now), (None, 'fija'))
         i.fail('se detuvo')
         self.assertEqual(s.showing(now), (None, 'sin'))
+
+
+    @patch.dict(os.environ, TQ_VIRTUAL='memoria')
+    def test_never_waits_a_minute_without_a_picture(self):
+        i, waits = tq.Inset(tq.Studio()), []
+        quiet = patch.object(tq, 'log', lambda text: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        for _ in range(4):
+            i.link, i.live, i.fails = Mock(), True, len(waits)
+            i.fail('se cerró')
+            waits.append(i.again - tq.ms())
+        self.assertLess(max(waits), 2001)
+        self.assertTrue(i.plain)            # y ya sin el achicador del chip
+        link = i.link = Mock()
+        i.close(True)                       # a propósito: que el relevo no sostenga la última imagen
+        link.send.assert_called_with(b'Z', 0, 0, b'')
+        link = i.link = Mock()
+        i.close()
+        self.assertFalse(link.send.called)
+
+    def keeper(self):
+        if not hasattr(os, 'memfd_create'):
+            self.skipTest('este Python no trae memfd_create')
+        """El relevo con un GStreamer de mentira: solo apunta qué y cuándo le mandan a BELABOX."""
+        out, freed = [], []
+        g = SimpleNamespace(gst_buffer_new_allocate=lambda *a: [None], gst_mini_object_unref=freed.append,
+                            gst_buffer_fill=lambda b, at, data, n: b.__setitem__(0, ctypes.cast(data, ctypes.POINTER(ctypes.c_ubyte))[0]),
+                            gst_buffer_copy_region=lambda b, *a: b[0])
+        k = tq.Keeper(SimpleNamespace(c=ctypes, g=g, stamp=lambda b, at: (tq.ms(), b, at)), 'memoria')
+        k.HOLD, k.freed, k.left = 700, freed, threading.Event()
+        heard = []
+
+        def program():
+            k.program = SimpleNamespace(video=SimpleNamespace(push=out.append, trouble=lambda: None), receive=lambda at, body: heard.append(body))
+        k.open = program
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        door = socket.socket(socket.AF_UNIX)
+        self.addCleanup(door.close)
+        door.bind(os.path.join(folder.name, 'entrada'))
+        door.listen(2)
+
+        class Gone(BaseException):
+            pass
+
+        def leave(code):
+            k.left.code = code
+            k.left.set()
+            raise Gone
+
+        def run():
+            with contextlib.suppress(Gone):
+                k.run(door)
+        quit = patch.object(tq.os, '_exit', leave)
+        quit.start()
+        self.addCleanup(quit.stop)
+
+        def careful(job, *args):
+            with contextlib.suppress(Gone, OSError):
+                job(*args)
+        k.guard = careful
+        quiet = contextlib.redirect_stderr(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        threading.Thread(target=run, daemon=True).start()
+        return k, folder.name, out, heard
+
+    def relay(self, folder):
+        m = SimpleNamespace(gst=SimpleNamespace(c=ctypes, g=SimpleNamespace(
+            gst_buffer_extract=lambda b, a, to, n: ctypes.memset(to, b, 1), gst_mini_object_unref=lambda b: None)),
+            turn=threading.Condition(), submitted=tq.collections.deque(), wait=65, drift=0)
+        with patch.object(tq, 'PROGRAM', folder):
+            r = tq.Relay(m)
+        self.addCleanup(r.sock.close)
+        return r
+
+    def test_keeper_holds_the_picture_while_the_mixer_returns(self):
+        k, folder, out, heard = self.keeper()
+        first = self.relay(folder)
+        for n in range(1, 4):
+            first.push(n)
+        time.sleep(.03)
+        first.receive(5, b'voz')
+        time.sleep(.05)
+        self.assertEqual(([b for _, b, _ in out], heard), ([1, 2, 3], [b'voz']))
+        first.sock.shutdown(socket.SHUT_RDWR)       # truena
+        time.sleep(.45)
+        held = [b for _, b, _ in out][3:]
+        self.assertEqual(set(held), {3})
+        self.assertTrue(6 <= len(held) <= 14, len(held))
+        second = self.relay(folder)
+        second.push(9)
+        time.sleep(.05)
+        self.assertEqual(out[-1][1], 9)
+        times = [at for *_, at in out]
+        self.assertEqual(times, sorted(times))
+        self.assertLess(max(b - a for a, b in zip(times, times[1:])), 250e6)
+        self.assertFalse(k.left.is_set())
+        self.assertTrue(k.left.wait(2))             # nadie más llega: suelta la señal
+        self.assertEqual((k.left.code, len(k.freed)), (0, 3))
+
+    def test_keeper_leaves_at_once_when_it_is_on_purpose(self):
+        k, folder, out, _ = self.keeper()
+        r = self.relay(folder)
+        r.push(1)
+        r.finish()
+        self.assertTrue(k.left.wait(1))
+        self.assertEqual(k.left.code, 0)
+
+    def test_keeper_ignores_whoever_does_not_bring_its_memory(self):
+        k, folder, out, _ = self.keeper()
+        for piece in (b'x' * tq.PIECE.size, b'\xff\xff\xff\xff'):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(os.path.join(folder, 'entrada'))
+                s.sendall(piece)
+                s.shutdown(socket.SHUT_WR)
+                self.assertEqual(s.recv(1), b'')
+        r = self.relay(folder)
+        r.push(7)
+        time.sleep(.05)
+        self.assertEqual([b for _, b, _ in out][:1], [7])
 
 
 if __name__ == '__main__':

@@ -4,12 +4,12 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para probar **1.7.0**, copia el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.7.0.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
+Para probar **1.7.1**, usa el botón **Actualizar Belabox** de la app 0.6.159 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.7.1.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
 
-    sudo sh tq-link-1.7.0.sh
+    sudo sh tq-link-1.7.1.sh
     tq-link --version
 
-Comprueba que diga `1.7.0`. Si el botón de la app ofrece la 1.6.0, corresponde al instalador anterior. La versión de `main` es anterior y carece del recuadro.
+Comprueba que diga `1.7.1`. La app 0.6.158 y las anteriores ofrecen la 1.6.0: con esas no uses su botón de actualizar ni el de volver. La versión de `main` es anterior y carece del recuadro.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
@@ -72,24 +72,36 @@ Viene apagado y es opcional. **Pruébalo primero fuera del directo.** En el modo
 - Al volver una cámara con la misma configuración se reutiliza su decodificador si sigue sano. En los intercambios, si la nueva imagen pequeña se está preparando y sigue llegando video, la Box puede conservar el par anterior hasta un cuadro más (unos 33 ms). Si se atora la principal vuelve la cámara directa.
 - La voz conserva el búfer elegido para su cámara. Comprueba la sincronía con una palmada al activar la mezcla y al cambiar de fuente.
 
-### Salida directa experimental de la 1.7.0
+### Achicar con el chip (opcional, 1.7.1)
+
+El RK3588 trae un achicador de imágenes aparte (RGA). Con él, el procesador queda más libre y más fresco. Viene apagado. Para saber si sirve en tu Box, **sin transmitir y con el recuadro apagado**:
+
+    sudo tq-link medir
+
+Tarda como un minuto. Hace dos cámaras de mentira, las junta con el mezclador de verdad y dice cuántos cuadros da y cuánto ocupa con el procesador y con el chip. No cambia nada. Si el chip conviene, se activa con:
+
+    sudo tq-link chip
+
+Y se quita con `sudo tq-link chip no`. Cuenta desde la próxima vez que prendas el recuadro. Las primeras imágenes de cada tamaño se comparan con las del procesador. Si no coinciden, si el chip da un error o si se atora algo, ese mismo cuadro lo hace el procesador y se sigue con él. Después de cualquier falla del recuadro no se vuelve a usar hasta reiniciar TQ Link.
+
+### Salida directa experimental (desde la 1.7.0)
 
 Pruébala fuera de un directo y conserva el instalador. La primera vez que arrancas con el instalador sin opciones se usa RTMP. Si ya tienes la salida especial, indica el modo al actualizar.
 
 Con el PiP habitual, la Box comprime la mezcla en H.264, la envía al puerto local 1935 y vuelve a abrirla para codificar el directo. En la prueba, el mezclador entrega la imagen ya preparada y el sonido por memoria compartida. BELABOX hace la compresión final. Las entradas de las cámaras siguen en 1937 y se manejan con los mismos controles de Android.
 
-1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.7.0.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
+1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.7.1.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
 2. Enciende las cámaras con TQ Link y espera a que llegue su video. Actualiza el panel de BELABOX y elige **TQ Link directo 1080p30** en los perfiles personalizados. Haz una transmisión de prueba a tu monitor. Si el perfil no aparece, vuelve al modo normal.
 3. Con las dos a 1080p, 6 Mbps y el mismo búfer, graba una palmada, mueve las manos en ambas tomas y cambia de cámara diez veces. Prueba apagar y prender el recuadro. Desconecta y reconecta solo la pequeña, después prueba el dron en grande. Revisa la grabación y el Registro del PiP. Compara con RTMP a los mismos ajustes, en especial las imágenes nuevas, las pausas y la sincronía de la voz.
-4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.7.0.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
+4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.7.1.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
 
 **Límites.** La imagen se mantiene en 1920 × 1080 a 30 fps incluso con una sola cámara o una entrada de 720p. Se procesa audio AAC-LC mono o estéreo y se entrega sonido estéreo de 48 kHz. Si falta audio válido, se genera silencio. Las conexiones locales bajo `/run/tq-programa` son privadas para root y requieren que el codificador las pueda leer. Una confirmación significa que se entregó el cuadro a la salida local. La vista de OBS permite verificar que el codificador lo está leyendo.
 
 En la bitácora busca «Lectores locales». Es normal que diga «sin lector» antes de iniciar la prueba. Con el perfil por memoria y el codificador en marcha deben aparecer «audio conectado» y «video conectado». Eso indica que un lector local abrió ambos canales. En el modo V4L2 solo se mide la conexión del audio.
 
-El mezclador sigue activo al apagar el recuadro. Si pierde la pequeña intenta recuperarla sola. Si falla el proceso completo o se agota la espera sin cámaras, se cierra la conexión de memoria. Puede ser necesario iniciar otra vez la transmisión de prueba tras recuperar el video. Cambiar el perfil en BELABOX requiere detener la transmisión. Mantén el modo habitual para directos importantes hasta validar todo esto en tu Orange Pi.
+El mezclador sigue activo al apagar el recuadro. Si pierde la pequeña intenta recuperarla sola. Desde la 1.7.1, BELABOX no lee del mezclador sino de un programa chico aparte, `tq-salida`. Si el mezclador truena o se reinicia TQ Link, ese programa sigue mandando la última imagen y silencio hasta 20 segundos, y el codificador no se entera. Mientras no haya imagen se reintenta cada 2 segundos como máximo. Si apagas todas las cámaras o se agota la espera, se cierra la conexión de memoria para que entre tu pantalla de espera. Puede ser necesario iniciar otra vez la transmisión de prueba tras recuperar el video. Cambiar el perfil en BELABOX requiere detener la transmisión. Mantén el modo habitual para directos importantes hasta validar todo esto en tu Orange Pi.
 
-**Opción avanzada.** `sudo sh tq-link-1.7.0.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
+**Opción avanzada.** `sudo sh tq-link-1.7.1.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
 
 ### Si vuelve a fallar
 
@@ -139,7 +151,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Al actualizar se guarda completa la versión que tenías. Si la nueva te falla, regresa a ella con el mismo archivo, sin internet y con tus ajustes:
 
-    sudo sh tq-link-1.7.0.sh regresar
+    sudo sh tq-link-1.7.1.sh regresar
 
 Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
 
@@ -147,7 +159,7 @@ Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva,
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.7.0.sh quitar
+    sudo sh tq-link-1.7.1.sh quitar
 
 ## Ver qué hace
 
@@ -155,12 +167,12 @@ Con el instalador de esta versión en la Box, ejecuta:
 
 El estado queda en `/run/tq-link/estado.json`. La bitácora, en `/var/lib/tq-link/bitacora.json`.
 
-Si TQ Link se queda pasmado un minuto entero, systemd lo vuelve a abrir solo y en el registro queda en qué parte se atoró.
+Si TQ Link se queda pasmado un minuto entero, systemd lo vuelve a abrir solo y en el registro queda en qué parte se atoró. Desde la 1.7.1 lo mismo pasa con el mezclador del recuadro a los 5 segundos. Antes, uno completamente trabado no se podía cerrar ni dejaba abrir otro.
 
 ## Archivos
 
 - `install.sh`: lo único que va a la Box. Se genera con `python3 armar.py`; no se edita a mano.
-- `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `tq-recuadro.service`, `tq-recuadro.socket`, `instalador.sh`: las partes.
+- `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `tq-recuadro.service`, `tq-recuadro.socket`, `tq-salida.service` (solo se instala con la salida directa), `instalador.sh`: las partes.
 - `python3 -B -m unittest discover -s pruebas` ejecuta las pruebas automáticas.
 - `python3 -B pruebas/test_caos.py 200` simula doscientos directos con cortes, atorones, datos corruptos y órdenes al azar. Falla si hay más de 3 segundos sin imagen nueva habiendo una cámara sana, si la hora retrocede o si al final no queda todo como se pidió. Conviene correrlo después de cualquier cambio al video.
 - `python3 -B pruebas/recuadro_pc.py` mezcla dos fuentes H.264 y comprueba los colores después de intercambiarlas y de reconectar una con la misma configuración. Simula que el decodificador de la pequeña se atasca al entregar o recibir cuadros. Requiere FFmpeg y GStreamer en Linux. Los dos modos se prueban con códecs de PC. El rendimiento del RK3588 se debe medir en la Box.

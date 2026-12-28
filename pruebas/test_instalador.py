@@ -25,7 +25,9 @@ class Installer(unittest.TestCase):
         self.root = self.dir.replace('\\', '/')
         for d in ('bin', 'usr/bin', 'usr/sbin', 'usr/local/bin', 'etc/systemd/system', 'etc/avahi/services', 'var/lib/private/tq-link'):
             os.makedirs(os.path.join(self.dir, d))
-        self.stub('systemctl', 'echo "$*" >> "%s/log"\n[ "$1" != is-active ] || exit ${ACTIVE:-0}' % self.root)
+        self.stub('systemctl', 'echo "$*" >> "%s/log"\n[ "$1" != is-active ] || exit ${ACTIVE:-0}\n'
+                  'if [ "$*" = "restart tq-salida.service" ] && [ -z "$KEEPER" ]; then rm -f "%s/entrada"; "%s" -c "import socket, sys; '
+                  'socket.socket(socket.AF_UNIX).bind(sys.argv[1])" "%s/entrada"; fi' % (self.root, self.root, sys.executable, self.root))
         self.stub('id', 'echo ${WHO:-0}')
         self.stub('sleep', ':')
         self.stub('pgrep', 'exit ${STREAM:-1}')
@@ -43,6 +45,7 @@ class Installer(unittest.TestCase):
         end = rest.index('\npython3 -I -B "$tmp/bin"')
         move = lambda s: re.sub(r'(?<![\w$}/"])/(usr|etc|var)/', self.root + r'/\1/', s)
         tail = rest[end:].replace('$("$bin" --version)', '$(python3 -I -B "$bin" --version)')
+        tail = tail.replace('/run/tq-programa/entrada', self.root + '/entrada')
         if os.name == 'nt':   # aquí no existe fcntl
             tail = tail.replace('python3 -I -B "$tmp/bin" --version > /dev/null', ':').replace('$(python3 -I -B "$bin" --version)', 'listo')
         with open(os.path.join(self.dir, 'install.sh'), 'w', encoding='utf-8', newline='\n') as f:
@@ -84,25 +87,33 @@ class Installer(unittest.TestCase):
         main = self.files()[1] + '.d/70-tq-virtual.conf'
         mix = self.files()[3] + '.d/70-tq-virtual.conf'
         profile = os.path.join(self.dir, 'usr/share/belacoder/pipelines/custom/TQ Link directo 1080p30')
+        keeper = os.path.join(os.path.dirname(self.files()[3]), 'tq-salida.service')
         for option in (dict(PROFILE='1'), dict(STREAM='0')):
             self.assertNotEqual(self.sh('virtual', **option)[0], 0)
-            self.assertFalse(any(map(os.path.exists, [main, mix, profile] + self.files())))
+            self.assertFalse(any(map(os.path.exists, [main, mix, keeper, profile] + self.files())))
+        code, out = self.sh('virtual', KEEPER='1')      # el relevo no abre: decirlo, no dar por buena la salida
+        self.assertNotEqual(code, 0)
+        self.assertIn('Falló la salida directa', out)
+        self.assertEqual(self.sh('normal')[0], 0)
+        self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
         for mode in ('virtual', 'v4l2'):
             code, out = self.sh(mode)
             self.assertEqual(code, 0, out)
             self.assertIn('TQ Link directo', out)
             self.assertIn(b'TQ_VIRTUAL=' + (b'memoria' if mode == 'virtual' else b'v4l2'), read(main))
+            self.assertEqual(read(main), read(mix))
             self.assertNotIn(b'DeviceAllow', read(main))
-            self.assertEqual(b'DeviceAllow=/dev/video42 rw' in read(mix), mode == 'v4l2')
-            self.assertIn(b'limpiar-virtual', read(mix))
-            self.assertIn(b'RuntimeDirectoryMode=0700', read(mix))
+            self.assertIn(b'\nEnvironment=TQ_VIRTUAL=' + (b'memoria' if mode == 'virtual' else b'v4l2') + b'\n', read(keeper))
+            self.assertEqual(b'\nDeviceAllow=/dev/video42 rw\n' in read(keeper), mode == 'v4l2')
+            self.assertIn(b'limpiar-virtual', read(keeper))
+            self.assertIn(b'RuntimeDirectoryMode=0700', read(keeper))
             self.assertTrue(os.path.isfile(profile))
             self.assertNotEqual(self.sh()[0], 0)
         self.assertEqual(self.sh('normal')[0], 0)
-        self.assertFalse(any(map(os.path.exists, (main, mix, profile))))
+        self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
         self.assertEqual(self.sh('virtual')[0], 0)
         self.assertEqual(self.sh('quitar')[0], 0)
-        self.assertFalse(any(map(os.path.exists, (main, mix, profile))))
+        self.assertFalse(any(map(os.path.exists, (main, mix, keeper, profile))))
 
     def test_leaves_other_profiles_alone(self):
         profiles = os.path.join(self.dir, 'usr/share/belacoder/pipelines/custom')

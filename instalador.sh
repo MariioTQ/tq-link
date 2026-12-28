@@ -15,6 +15,7 @@ door=/etc/systemd/system/tq-recuadro.socket
 saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
 mainconf=$unit.d/70-tq-virtual.conf
 mixconf=$inset.d/70-tq-virtual.conf
+keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
 mode=
@@ -22,6 +23,11 @@ mode=
 [ "$(id -u)" = 0 ] || { echo "Falta sudo. Usa: sudo sh install.sh"; exit 1; }
 
 retirar_perfil() {
+  if [ -f "$keeper" ]; then
+    systemctl disable --now tq-salida.service 2>/dev/null || true
+    rm -f "$keeper"
+    rm -rf /var/cache/tq-salida
+  fi
   for item in "$mainconf" "$mixconf"; do
     if [ -f "$item" ] && grep -qx '# TQ Link virtual' "$item"; then rm -f "$item"; fi
   done
@@ -80,6 +86,8 @@ cat > "$tmp/inset" <<'FIN_DEL_RECUADRO'
 @@RECUADRO@@FIN_DEL_RECUADRO
 cat > "$tmp/door" <<'FIN_DE_LA_ENTRADA'
 @@ENTRADA@@FIN_DE_LA_ENTRADA
+cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
+@@SALIDA@@FIN_DE_LA_SALIDA
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
 python3 -I -B "$tmp/bin" --version > /dev/null
 
@@ -112,14 +120,9 @@ if [ -n "$mode" ]; then
   grep -qF 'socket-path=/run/tq-programa/audio ' "$tmp/perfil" || exit 1
   printf '# TQ Link virtual\n[Service]\nEnvironment=TQ_VIRTUAL=%s\n' "$mode" > "$tmp/mainconf"
   cp "$tmp/mainconf" "$tmp/mixconf"
-  cat >> "$tmp/mixconf" <<'FIN_VIRTUAL'
-RuntimeDirectory=tq-programa
-RuntimeDirectoryMode=0700
-ReadWritePaths=/dev/shm
-UMask=0077
-ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
-FIN_VIRTUAL
-  if [ "$mode" = v4l2 ]; then echo "DeviceAllow=/dev/video42 rw" >> "$tmp/mixconf"; fi
+  sed -i "s/^\[Service\]\$/[Service]\nEnvironment=TQ_VIRTUAL=$mode/" "$tmp/keeper"
+  if [ "$mode" = v4l2 ]; then sed -i 's/^DevicePolicy=closed$/DevicePolicy=closed\nDeviceAllow=\/dev\/video42 rw/' "$tmp/keeper"; fi
+  grep -qx "Environment=TQ_VIRTUAL=$mode" "$tmp/keeper" || exit 1
 fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
@@ -143,6 +146,7 @@ if [ -n "$mode" ]; then
   install -m 644 "$tmp/perfil" "$profile"
   install -m 644 "$tmp/mainconf" "$mainconf"
   install -m 644 "$tmp/mixconf" "$mixconf"
+  install -m 644 "$tmp/keeper" "$keeper"
 fi
 install -m 755 "$tmp/bin" "$bin"
 install -m 644 "$tmp/unit" "$unit"
@@ -154,7 +158,18 @@ systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
 systemctl stop tq-recuadro.service 2>/dev/null || true
 systemctl enable tq-recuadro.socket 2>/dev/null || true
-if ! systemctl restart tq-recuadro.socket; then
+sostener() {
+  [ -n "$mode" ] || return 0
+  systemctl enable tq-salida.service 2>/dev/null
+  systemctl restart tq-salida.service || return 1
+  n=0
+  until [ -S /run/tq-programa/entrada ]; do
+    [ "$n" -lt 20 ] || { journalctl -u tq-salida -n 8 --no-pager -o cat; return 1; }
+    n=$((n + 1))
+    sleep 1
+  done
+}
+if ! systemctl restart tq-recuadro.socket || ! sostener; then
   if [ -n "$mode" ]; then
     echo "Falló la salida directa. Usa este instalador con la opción normal."
     exit 1

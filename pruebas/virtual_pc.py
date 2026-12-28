@@ -37,6 +37,10 @@ async def test(folder):
     server = await loop.create_server(lambda: tq.Incoming(s), '127.0.0.1', 0)
     host, port = server.sockets[0].getsockname()
     cams, readers = [], []
+    keeper = subprocess.Popen([sys.executable, '-B', __file__, 'salida', folder])
+    while not os.path.exists(os.path.join(folder, 'entrada')):
+        assert keeper.poll() is None
+        await asyncio.sleep(.05)
     parent, child = socket.socketpair()
     worker = subprocess.Popen([sys.executable, '-B', __file__, str(child.fileno()), folder], pass_fds=(child.fileno(),))
     child.close()
@@ -71,7 +75,7 @@ async def test(folder):
                     assert parent.fileno() >= 0 and not s.inset.fails, s.inset.tries
                     _, link = await loop.create_connection(lambda: tq.Pipe(s.inset), sock=parent)
                     s.inset.start(link)
-            assert worker.poll() is None and not s.inset.wrong, s.inset.tries
+            assert worker.poll() is None and keeper.poll() is None and not s.inset.wrong, s.inset.tries
             if second != last:
                 last = second
                 m = s.report()
@@ -155,7 +159,8 @@ async def test(folder):
             link.transport.close()
         await asyncio.sleep(.15)
         await server.wait_closed()
-        for p in cams + [worker]:
+        keeper.terminate()
+        for p in cams + [worker, keeper]:
             try:
                 p.wait(2)
             except subprocess.TimeoutExpired:
@@ -168,6 +173,8 @@ if __name__ == '__main__':
     os.environ.update(TQ_PC='1', TQ_VIRTUAL='memoria')
     if len(sys.argv) > 1:
         tq.PROGRAM = sys.argv[2]
+        if sys.argv[1] == 'salida':
+            sys.exit(tq.keeper())
         tq.Mixer(socket.socket(fileno=int(sys.argv[1]))).run()
     else:
         with tempfile.TemporaryDirectory() as path:

@@ -23,6 +23,10 @@ DeviceAllow=/dev/rga rw
 DeviceAllow=char-dma_heap rw
 DeviceAllow=char-drm rw
 MemoryMax=700M
+# Si se traba completo, se cierra y se abre otro. Mientras tanto sigue la cámara directa.
+WatchdogSec=20
+WatchdogSignal=SIGKILL
+NotifyAccess=main
 TasksMax=200
 TimeoutStopSec=2
 Nice=-5

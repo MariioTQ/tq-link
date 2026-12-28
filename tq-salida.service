@@ -1,0 +1,36 @@
+[Unit]
+Description=TQ Link: salida directa
+StartLimitIntervalSec=0
+
+[Service]
+# El relevo: BELABOX lee de aquí. Solo se instala con la salida directa. Sostiene la última imagen y silencio
+# mientras el mezclador se repara, y no toca el chip.
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link salida
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/bin/tq-link limpiar-virtual
+Restart=always
+RestartSec=1
+RestartPreventExitStatus=2
+WatchdogSec=15
+WatchdogSignal=SIGKILL
+NotifyAccess=main
+RuntimeDirectory=tq-programa
+RuntimeDirectoryMode=0700
+Environment=GST_REGISTRY=/var/cache/tq-salida/piezas
+CacheDirectory=tq-salida
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/dev/shm
+PrivateTmp=yes
+DevicePolicy=closed
+UMask=0077
+MemoryMax=300M
+TasksMax=100
+TimeoutStopSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

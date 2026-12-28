@@ -1030,7 +1030,7 @@ class Insets(unittest.TestCase):
         """La memoria del chip no se puede imitar aquí, pero sí que una manera cueste más que la otra."""
         class Picture:
             def __init__(self, gst=None, kind='NV12', w=1920, h=1080):
-                self.kind, self.w, self.h, self.size = kind, w, h, 16
+                self.kind, self.w, self.h, self.size, self.fd = kind, w, h, 16, None
 
             def at(self, base):
                 return self
@@ -1045,18 +1045,79 @@ class Insets(unittest.TestCase):
             with unittest.mock.patch.object(tq, 'Image', Picture):
                 for _ in range(2 * m.TRIES):
                     m.bring(kit, source, Picture(w=576, h=324))
-                self.assertEqual(kit['way']['best'], slow_straight)
+                best = 'copia' if slow_straight else 'derecho'
+                self.assertEqual(kit['way']['best'], best)
                 done.clear()
                 m.bring(kit, source, Picture(w=576, h=324))
                 self.assertEqual(done, [(1920, 1920), (1920, 576)] if slow_straight else [(1920, 576)])
                 m.bring(kit, source, Picture(w=768, h=432))     # otro tamaño se vuelve a medir
                 self.assertIsNone(kit['way']['best'])
                 m.bring(kit, source, Picture(w=576, h=324))
-                self.assertIs(kit['way']['best'], slow_straight)
+                self.assertEqual(kit['way']['best'], best)
                 for width in range(576, 800, 10):
                     m.bring(kit, source, Picture(w=width, h=324))
                 self.assertLessEqual(len(kit['ways']), 8)
                 self.assertTrue(all('room' not in v for v in kit['ways'].values()))
+
+    def test_the_chip_shrinks_only_while_its_picture_is_right(self):
+        """El achicador del chip es opcional: se compara contra el procesador, y a la primera duda se deja."""
+        class Picture:
+            def __init__(self, kind='NV12', w=1280, h=720):
+                self.kind, self.w, self.h, self.fd, self.raw = kind, w, h, 5, bytearray(80)
+
+        def bench(resize, far=0):
+            m, by = tq.Mixer(None), []
+            m.said, m.gst = [], types.SimpleNamespace(c=ctypes)
+            m.note = m.said.append
+            m.convert = lambda a, b, crop=False: by.append('procesador')
+            m.sheet = lambda kind, w, h: (Picture(kind, w, h), None)
+            m.rga = types.SimpleNamespace(fails=0, fits=lambda a, b, places: places[1] == (0, 0, b.w, b.h),
+                                          resize=lambda a, b, places: (by.append('chip'), resize(by)))
+            source, target, kit = Picture(), Picture(w=576, h=324), {}
+            copy = unittest.mock.patch.object(tq, 'Image', side_effect=RuntimeError('sin copia'))
+            with copy, unittest.mock.patch.object(tq, 'unlike', lambda *a: (far, True)):
+                for _ in range(40):
+                    before = len(by)
+                    m.bring(kit, source, target)
+                    self.assertIn(by[-1], ('procesador', 'chip'))       # siempre queda hecho por alguien
+                    self.assertGreater(len(by), before)
+            return m, kit, by
+        m, kit, by = bench(lambda by: None)
+        self.assertEqual((kit['way']['best'], by[-5:], by.count('chip') > 20), ('chip', ['chip'] * 5, True))
+        self.assertIn('con el chip', m.said[-1])
+        m, kit, by = bench(lambda by: None, far=40)                     # colores cambiados o renglones corridos
+        self.assertEqual((m.rga, by.count('chip'), by[-1]), (None, 1, 'procesador'))
+        self.assertIn('no coincide', ' '.join(m.said))
+
+        def tired(by):
+            if by.count('chip') > 20:
+                raise RuntimeError('código -3')
+        m, kit, by = bench(tired)                                       # deja de servir a medio directo
+        self.assertEqual((by.count('chip'), by[-1], kit['way']['best']), (21, 'procesador', 'derecho'))
+        self.assertNotIn('chip', kit['way']['took'])
+
+    def test_compares_pictures_by_zones(self):
+        def picture(light, blue=90, red=160, shift=0):
+            rows = [bytes((light + 40 * ((x + shift) // 32 % 2)) for x in range(128)) + bytes(16) for y in range(128)]
+            data = ctypes.create_string_buffer(b''.join(rows) + (bytes((blue, red)) * 64 + bytes(16)) * 64)
+            at = ctypes.addressof(data)
+            return types.SimpleNamespace(w=128, h=128, data=[at, at + 144 * 128], strides=[144, 144], room=data)
+        for other, near in ((picture(60), True), (picture(64), True), (picture(60, 160, 90), False), (picture(60, shift=32), False), (picture(110), False)):
+            far, varied = tq.unlike(ctypes, other, picture(60))
+            self.assertEqual((far <= 16, varied), (near, True), far)
+
+    def test_fills_the_inset_without_a_black_line(self):
+        shape = lambda w, h: types.SimpleNamespace(w=w, h=h)
+        self.assertEqual(tq.Mixer.fit(shape(1920, 1080), shape(610, 342), False)[1], (0, 0, 610, 342))
+        self.assertEqual(tq.Mixer.fit(shape(1440, 1080), shape(1920, 1080), False)[1], (240, 0, 1440, 1080))
+        self.assertEqual(tq.Mixer.fit(shape(1920, 1080), shape(324, 324), True)[0], (420, 0, 1080, 1080))
+
+    def test_does_not_open_a_camera_with_a_strange_size(self):
+        m, opened = self.bench()
+        with unittest.mock.patch.object(tq, 'picture', lambda c: (1921, 1080)):
+            m.open(m.eyes[0], 1, b'algo')
+        self.assertEqual((opened, m.eyes[0].line), ([], None))
+        self.assertIn('fuera de lo normal', m.said[-1])
 
     def test_failed_optional_copy_still_converts_this_frame(self):
         m, _ = self.bench()
@@ -1066,7 +1127,7 @@ class Insets(unittest.TestCase):
         with unittest.mock.patch.object(tq, 'Image', side_effect=RuntimeError('sin copia')) as copy:
             for _ in range(4):
                 m.bring(kit, source, target)
-            self.assertEqual((copy.call_count, m.convert.call_count, kit['way']['best']), (1, 4, False))
+            self.assertEqual((copy.call_count, m.convert.call_count, kit['way']['best']), (1, 4, 'derecho'))
 
     def test_what_the_mixer_notes_is_not_news(self):
         r, said = self.on(), []
@@ -1426,6 +1487,34 @@ class Insets(unittest.TestCase):
             self.assertEqual(again, {**tq.Inset.START, 'on': True, 'k': key, 'tam': 15, 'esq': None, 'x': 120})
             video.ask('x', {'recuadro': {'k': 'otra-llave'}})
             self.assertIsNone(tq.Video(folder).setup()['recuadro']['k'])
+
+    def test_un_mezclador_trabado_deja_de_avisar(self):
+        """Si se queda con el candado tomado, systemd deja de oírlo y lo cierra. Trabajando normal, avisa siempre."""
+        m, said, path = tq.Mixer(None), [], tempfile.mkdtemp() + '/aviso'
+
+        class Fin(Exception):
+            pass
+        naps = iter(range(3))
+
+        def nap(_):
+            if next(naps, None) is None:
+                raise Fin
+        with tq.socket.socket(tq.socket.AF_UNIX, tq.socket.SOCK_DGRAM) as s, \
+                unittest.mock.patch.dict(os.environ, NOTIFY_SOCKET=path, WATCHDOG_USEC='20000000', WATCHDOG_PID=str(os.getpid())):
+            s.bind(path)
+            s.settimeout(.2)
+            with unittest.mock.patch.object(tq.time, 'sleep', nap), self.assertRaises(Fin):
+                m.alive()
+            for _ in range(5):
+                said.append(s.recv(64))
+            self.assertEqual(said, [b'WATCHDOG_USEC=5000000'] + [b'WATCHDOG=1'] * 4)
+            with m.turn:
+                t = tq.threading.Thread(target=m.alive, daemon=True)
+                t.start()
+                self.assertEqual(s.recv(64), b'WATCHDOG_USEC=5000000')
+                with self.assertRaises(OSError):
+                    s.recv(64)
+            self.assertEqual(s.recv(64), b'WATCHDOG=1')
 
 
 class Telling(unittest.TestCase):
