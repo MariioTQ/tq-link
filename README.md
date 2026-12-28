@@ -79,7 +79,7 @@ En la app, **Tapar** pone la imagen en negro y quita la voz al momento, sin cort
 - La tapa ya viene comprimida, así que no usa el chip ni el procesador, y funciona con el recuadro prendido, apagado o descompuesto.
 - No es negro liso. Lleva un grano apenas visible, porque con negro liso la transmisión baja casi a cero y al destapar se perdían pedazos de imagen durante un par de segundos.
 - Si se reinicia TQ Link sigue tapado. Si apagas y prendes la Belabox, se olvida.
-- Al destapar, la imagen entra en el próximo cuadro completo de la cámara, normalmente en menos de un segundo o dos. Si no hay ninguna cámara, espera 20 segundos y da paso a tu pantalla de espera.
+- Al destapar, la imagen entra en el próximo cuadro completo de la cámara, normalmente en un segundo o dos. Si no hay ninguna cámara, espera 20 segundos y da paso a tu pantalla de espera.
 - El espectador ve lo que pasó unos segundos antes. Tapar no borra lo que ya salió, y tampoco apaga lo que pongas en OBS.
 - `sudo tq-link medir` comprueba que el decodificador de tu placa acepte la tapa.
 
