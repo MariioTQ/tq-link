@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.6'
+VERSION = '1.8.7'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1164,7 +1164,28 @@ class Cameras:
         self.places, self.here, self.tries, self.read_nets = places, {}, 0, nets
         self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
-        self.radios, self.woken, self.asked, self.met = [], set(), False, set()
+        self.radios, self.woken, self.asked, self.met = [], {}, False, set()
+        folder = os.environ.get('STATE_DIRECTORY')
+        self.boot = this_boot()
+        self.wakefile = folder and self.boot and os.path.join(folder, 'antenas.json')
+        if self.wakefile:
+            try:
+                with open(self.wakefile, encoding='utf-8') as f:
+                    saved = json.loads(f.read(4096))
+                if isinstance(saved, dict) and isinstance(saved.get(self.boot), dict):
+                    self.woken = {k: v for k, v in saved[self.boot].items() if type(v) is int and v > 0}
+            except (OSError, ValueError, RecursionError):
+                pass
+
+    def remember_power(self):
+        """Recordar solo lo que cambiamos en esta encendida, por si el servicio se reinicia."""
+        if self.wakefile:
+            try:
+                with open(self.wakefile + '.tmp', 'w', encoding='utf-8') as f:
+                    json.dump({self.boot: self.woken}, f)
+                os.replace(self.wakefile + '.tmp', self.wakefile)
+            except OSError:
+                log('No se pudo guardar qué antenas cambiaron el ahorro de energía')
 
     def meet(self, device):
         """La primera vez que se ve, qué antena es."""
@@ -1175,17 +1196,30 @@ class Cameras:
     def look(self, device):
         """Cómo está ese WiFi. Si pediste que no ahorre energía, se le quita: el sistema se lo vuelve a poner cada que se reconecta."""
         seen = self.air(device)
+        if device not in self.woken and not (self.asked and seen.get('ahorro')):
+            return seen
+        try:
+            index = socket.if_nametoindex(device)
+        except OSError:
+            return seen   # sin identificarla no se puede restaurar con seguridad
+        # Una USB nueva puede tener el mismo nombre que la que se quitó.
+        if device in self.woken and self.woken[device] != index:
+            del self.woken[device]
+            self.remember_power()
         if self.asked and seen.get('ahorro'):
             self.power(device, False)
             seen = self.air(device)
-            if not seen.get('ahorro') and device not in self.woken:
+            if seen.get('ahorro') is False and device not in self.woken:
+                self.woken[device] = index
+                self.remember_power()
                 log('El WiFi de tu Belabox ya no ahorra energía')
-        if self.asked and seen.get('ahorro') is False:
-            self.woken.add(device)          # también si este programa se reinició: al quitarlo tiene que quedar como estaba
         elif not self.asked and device in self.woken:
-            self.woken.discard(device)
-            self.power(device, True)
-            seen = self.air(device)
+            if seen.get('ahorro') is False:
+                self.power(device, True)
+                seen = self.air(device)
+            if seen.get('ahorro') is True:
+                del self.woken[device]
+                self.remember_power()
         return seen
 
     def signals(self, levels='/proc/net/wireless'):
@@ -1639,7 +1673,7 @@ class Camera:
         self.since = self.turn = ms()
         self.avc = self.aac = self.still = self.wrong = self.offset = self.lag = None
         self.width = self.height = self.late = self.slow = 0
-        self.last, self.least = float('-inf'), float('inf')
+        self.last, self.least = {}, float('inf')
         self.floor, self.worst, self.half = None, [0] * 10, (float('-inf'), 0, float('inf'))
         self.missed = [0] * 10
         self.received = self.keyframe = float('-inf')    # antes de esperar el búfer
@@ -1648,6 +1682,8 @@ class Camera:
         self.line.clear()
         self.queued = 0
         self.good = None             # desde cuándo llega bien, sin interrupciones
+        self.moving = None           # desde cuándo salen cuadros seguidos del búfer
+        self.played, self.noted = None, float('-inf')
         self.count = [0, 0]          # cuadros y bytes de este segundo
         self.fps = self.kbps = 0.0
         self.gop = None              # todo desde su último cuadro completo: con eso entra sin esperar al siguiente
@@ -1666,13 +1702,16 @@ class Camera:
             self.line.append((self.line[-1][0], 0, b'', None))
         self.arrivals = Pauses()
         self.offset = self.lag = self.good = self.floor = None
-        self.last, self.least = float('-inf'), float('inf')
+        self.last, self.least = {}, float('inf')
         self.since = self.turn = ms()
         self.late = self.slow = 0
 
-    def clock(self, ts, now):
+    def clock(self, ts, now, kind=9):
         """Hora de la cámara → hora de aquí. El cuadro que menos tardó en llegar dice cuál es la diferencia."""
-        if self.offset is None or ts < self.last - 1000:
+        # Audio y video comparten la hora, pero tras un atasco pueden volver por tandas.
+        # Solo un retroceso en la misma pista puede indicar que se reinició el reloj.
+        if self.offset is None or ts < self.last.get(kind, ts) - 1000:
+            self.last.clear()
             # El primer paquete puede tardar más de diez segundos. Un reloj nuevo
             # tampoco debe heredar las medidas de retraso de la sesión anterior.
             self.offset = self.floor = now - ts
@@ -1680,7 +1719,7 @@ class Camera:
             self.turn, self.least = now, float('inf')
             self.missed = [0] * 10
             self.worst, self.half = [0] * 10, (float('-inf'), 0, float('inf'))
-        self.last = max(ts, self.last) if ts >= self.last - 1000 else ts
+        self.last[kind] = max(ts, self.last.get(kind, ts))
         late = now - ts - self.offset
         if late < 0:
             self.offset += late
@@ -1698,6 +1737,23 @@ class Camera:
         self.worst[-1] = max(self.worst[-1], now - ts - self.floor)
         self.missed[-1] = max(self.missed[-1], now - ts - self.floor - self.wait - self.extra)
         return ts + self.offset
+
+    def enqueue(self, at, kind, body, own):
+        """Intercalar por hora sin reordenar cuadros de una pista ni cruzar una reconexión."""
+        line = self.line
+        pos = len(line)
+        if line and at < line[-1][0]:
+            for due, track, _, stamp in reversed(line):
+                if due <= at or track in (0, kind) or stamp and stamp[1] is not self.base:
+                    break
+                pos -= 1
+        item = at, kind, body, own
+        if pos == len(line):
+            line.append(item)
+        else:
+            line.insert(pos, item)
+        self.queued += len(body)
+        return pos == 0
 
     def always(self, late, now):
         """Lo menos que se ha atrasado en el último medio segundo o más. Un tropiezo da cero; si ni el mejor cuadro llega a tiempo, así viene."""
@@ -1960,14 +2016,14 @@ class Stops:
             text = '%s de llegar video de %s' % ('Dejó a la vez' if len(names) > 1 else 'Dejó',
                                                  ' y '.join('%s %.1f s' % (n, much / 1000) for n, much in sorted(names.items())))
             if len(names) == 1 and others > 1:
-                text += ', las demás siguieron'
+                text += ', ahora llega video de al menos otra cámara'
             if len(groups) > 1:
                 text += ' (y otra%s)' % (' vez' if len(groups) == 2 else 's %d veces' % (len(groups) - 1))
             found = self.searches.during(begin, end)
             if found:
                 text += '. En ese momento buscaba otras redes: ' + ' y '.join('%s (%.1f s)' % (d, much / 1000) for d, much in found)
             elif self.searches.ready:
-                text += '. La Belabox no estaba buscando redes'
+                text += '. La Belabox no registró búsquedas en ese lapso'
             return text
 
 
@@ -3915,6 +3971,8 @@ class Inset:
             best = s.want(now)
             if best and best is not s.air and self.ready(best):
                 log('Al aire: %s' % best.key.split('-', 1)[-1])
+                if self.virtual and s.air and now - max(s.air.video, s.air.hold) >= s.EARLY:
+                    s.air.good = None     # no volver a la elegida hasta que vuelva a ir pareja
                 s.air = best
                 self.pending_since = None
                 partner = self.partner(now) if self.conf['on'] else None
@@ -4263,12 +4321,14 @@ class Studio:
     # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=256M.
     QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
+    EARLY, FRESH = 600, 200        # adelantar el respaldo solo con otra imagen en movimiento
     # Búfer automático: hasta cuánto crece, cuánto deja de sobra, y cuánto devuelve después de cuánto rato tranquilo.
     EXTRA, MARGIN, LESS, CALM = 2000, 150, 250, 180000
     JITTER = 15   # menos de medio cuadro a 30 fps no justifica añadir 150 ms de búfer
 
     def __init__(self, out=('127.0.0.1', 1935)):
         self.target, self.links, self.cameras = out, [], {}
+        self.past = {}    # solo el contador y el motivo de las cámaras registradas que ya se retiraron
         self.token, self.kinds, self.off, self.waits, self.autos = None, {}, set(), {}, set()
         self.alarm = lambda at: None      # pide que se llame a flow() a esa hora
         self.registered = False
@@ -4317,17 +4377,24 @@ class Studio:
             self.links.remove(link)
         self.silent(link)
 
-    def silent(self, link):
+    def silent(self, link, ordered=False):
         """Dejó de mandar."""
         camera, link.camera = link.camera, None
         if camera and camera.link is link:
             camera.link = None
             camera.breaks += 1
             camera.reason = getattr(link, 'reason', 'desconexion')
-            log('%s dejó de mandar video (%s)' % (camera.key.split('-', 1)[-1], camera.reason))
+            log('%s dejó de mandar video (%s)' % (camera.key.split('-', 1)[-1], 'apagada por orden' if ordered else camera.reason))
+
+    def retire(self, camera):
+        del self.cameras[camera.key]
+        if camera.key in self.kinds and camera.breaks:
+            self.past[camera.key] = camera.breaks, camera.reason
 
     def publish(self, link, key):
         camera = self.cameras.get(key) or self.cameras.setdefault(key, Camera(key, self.kind(key)))
+        if key in self.past:
+            camera.breaks, camera.reason = self.past.pop(key)
         if camera.link is link:
             return
         if link.camera:
@@ -4370,7 +4437,7 @@ class Studio:
             raise ValueError('audio o encabezado demasiado grande')
         now = ms()
         camera.count[1] += len(body)
-        # Los encabezados no traen buena hora: van detrás de lo último que llegó.
+        # Los encabezados no traen buena hora. Van detrás de lo último de su pista.
         timed = len(body) > 5 and body[0] & 0x8F == 7 and body[1] == 1 if kind == 9 else len(body) > 2 and body[0] >> 4 == 10 and body[1] != 0
         if timed:
             if kind == 9:
@@ -4380,12 +4447,12 @@ class Studio:
                 camera.arrivals.advance(now)
                 if body[0] >> 4 == 1:
                     camera.keyframe = now
-            at = camera.clock(ts, now) + camera.wait + camera.extra
+            at = camera.clock(ts, now, kind) + camera.wait + camera.extra
             if camera.auto and now - at > self.JITTER:
                 at += self.grow(camera, now - at, now)
         else:
-            at = camera.line[-1][0] if camera.line else now
-        own = (ts, camera.base) if timed else None
+            at = next((due for due, track, _, _ in reversed(camera.line) if track in (0, kind)), now)
+        own = (ts, camera.base, now) if timed else None
         if not camera.line and at - now < 1:
             return self.play(camera, kind, at, body, own)
         if (len(camera.line) >= self.FRAME_LIMIT or camera.queued + len(body) > self.QUEUE_LIMIT
@@ -4397,15 +4464,14 @@ class Studio:
                 self.silent(link)
                 link.transport.abort()
             return
-        camera.queued += len(body)
-        camera.line.append((at, kind, body, own))
-        if len(camera.line) == 1:
+        if camera.enqueue(at, kind, body, own):
             self.alarm(at)
 
     def play(self, camera, kind, at, body, own=None):
         if kind == 0:   # aquí termina la parte guardada de la conexión anterior
             self.inset.discontinuity(camera)
             camera.playback = Pauses()
+            camera.played, camera.moving = None, None
             camera.avc = camera.aac = camera.still = camera.wrong = camera.gop = None
             camera.video = camera.sound = float('-inf')
             if self.air is camera:
@@ -4413,7 +4479,10 @@ class Studio:
             return
         if own:
             camera.taken = own[0] + own[1][0]
-        (self.sound if kind == 8 else self.video)(camera, at, body)
+        if kind == 8:
+            self.sound(camera, at, body)
+        else:
+            self.video(camera, at, body, own)
 
     def flow(self):
         """Saca de cada fila lo que ya le toca. Regresa a qué hora sale lo siguiente."""
@@ -4501,7 +4570,7 @@ class Studio:
         if camera.line:
             self.alarm(camera.line[0][0])
 
-    def video(self, camera, at, body):
+    def video(self, camera, at, body, own=None):
         now = ms()
         if body[0] & 0x80 or body[0] & 15 != 7:
             camera.wrong = 'h265' if body[0] & 15 == 12 or body[1:5] == b'hvc1' else 'formato'
@@ -4525,8 +4594,19 @@ class Studio:
         key = body[0] >> 4 == 1
         # La vigilancia solo corre una vez por segundo. Un corte de 1,6 s
         # puede activar el respaldo y terminar entre dos de esas revisiones.
-        if now - max(camera.video, camera.hold) >= self.FREEZE:
+        if now - max(camera.video, camera.hold) >= (self.EARLY if self.inset.virtual else self.FREEZE):
             camera.good = None
+        if now - camera.video >= self.FRESH or camera.moving is None:
+            camera.moving = now
+        # Los máximos de entrada y salida de diez segundos pueden ser de dos
+        # episodios distintos. Aquí se miden los mismos dos cuadros en ambos lados.
+        prev = camera.played
+        if (own and prev and prev[1] is own[1] and camera.hold <= camera.video
+                and now - camera.video >= 500 and now - camera.noted >= 5000):
+            camera.noted = now
+            log('%s pausa tras el búfer de %.0f ms. Entre esos cuadros pasaron %d ms en el reloj RTMP y %.0f ms al recibirlos'
+                % (camera.key.split('-', 1)[-1], now - camera.video, own[0] - prev[0], own[2] - prev[2]))
+        camera.played = own
         camera.playback.advance(now)
         camera.video = now
         camera.count[0] += 1
@@ -4730,6 +4810,20 @@ class Studio:
         """La que debe verse: la que elegiste, o la de respaldo mientras vuelve."""
         ready = self.usable(now)
         mine = self.cameras.get(self.chosen)
+        # En la salida directa el mezclador confirma cada cambio. No esperar a
+        # que se declare fija si otra ya tiene video, aunque el WiFi se haya
+        # detenido en ambas. Cuenta el movimiento DESPUÉS de la espera elegida.
+        if (self.inset.virtual and self.inset.live and self.air and self.spare and not self.picked and not self.hidden
+                and now - max(self.air.video, self.air.hold) >= self.EARLY):
+            fresh = [c for c in ready if c.gop and not c.old and now - c.video < self.FRESH
+                     and c.moving is not None and c.video - c.moving >= self.FRESH]
+            if fresh:
+                return mine if mine in fresh else self.following(fresh, self.chosen)
+            if self.air in ready:
+                return self.air
+            # Al agotarse el plazo habitual también se admite una cámara de
+            # pocos fps o que esté esperando el próximo cuadro completo.
+            ready = [c for c in ready if now - c.video < self.EARLY and not c.old]
         if mine in ready:
             # Después de un corte se espera a que venga pareja, para no andar brincando entre las dos.
             if self.air in (None, mine) or self.air not in ready or self.picked or (mine.good and now - mine.good > self.BACK):
@@ -4863,7 +4957,7 @@ class Studio:
                 # por separado la única imagen necesaria durante un corte.
                 c.still = c.avc = c.aac = c.gop = None
                 if now - max(c.video, c.since) >= 60000:
-                    del self.cameras[c.key]
+                    self.retire(c)
                     continue
             c.second(now, passed)
             self.relax(c, now)
@@ -4885,15 +4979,18 @@ class Studio:
 
     def notes(self, now):
         """Cada vez que falla el WiFi, lo que haga falta para saber por qué."""
-        text = self.stops.look(now, sum(1 for c in self.cameras.values() if c.link))
+        text = self.stops.look(now, sum(1 for c in self.cameras.values() if c.link and now - c.received < self.stops.LEAST))
         for line in ([text] if text else []) + self.searches.news(now):
             log(line)
 
     def order(self, m):
         if 'token' in m:
+            if self.token != m['token']:
+                self.past.clear()
             self.token = m['token']
         if 'tipos' in m:
             self.kinds = m['tipos']
+            self.past = {k: v for k, v in self.past.items() if k in self.kinds}
             self.registered = m.get('registrada', True)
         if 'apagadas' in m:
             self.off = set(m['apagadas'])
@@ -4905,10 +5002,10 @@ class Studio:
                 # último cuadro que se pudiera volver a emitir en una pausa.
                 if c.link:
                     link = c.link
-                    self.silent(link)
+                    self.silent(link, ordered=True)
                     link.transport.abort()
                 c.start()
-                del self.cameras[key]
+                self.retire(c)
                 if self.talker is c:
                     self.talker = None
                 if self.air is c:
@@ -4976,6 +5073,12 @@ class Studio:
         now = ms()
         talker = self.talks(now)
         shown, how = self.showing(now)
+        recent = [c for c in self.cameras.values() if c.link or now - max(c.video, c.since) < 60000]
+        # El conteo sobrevive al apagado sin guardar imágenes ni quitar sitio a las que están mandando.
+        if len(recent) > 12:
+            recent.sort(key=lambda c: not c.there())
+        past = [{'k': k, 't': self.kinds[k], 'con': False, 'ok': False, 'oye': False, 'cortes': n, 'corte': reason}
+                for k, (n, reason) in reversed(self.past.items())]
         return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
@@ -4986,7 +5089,8 @@ class Studio:
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
                               'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,
                               'pausaBuferMs': c.playback.peak(now) if c.there() else None,
-                              'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong} for c in self.cameras.values() if c.link or now - max(c.video, c.since) < 60000][:12]}
+                              'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong} for c in recent][:12]
+                             + past[:max(0, 12 - len(recent))]}
 
 
 async def studio(port=Studio.PORT):

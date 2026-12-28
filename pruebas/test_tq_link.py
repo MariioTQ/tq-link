@@ -398,6 +398,7 @@ class Cams(unittest.TestCase):
         self.assertIsInstance(tq.places(), dict)
         self.assertEqual(tq.places('/no/existe'), {})
 
+    @unittest.mock.patch.object(tq.socket, 'if_nametoindex', lambda dev: {'wlan0': 2, 'wlan1': 3, 'terco': 4}[dev])
     def test_the_wifi_stays_awake_only_if_asked(self):
         saves, orders, want, diary = {'wlan0': True, 'wlan1': True}, [], [False], []
 
@@ -425,13 +426,14 @@ class Cams(unittest.TestCase):
         self.assertEqual(orders[-1], ('wlan0', True))
         seen(80)
         self.assertEqual(len(orders), 3)
-        # El programa se reinició con la opción puesta: al quitarla también queda como estaba
+        # Si ya venía sin ahorro, prender y apagar la opción no debe activarlo.
         saves['wlan0'], want[0] = False, True
         cams = tq.Cameras(self.cards, lambda: self.xml, lambda dev: 5, lambda dev: {'ahorro': saves[dev]}, power, lambda: want[0])
         seen(0)
         self.assertEqual(len(orders), 3)
         want[0] = False
-        self.assertEqual(seen(1), {True: True, False: True})
+        self.assertEqual(seen(1), {True: True, False: False})
+        self.assertEqual(len(orders), 3)
         # Una antena que no se deja: se dice la verdad y no se apunta como hecho
         saves['terco'], want[0] = True, True
         with tempfile.NamedTemporaryFile('w') as f:
@@ -448,6 +450,31 @@ class Cams(unittest.TestCase):
         self.assertEqual(sent, [(0x8B2C, 32, b'wlan0', 1), (0x8B2C, 32, b'wlan0', 0)])
         tq.fcntl.ioctl = real
         tq.power('no-existe', False)
+
+    def test_restore_only_the_wifi_that_was_changed_even_after_a_restart(self):
+        for change in ('same', 'new usb', 'reboot'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                saves = {'wlan0': True, 'wlan1': False}
+                indices = {'wlan0': 2, 'wlan1': 3}
+                want, boot = [True], ['boot1']
+                def receiver():
+                    return tq.Cameras(places=lambda: {'wlan0': '10.0.0.2', 'wlan1': '10.0.0.3'},
+                                      nets=lambda: {d: ('prueba', False) for d in saves}, band=lambda dev: 5,
+                                      air=lambda dev: {'ahorro': saves[dev]}, power=saves.__setitem__, awake=lambda: want[0])
+                with unittest.mock.patch.dict(os.environ, STATE_DIRECTORY=folder), \
+                     unittest.mock.patch.object(tq, 'this_boot', lambda: boot[0]), \
+                     unittest.mock.patch.object(tq.socket, 'if_nametoindex', indices.__getitem__):
+                    receiver().read(0, False)
+                    self.assertEqual(saves, {'wlan0': False, 'wlan1': False})
+                    if change == 'new usb':
+                        indices['wlan0'] = 4
+                    if change == 'reboot':
+                        boot[0] = 'boot2'
+                    cams = receiver()
+                    cams.read(1, False)
+                    want[0] = False
+                    cams.read(2, False)
+                    self.assertEqual(saves, {'wlan0': change == 'same', 'wlan1': False})
 
     def test_asks_the_kernel_before_networkmanager(self):
         here = {'wlan0': '192.168.43.7', 'wlan1': '192.168.43.9', 'wlan2': '10.42.0.1', 'wlan3': '10.0.0.5'}
@@ -575,15 +602,15 @@ class Cams(unittest.TestCase):
         self.assertIsNone(s.look(5000, 2))
         s.add('d1', 10000, 13400), s.add('d2', 10100, 13000)
         self.assertIsNone(s.look(14000, 2))             # espera por si sigue
-        self.assertEqual(s.look(16000, 2), 'Dejó a la vez de llegar video de d1 3.4 s y d2 2.9 s. La Belabox no estaba buscando redes')
+        self.assertEqual(s.look(16000, 2), 'Dejó a la vez de llegar video de d1 3.4 s y d2 2.9 s. La Belabox no registró búsquedas en ese lapso')
         self.assertIsNone(s.look(17000, 2))
         s.add('d1', 20000, 22000), s.add('d1', 24000, 25100)
         self.assertIsNone(s.look(29000, 2))             # tampoco llena la bitácora
         searches.done.append(('wlan0', 19900, 22100, False))
-        self.assertEqual(s.look(32000, 2), 'Dejó de llegar video de d1 2.0 s, las demás siguieron (y otra vez). '
+        self.assertEqual(s.look(32000, 2), 'Dejó de llegar video de d1 2.0 s, ahora llega video de al menos otra cámara (y otra vez). '
                                            'En ese momento buscaba otras redes: wlan0 (2.2 s)')
         s.add('d1', 60000, 62000)
-        self.assertEqual(s.look(70000, 1), 'Dejó de llegar video de d1 2.0 s. La Belabox no estaba buscando redes')
+        self.assertEqual(s.look(70000, 1), 'Dejó de llegar video de d1 2.0 s. La Belabox no registró búsquedas en ese lapso')
 
     def test_wifi_measurements_without_a_destination(self):
         def denied(*args):

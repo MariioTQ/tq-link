@@ -105,7 +105,7 @@ class FakeMixer:
             return
         if not self.awake:
             self.awake, self.began, self.told = True, now, now
-            inset.hear(b'J', 0, b'{"listo": true}')
+            inset.hear(b'J', 0, json.dumps({'listo': True, 'virtual': inset.virtual}).encode())
         ready = [g for g, t in self.gens.values() if t <= now]
         if ready != self.ready:
             self.ready = ready
@@ -123,8 +123,11 @@ class FakeMixer:
             if (big, small) != self.said and not self.mute:
                 self.said = big, small
                 inset.hear(b'J', 0, json.dumps({'grande': big, 'pintado': small}).encode())
-            inset.hear(b'V' if key else b'v', self.began + self.n * 1000 / self.fps, struct.pack('!IB', self.n, 100 + self.laid['main'] * 10 + self.laid['inset'] + 1)
-                       + struct.pack('!dd', main, over))
+            if inset.virtual:
+                inset.hear(b'P', now, struct.pack('!II', big, small))
+            else:
+                inset.hear(b'V' if key else b'v', self.began + self.n * 1000 / self.fps, struct.pack('!IB', self.n, 100 + self.laid['main'] * 10 + self.laid['inset'] + 1)
+                           + struct.pack('!dd', main, over))
             self.n += 1
         if self.on and now - self.told >= 1000:
             m = {'listos': [g for g, t in self.gens.values() if t <= now], 'atraso': self.late, 'fps': self.n - self.sent}
@@ -601,6 +604,76 @@ class Buffer(unittest.TestCase):
             _, _, heard, a = next(x for x in reversed(rig.out) if x[1] == 8 and len(x[3]) == 14)
             self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:6])[0] * 64 / 3)), 5)
             self.assertLess(abs(self.delay(rig) - wait), 40)
+
+    def test_rtmp_burst_grouped_by_track(self):
+        # La Pocket y la Action pueden entregar primero una pista completa.
+        # Todo llegó dentro de la espera: ninguna pista debe detener a la otra.
+        for first in (8, 9):
+            for seconds in (.7, 3.2, 3.9):
+                with self.subTest(first=first, seconds=seconds):
+                    r = Rig(aire=A, buferes={A: 4000})
+                    a = r.cam(A)
+                    r.run(8)
+                    camera = r.s.cameras[A]
+                    base = camera.base
+                    start = len(r.out)
+                    a.held = True
+                    r.run(seconds)
+                    a.wait.sort(key=lambda x: x[0] != first)
+                    a.held = False
+                    r.run(8)
+                    self.assertIs(camera.base, base)
+                    self.check(r, start, gap=50)
+                    self.assertLess(abs(self.delay(r) - 4000), 40)
+                    self.assertEqual(r.s.report()['entradas'][0]['pausaBuferMs'], 0)
+                    for track, offset in ((8, 2), (9, 5)):
+                        numbers = [struct.unpack_from('!I', b, offset)[0] for _, k, _, b in r.out[start:] if k == track and b[1] == 1]
+                        self.assertEqual(numbers, list(range(numbers[0], numbers[-1] + 1)))
+
+    def test_same_frames_on_both_sides_of_a_pause(self):
+        for case in ('held', 'missing', 'new buffer', 'reconnect'):
+            r = Rig(aire=A, buferes={A: 1000})
+            a = r.cam(A)
+            r.run(6)
+            notes = []
+            tq.log = lambda text, *args: notes.append(text)
+            if case == 'new buffer':
+                r.s.order({'buferes': {A: 3000}})
+            else:
+                a.on = case == 'held'
+                a.held = case == 'held'
+                r.run(2)
+                if case == 'missing':
+                    a.n += 60
+                    a.a += 94
+                if case == 'reconnect':
+                    a = r.cam(A)
+                a.held, a.on = False, True
+            r.run(5)
+            pauses = [s for s in notes if 'pausa tras el búfer' in s]
+            if case in ('new buffer', 'reconnect'):
+                self.assertEqual(pauses, [])
+            else:
+                self.assertEqual(len(pauses), 1)
+                elapsed = '33 ms en el reloj RTMP y 2030' if case == 'held' else '2033 ms en el reloj RTMP y 2040'
+                self.assertIn('pasaron ' + elapsed + ' ms al recibirlos', pauses[0])
+
+    def test_earlier_track_reschedules_alarm_but_stays_in_its_session(self):
+        r = Rig(buferes={A: 4000})
+        a = r.cam(A)
+        alarms = []
+        r.s.alarm = alarms.append
+        r.put(a, 9, 0, b'\x17\1\0\0\0key')
+        r.now += 3000
+        r.put(a, 8, 3000, b'\xaf\1abc')
+        r.now += 1010
+        r.s.flow()
+        r.put(a, 9, 1000, b'\x27\1\0\0\0video')
+        self.assertEqual(alarms[-1], a.t0 + 5000)
+        camera = r.s.cameras[A]
+        r.cam(A)
+        self.assertEqual([kind for _, kind, _, _ in camera.line], [9, 8, 0, 9, 8])
+        self.assertEqual(camera.queued, sum(len(b) for _, _, b, _ in camera.line))
 
     def test_changed_while_on_air(self):
         rig = Rig(aire=A, buferes={A: 500, B: 0})
@@ -2199,6 +2272,88 @@ class Auto(unittest.TestCase):
 
 
 class Stability(unittest.TestCase):
+    def test_backup_uses_buffered_motion_before_the_freeze(self):
+        for pip in (False, True):
+            r = Rig(aire=A, buferes={A: 2000, B: 4000}, recuadro={'on': pip, 'k': B})
+            r.s.inset.virtual = 'memoria'
+            a, b = r.cam(A), r.cam(B)
+            r.run(9)
+            self.assertEqual(r.air(), A)
+            # Las dos callan a la vez. El recuadro aún tiene casi dos segundos
+            # de imágenes cuando la principal agota su reserva.
+            a.held = b.held = True
+            r.run(2.5)
+            self.assertEqual(r.air(), A)
+            r.run(.5)
+            self.assertEqual(r.air(), B)
+            r.run(.25)
+            a.held = b.held = False
+            r.run(4.5)
+            self.assertEqual(r.air(), B)
+            r.run(2)
+            self.assertEqual((r.air(), r.closed, len(r.mixers)), (A, 0, 1))
+
+    def test_early_backup_respects_manual_settings_and_checks_the_other_camera(self):
+        for case in ('both', 'disabled', 'longer', 'short', 'one frame'):
+            r = Rig(aire=A, respaldo=case != 'disabled')
+            r.s.inset.virtual = 'memoria'
+            a, b = r.cam(A), r.cam(B)
+            r.run(6)
+            if case == 'longer':
+                r.s.order({'buferes': {A: 2000}})
+            else:
+                a.held = True
+                b.held = case in ('both', 'one frame')
+            r.run(.45)
+            if case == 'short':
+                a.held = False
+            if case == 'one frame':
+                b.held = False
+                r.run(.05)
+                b.held = True
+            for _ in range(9):
+                r.run(.1)
+                self.assertEqual(r.air(), A, case)
+
+    def test_slow_backup_still_works_after_the_normal_deadline(self):
+        r = Rig(aire=A)
+        r.s.inset.virtual = 'memoria'
+        a, b = r.cam(A), r.cam(B, audio=False)
+        r.run(5)
+        a.held, b.on = True, False
+        for i in range(10):     # cuatro cuadros por segundo
+            body = b'\x17\1\0\0\0' + struct.pack('!IBd', b.n + i, b.id, r.now)
+            r.put(b, 9, 5000 + 250 * i, body)
+            r.run(.25)
+            if i < 5:
+                self.assertEqual(r.air(), A)
+        self.assertEqual(r.air(), B)
+
+    def test_counters_survive_switching_off_and_reconnecting(self):
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'})
+        a = r.cam(A)
+        r.cam(B)
+        r.run(3)
+        def entry():
+            return next(e for e in r.s.report()['entradas'] if e['k'] == A)
+        self.assertEqual(entry()['cortes'], 0)
+        r.s.order({'apagadas': [A]})
+        r.s.leave(a.link)
+        self.assertNotIn(A, r.s.cameras)
+        self.assertEqual((entry()['cortes'], entry()['ok'], entry()['con']), (1, False, False))
+        r.s.order({'apagadas': []})
+        a = r.cam(A)
+        r.run(1)
+        self.assertEqual((entry()['cortes'], entry()['ok']), (1, True))
+        a.on = False
+        r.s.leave(a.link)
+        r.run(62)
+        self.assertNotIn(A, r.s.cameras)
+        self.assertEqual(entry()['cortes'], 2)
+        r.s.order({'tipos': {B: 'dji'}})
+        self.assertNotIn(A, r.s.past)
+        self.assertEqual([e['k'] for e in r.s.report()['entradas']], [B])
+
     def test_third_camera_does_not_consume_manual_choice(self):
         r = Rig(aire=A)
         r.cam(A)

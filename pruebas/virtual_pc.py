@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -60,7 +61,7 @@ async def test(folder):
         camera(A, 'red')
         camera(B, 'blue')
         camera(DRON, 'yellow', '1280x720')
-        while ready is None or time.monotonic() - ready < 23:
+        while ready is None or time.monotonic() - ready < 26:
             elapsed = time.monotonic() - start
             if ready is None and s.inset.live:
                 ready = time.monotonic()
@@ -103,12 +104,19 @@ async def test(folder):
                 if second == 15:
                     cams[1].terminate()
                 if second == 18:
+                    # La conexión sigue abierta, pero su RTMP deja de avanzar.
+                    cams[2].send_signal(signal.SIGSTOP)
+                if second == 20:
+                    assert m['aire'] == A and s.cameras[DRON].link and not s.cameras[DRON].breaks
+                    cams[2].send_signal(signal.SIGCONT)
+                if second == 21:
+                    assert m['aire'] == A     # la ráfaga de vuelta aún no basta para regresar
                     s.order({'tapado': True})
-                if second == 19:
+                if second == 22:
                     cams[0].terminate()
                     cams[2].terminate()         # tapado y sin ninguna cámara
-                if second in (19, 22):
-                    assert m['tapado'] and m['negro'] and m['salida'] == ('va' if second == 19 else 'fija'), m
+                if second in (22, 25):
+                    assert m['tapado'] and m['negro'] and m['salida'] == ('va' if second == 22 else 'fija'), m
             if readers:
                 video, audio = readers
                 shot = video.pull(0)
@@ -138,24 +146,25 @@ async def test(folder):
                     del packet
             await asyncio.sleep(.003)
         # Tolerar redondeo de color. La salida tiene que coincidir de verdad, incluso al volver a abrirla.
-        for t, big, small in [(4, 81, 41), (7, 41, 81), (9, 41, 41), (12, 41, 41), (14, 210, 41), (17, 210, 210)]:
+        for t, big, small in [(4, 81, 41), (7, 41, 81), (9, 41, 41), (12, 41, 41), (14, 210, 41), (17, 210, 210), (20, 81, 81)]:
             assert counts.get(t, 0) >= 20, counts
             assert any(x == t and abs(y-big) < 4 and abs(z-small) < 4 for x, y, z in seen), (t, sorted(seen))
             assert t in audible, audible
-        for t in (19, 20, 21, 22):
+        for t in (22, 23, 24, 25):
             assert counts.get(t, 0) >= 20 and max(y for x, *both in seen if x == t for y in both) <= 28, (counts, sorted(seen))
             assert t not in audible, audible
         probe = subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', '-'], input=packets)
         streams = {s['codec_name']: s for s in json.loads(probe)['streams']}
         assert (streams['hevc']['width'], streams['hevc']['height']) == (1920, 1080)
         assert (streams['aac']['sample_rate'], streams['aac']['channels']) == ('48000', 2)
-        print('OK. HEVC y AAC, intercambio, PiP apagado, reapertura, dron, pérdida de la secundaria y tapado sin cámaras.', counts)
+        print('OK. HEVC y AAC, intercambio, PiP apagado, reapertura, dron, pérdida de la secundaria, respaldo y tapado sin cámaras.', counts)
     finally:
         if mux:
             mux.close()
         for r in readers:
             r.close()
         for p in cams:
+            p.send_signal(signal.SIGCONT)
             p.terminate()
         for _ in range(100):
             if all(p.poll() is not None for p in cams):
