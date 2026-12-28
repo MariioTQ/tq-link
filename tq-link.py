@@ -14,6 +14,7 @@ import concurrent.futures
 import contextlib
 import faulthandler
 import fcntl
+import functools
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ import math
 import mmap
 import os
 import queue
+import random
 import re
 import secrets
 import socket
@@ -35,7 +37,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.7.1'
+VERSION = '1.8.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -70,6 +72,15 @@ def log(text, note=None):
 log.heard = None
 
 
+def this_boot():
+    """Cambia cada vez que se prende la Belabox."""
+    try:
+        with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
+            return f.read(8)
+    except (OSError, ValueError):
+        return ''
+
+
 class Diary:
     """Lo último que pasó en la Box, aunque ningún teléfono estuviera viendo y aunque se haya reiniciado.
     Es lo que se comparte cuando algo falla: sin nombres de teléfonos, direcciones ni llaves."""
@@ -85,11 +96,7 @@ class Diary:
     def __init__(self, folder):
         self.file, self.rows, self.saved, self.lock = os.path.join(folder, 'bitacora.json'), collections.deque(maxlen=self.MOST), 0, threading.Lock()
         self.writer = None
-        try:
-            with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
-                self.boot = f.read(8)
-        except (OSError, ValueError):
-            self.boot = ''
+        self.boot = this_boot()
         try:
             with open(self.file, encoding='utf-8') as f:
                 rows = json.loads(f.read(512 * 1024))
@@ -1337,6 +1344,81 @@ class Pauses:
         return round(max(max((n for _, n in self.recent), default=0), age if age >= 500 else 0))
 
 
+class Cover:
+    """Con lo que se tapa el directo: imagen oscura ya comprimida, que sale en lugar de las cámaras. BELABOX la recibe como si fuera
+    otra cámara, así que no hay corte. No es negro liso: con él casi no hay nada que mandar, la conexión se acostumbra a eso y al
+    destapar se pierden pedazos de imagen por un par de segundos. Lleva un grano apenas visible que cambia en cada cuadro."""
+    key, MANY, QP, STEP = 'tapa', 6, 40, 4      # con esa compresión, cada paso de gris mide 4 de 255
+
+    def __init__(self, height):
+        self.width, self.height = (1280, 720) if height == 720 else (1920, 1080)
+        self.avc, self.frames = self.made(self.width, self.height)
+        self.still, self.turn = self.frames[0], 0
+
+    def next(self):
+        self.turn = (self.turn + 1) % self.MANY
+        return self.frames[self.turn]
+
+    @classmethod
+    @functools.lru_cache(None)
+    def made(cls, width, height):
+        """El encabezado y los cuadros, escritos bit por bit según la norma H.264. Se hacen una vez."""
+        def ue(n):
+            return format(n + 1, 'b').zfill(2 * (n + 1).bit_length() - 1)
+
+        def nal(kind, bits):
+            bits += '1'
+            bits += '0' * (-len(bits) % 8)
+            return bytes((kind,)) + re.sub(b'\0\0(?=[\0-\3])', b'\0\0\3', int(bits, 2).to_bytes(len(bits) // 8, 'big'))
+        wide, tall = width // 16, (height + 15) // 16
+        crop = ue(0) * 3 + ue((tall * 16 - height) // 2)
+        # Medidas, recorte, color BT.709 y que nunca se reordenan cuadros.
+        sps = nal(0x67, format(0x4D0028, '024b') + ue(0) + ue(0) + ue(2) + ue(1) + '0' + ue(wide - 1) + ue(tall - 1) + '11'
+                  + ('1' + crop if height % 16 else '0') + '1' + '00' + '1' + '101' + '0' + '1' + '00000001' * 3 + '0' + '0' + '000'
+                  + '1' + '1' + ue(0) * 2 + ue(10) * 2 + ue(0) + ue(1))
+        pps = nal(0x68, ue(0) * 2 + '00' + ue(0) * 3 + '000' + '1' + '1' + '1' + '100')
+        avc = (b'\x17\0\0\0\0\1' + sps[1:4] + b'\xff\xe1' + struct.pack('!H', len(sps)) + sps + b'\1' + struct.pack('!H', len(pps)) + pps)
+        # Cada bloque de 16x16 sale del promedio de sus vecinos y sube o baja un paso, o se queda igual.
+        block = '0010011'
+        change = {0: block + '1', 1: block + '0101', -1: block + '0111'}
+        first = block + '000101' + '0' * 15 + '1' + format(2 * 27 - 33, '012b') + '1'       # de gris a oscuro: 27 pasos
+        frames = []
+        for n in range(cls.MANY):
+            bits = [ue(0) + ue(7) + ue(0) + '0000' + ue(n % 2) + '00' + ue(2 * (cls.QP - 26) - 1) + ue(1)]
+            for (row, x), step in cls.walk(wide, tall, n):
+                bits.append(first if step is None else change[step])
+            body = nal(0x65, ''.join(bits))
+            frames.append(b'\x17\1\0\0\0' + struct.pack('!I', len(body)) + body)
+        return avc, tuple(frames)
+
+    @classmethod
+    def walk(cls, wide, tall, n, levels=None):
+        """Bloque por bloque, cuánto cambia. Al azar, pero siempre igual, y sin salirse de lo oscuro. En [levels] deja los grises."""
+        dice, above = random.Random(n), None
+        for y in range(tall):
+            line = []
+            for x in range(wide):
+                if above is None and not line:
+                    line.append(20)
+                    yield (y, x), None
+                    continue
+                near = (above[x] + line[-1] + 1) >> 1 if above and line else above[x] if above else line[-1]
+                step = dice.choice((0, 1) if near < 20 else (-1, 0) if near > 24 else (-1, 0, 1))
+                line.append(near + step * cls.STEP)
+                yield (y, x), step
+            above = line
+            if levels is not None:
+                levels.append(line)
+
+    @classmethod
+    def raw(cls, n):
+        """El mismo cuadro sin comprimir, en NV12 de 1080p, para la salida directa."""
+        levels = []
+        collections.deque(cls.walk(120, 68, n, levels), 0)
+        picture = b''.join(b''.join(bytes((v,)) * 16 for v in line) * 16 for line in levels)[:1920 * 1080]
+        return picture + b'\x80' * (1920 * 1080 // 2)
+
+
 class Camera:
     """Lo que llega con una llave: una DJI, el dron, OBS…"""
     def __init__(self, key, kind):
@@ -2089,6 +2171,8 @@ class Program:
         return watch
 
     def receive(self, at, body):
+        if self.owner.covered:
+            return
         config, raw = body[:2], body[2:]
         data = adts(config, raw)
         if not data:
@@ -2111,7 +2195,7 @@ class Program:
             target, data = due - self.owner.delay, None
             while self.frames and self.frames[0][0] <= target + 10:
                 at, config, data = self.frames.popleft()
-                if at < target - 80:
+                if at < target - 80 or self.owner.covered:
                     data = None
             silence, duration = quiet(b'\xaf\0' + config)
             b = self.gst.buffer(data or adts(config, silence[2:]))
@@ -2135,7 +2219,9 @@ class Keeper:
         self.gst, self.mode, self.delay = gst, mode, 65
         self.fresh, self.lock = queue.Queue(SLOTS * 2), threading.Lock()
         self.program = self.peer = self.last = None
+        self.dark, self.turn = [], 0            # con lo que se tapa
         self.sent, self.seen = collections.deque(), ms()
+        self.covered = self.shaded = False      # tapado: lo que se pidió y lo que ya salió
 
     def note(self, text):
         print(text, file=sys.stderr, flush=True)
@@ -2209,6 +2295,11 @@ class Keeper:
                     self.fresh.put((peer, slot, room))
                 elif kind == b'A' and self.program:
                     self.program.receive(at, body)
+                elif kind == b'T':
+                    # Aquí y no en el mezclador: así sigue tapado aunque ese truene o se vuelva a abrir.
+                    if self.covered and not slot:
+                        self.seen = ms()
+                    self.covered = bool(slot)
                 elif kind == b'X':
                     print('Salida directa: terminó', file=sys.stderr, flush=True)
                     os._exit(0)         # ya no hay qué mostrar: que BELABOX lo sepa y entre tu pantalla de espera
@@ -2228,22 +2319,29 @@ class Keeper:
 
     def push(self, tag):
         """Entrega la última imagen. Se manda la misma memoria con otra hora: nunca se modifica después de salir."""
-        g = self.gst
+        g, covered, picture = self.gst, self.covered, self.last
+        if covered:
+            self.turn = (self.turn + 1) % Cover.MANY
+            if len(self.dark) < Cover.MANY:             # uno por cuadro, para no detener la salida
+                self.turn = len(self.dark)
+                self.dark.append(g.buffer(Cover.raw(self.turn)))
+            picture = self.dark[self.turn]
         self.sent.append(tag)
-        send = g.g.gst_buffer_copy_region(self.last, 15, 0, 2 ** 64 - 1)
+        send = g.g.gst_buffer_copy_region(picture, 15, 0, 2 ** 64 - 1)
         self.program.video.push(g.stamp(send, int((ms() - self.began) * 1e6)))
+        self.shaded = covered
 
     def confirm(self):
         """Cuenta los cuadros entregados al dispositivo o a memoria, incluso sin espectador."""
-        p, done, audio, heard, previous, told = self.program, 0, 0, ms(), None, None
+        p, done, audio, heard, previous, told = self.program, 0, 0, ms(), None, (None, None)
         while True:
-            reading = {k: bool(v) for k, v in p.readers.items()}
-            if (reading, self.peer) != (previous, told):
+            reading, shaded = {k: bool(v) for k, v in p.readers.items()}, self.shaded
+            if (reading, self.peer, shaded) != (previous, *told):
                 if reading != previous:
                     print('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()),
                           file=sys.stderr, flush=True)
-                previous, told = reading, self.peer
-                self.say(b'J', json.dumps({'lectores': reading}).encode())
+                previous, told = reading, (self.peer, shaded)
+                self.say(b'J', json.dumps({'lectores': reading, 'tapado': shaded}).encode())
             count, sent = p.video.rendered(), p.audio.rendered()
             if sent != audio:
                 audio, heard = sent, ms()
@@ -2271,7 +2369,7 @@ class Keeper:
                 if not self.last:
                     continue
                 now = ms()
-                if now - self.seen > self.HOLD:
+                if now - self.seen > self.HOLD and not self.covered:
                     self.note('Salida directa: %d s sin imágenes nuevas, se suelta la señal' % (self.HOLD / 1000))
                     os._exit(0)
                 held += 1
@@ -2361,6 +2459,9 @@ class Relay:
     def receive(self, at, body):
         self.say(b'A', at=at, body=body)
 
+    def cover(self, on):
+        self.say(b'T', int(on))
+
     def finish(self):
         self.say(b'X')
 
@@ -2369,7 +2470,7 @@ class Relay:
 
     def confirm(self):
         """Solo cuenta lo que el relevo ya entregó."""
-        m = self.mixer
+        m, reading = self.mixer, None
 
         def hear(n):
             data = b''
@@ -2384,7 +2485,9 @@ class Relay:
             body = hear(n)
             if kind == b'J':
                 m.say(b'J', body)
-                reading = json.loads(body)['lectores']
+                before, reading = reading, json.loads(body)['lectores']
+                if reading == before:
+                    continue
                 m.note('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()))
             elif kind == b'N':
                 m.note(body.decode(errors='replace')[:160])
@@ -2550,6 +2653,7 @@ class Mixer:
             self.kind, self.base = 'NV12', ms()
             self.hire(m.get('rga'))
             self.out = self.program = Relay(self)
+            self.program.cover(m.get('tapado', False))      # antes que cualquier imagen
             self.note('salida directa 1080p30 por ' + mode)
             return
         lost = [x for x in (() if self.pc else ('mppvideodec', 'mpph264enc')) + ('appsrc', 'appsink', 'h264parse') if not g.has(x)]
@@ -3247,6 +3351,8 @@ class Mixer:
                     self.turn.notify_all()
             elif kind == b'A' and self.program:
                 self.program.receive(at, body)
+            elif kind == b'T' and self.program:
+                self.program.cover(i)
             elif kind == b'Z':
                 if self.program:
                     self.program.finish()
@@ -3541,7 +3647,12 @@ class Inset:
         self.owed = None
         link.send(b'J', 0, 0, json.dumps({'lienzo': [self.width, self.height], 'latencia': self.delay,
                                           'modo': self.WAYS[self.way], 'virtual': self.virtual,
-                                          'rga': not self.plain}).encode())
+                                          'rga': not self.plain, 'tapado': bool(self.studio.hidden)}).encode())
+
+    def cover(self):
+        """Con la salida directa las imágenes ya no pasan por aquí: tapa el relevo."""
+        if self.virtual and self.link:
+            self.link.send(b'T', int(bool(self.studio.hidden)), 0, b'')
 
     def main_ready(self):
         # El mezclador anterior solo confirmaba la pequeña.
@@ -3689,7 +3800,7 @@ class Inset:
             return
         log('Recuadro fuera: sigue la cámara directa')
         s.cut = True
-        if s.air:
+        if s.air and not s.hidden:
             s.frozen = s.air.still
             if s.air.gop and s.air.avc:
                 group = s.air.gop
@@ -3791,6 +3902,7 @@ class Studio:
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
         self.real = self.spoke = float('-inf')
+        self.hidden = None                # la tapa, mientras el directo está tapado
         self.inset = Inset(self)
 
     # --- Entradas ---
@@ -4049,6 +4161,14 @@ class Studio:
             if camera is self.air:
                 self.real = now
             return
+        if self.hidden:                   # no sale, pero se sigue escogiendo cuál va: al destapar ya está puesta
+            if camera is self.want(now):
+                if self.air is not camera:
+                    log('Al aire: %s' % camera.key.split('-', 1)[-1])
+                if camera.key == self.chosen:
+                    self.picked = False
+                self.air, self.cut, self.real = camera, False, now
+            return
         if camera is self.air and not self.cut:
             return self.show(camera, at, body)
         if camera is not self.want(now):
@@ -4086,15 +4206,54 @@ class Studio:
             'width': camera.width, 'height': camera.height, 'framerate': 30, 'videocodecid': 7, 'audiocodecid': 10}))
 
     def show(self, camera, at, body):
+        if self.hidden and camera is not self.hidden:
+            return
         if camera.avc != self.header:
+            if body[0] >> 4 != 1:
+                return                    # al destapar, el mezclador va a media secuencia: se espera su próximo cuadro completo
             if self.dimensions != (camera.width, camera.height):
                 self.metadata(camera, max(self.shown, 0))
             self.header = camera.avc
             self.out.send(9, max(self.shown, 0), camera.avc)
         self.shown = max(at - self.epoch, self.shown + 1)
-        if camera is not self.inset:
+        if camera is self.hidden:
+            self.frozen = camera.still
+        elif camera is not self.inset:
             self.real, self.frozen = ms(), camera.still
         self.out.send(9, self.shown, body)
+
+    def hide(self, on):
+        """Tapa el directo sin cortarlo: imagen negra y silencio, aunque no haya ninguna cámara. Lo de adentro sigue andando."""
+        if on == bool(self.hidden):
+            return
+        log('Directo tapado' if on else 'Directo destapado')
+        now, self.hidden = ms(), Cover(self.dimensions[1] if self.dimensions else 1080) if on else None
+        self.inset.cover()
+        if not (self.out and self.out.on):
+            return
+        self.spoke = float('-inf') if on else self.spoke      # el silencio empieza ya, sin esperar a que falte la voz
+        if on:
+            self.blacken(now)
+            return
+        # Si no hay ninguna cámara, se espera lo de siempre antes de soltar la señal, todavía en negro.
+        self.real = now
+        self.cut = self.cut or not self.inset.live
+
+    def blacken(self, now):
+        """Los cuadros negros que ya tocan, a 30 por segundo."""
+        if self.inset.virtual:
+            return
+        here = now - self.epoch
+        if self.header != self.hidden.avc:
+            return self.show(self.hidden, now, self.hidden.next())
+        if here - self.shown > 1000:
+            self.shown = here - 34
+        while here - self.shown > 33:
+            self.show(self.hidden, self.epoch + self.shown + 1000 / 30, self.hidden.next())
+
+    def covered(self):
+        """¿De verdad ya no se ve ni se oye nada? El relevo de la salida directa lo confirma aparte."""
+        return bool(self.hidden) and (not (self.out and self.out.on) or not self.inset.virtual or bool(self.inset.link and self.inset.state.get('tapado')))
 
     def sound(self, camera, at, body):
         if body[0] >> 4 != 10 or len(body) < 3:
@@ -4106,7 +4265,7 @@ class Studio:
         if not camera.aac:
             return
         camera.sound = now
-        if not (self.out and self.out.on) or camera is not self.talks(now):
+        if not (self.out and self.out.on) or self.hidden or camera is not self.talks(now):
             return
         at -= self.epoch
         if at <= self.heard:
@@ -4185,13 +4344,14 @@ class Studio:
         if camera.key == self.chosen:
             self.picked = False
         self.epoch, self.shown, self.heard = now, 0.0, 0.0
-        self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, camera.still, now, now
-        self.header, self.voiced, self.wrong = camera.avc, None, None
-        self.metadata(camera, 0)
-        out.send(9, 0, camera.avc)
+        first = self.hidden or camera
+        self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, first.still, now, now
+        self.header, self.voiced, self.wrong = first.avc, None, None
+        self.metadata(first, 0)
+        out.send(9, 0, first.avc)
         talker = self.talks(now)
         self.tone(talker.aac if talker else QUIET)
-        out.send(9, 0, camera.still)
+        out.send(9, 0, first.still)
         log(('Preparando salida directa: %s' if self.inset.virtual else 'BELABOX ya recibe el video: %s') % camera.key.split('-', 1)[-1])
 
     def lost(self, out):
@@ -4224,12 +4384,14 @@ class Studio:
             self.out.transport.abort()   # BELABOX dejó de leer: se empieza de nuevo
             return False
         quiet_for = now - self.real
-        if quiet_for > (2500 if self.air and self.air.key in self.off and not self.usable(now) else self.HOLD):
+        if self.hidden:
+            self.blacken(now)
+        elif quiet_for > (2500 if self.air and self.air.key in self.off and not self.usable(now) else self.HOLD):
             log('Sin cámaras: se suelta la señal')
             self.out.close()
             return False
         here = now - self.epoch
-        if self.frozen and quiet_for > self.FREEZE and here - self.shown > 200 and not self.inset.live:
+        if self.frozen and not self.hidden and quiet_for > self.FREEZE and here - self.shown > 200 and not self.inset.live:
             self.cut = True
             self.shown = here
             self.out.send(9, here, self.frozen)
@@ -4317,6 +4479,8 @@ class Studio:
             self.voice = m['voz']
         if 'solo' in m:
             self.only = bool(m['solo'])
+        if 'tapado' in m:
+            self.hide(bool(m['tapado']))
         if 'recuadro' in m:
             self.inset.conf.update(m['recuadro'])
         before = self.chosen
@@ -4332,7 +4496,7 @@ class Studio:
             self.picked = False
         if self.chosen and self.chosen == self.inset.conf['k'] and before != self.chosen and 'k' not in m.get('recuadro', {}):
             self.inset.conf['k'] = before    # pusiste en grande la del recuadro: se intercambian
-        if 'apagadas' in m and self.out and self.out.on and not self.air and not self.want(ms()):
+        if 'apagadas' in m and self.out and self.out.on and not self.hidden and not self.air and not self.want(ms()):
             self.out.close()              # no queda nada que mostrar: tu pantalla de espera entra ya, no la última imagen
         if self.voice and self.registered and self.voice not in self.kinds:
             self.voice = None
@@ -4362,6 +4526,7 @@ class Studio:
         talker = self.talks(now)
         shown, how = self.showing(now)
         return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
+                'tapado': bool(self.hidden), 'negro': self.covered(),
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
@@ -4393,6 +4558,8 @@ async def studio(port=Studio.PORT):
         alarm(s.flow())
     s.alarm = alarm
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
+    for height in (1080, 720):
+        loop.run_in_executor(None, Cover, height)       # que ya esté hecha cuando la pidas
 
     async def tick():
         said, seen, fails = float('-inf'), None, 0
@@ -4402,7 +4569,7 @@ async def studio(port=Studio.PORT):
                     await s.open()
                 if s.inset.tick(ms()):
                     asyncio.ensure_future(s.inset.open())
-                now = (s.showing(ms()), s.inset.live and s.inset.painted())
+                now = (s.showing(ms()), s.inset.live and s.inset.painted(), s.covered())
                 if ms() - said > 1000 or now != seen:
                     said, seen = ms(), now
                     print(json.dumps(s.report()), flush=True)
@@ -4445,7 +4612,7 @@ class Video:
             # Sin este principio en la llave no entra nadie: así otro equipo de tu WiFi no puede meterse a tu directo.
             self.saved = {'token': ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(5)), 'lista': {}}
             self.save()
-        self.state = self.input = None
+        self.state, self.input, self.boot = None, None, this_boot()
         self.broken, self.told, self.heard = False, lambda: None, lambda text: None
         self.stale = False
 
@@ -4470,6 +4637,8 @@ class Video:
                 'autos': [k for k, c in cards.items() if c.get('a')],
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
                 'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True),
+                # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
+                'tapado': self.saved.get('tapado') == self.boot,
                 'recuadro': {**Inset.START, **self.saved.get('recuadro', {})}}
 
     def tell(self, m):
@@ -4499,6 +4668,8 @@ class Video:
         for name in ('respaldo', 'solo'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]
+        if isinstance(m.get('tapado'), bool):
+            order['tapado'], self.saved['tapado'] = m['tapado'], self.boot if m['tapado'] else None
         if isinstance(m.get('recuadro'), dict):
             order['recuadro'] = Inset.check(m['recuadro'])
             if 'k' in m['recuadro']:
@@ -4520,7 +4691,7 @@ class Video:
         before, self.state = self.state or {}, state
         # El teléfono acaba de pedir algo, o cambió lo que se ve: se le dice luego luego.
         recovered, self.stale = self.stale, False
-        if (state.pop('orden', False) or recovered or any(state[k] != before.get(k) for k in ('aire', 'salida'))
+        if (state.pop('orden', False) or recovered or any(state.get(k) != before.get(k) for k in ('aire', 'salida', 'negro'))
                 or state['recuadro']['estado'] != before.get('recuadro', {}).get('estado')):
             self.told()
 
@@ -4891,6 +5062,29 @@ class Trial:
             raise RuntimeError('el video de prueba salió incompleto')
         return config, frames
 
+    def cover(self, film):
+        """Tapa y destapa delante del decodificador de esta placa, como pasa en BELABOX. Regresa si todo se vio como debe."""
+        (config, frames), cover, seen = film, Cover(1080), []
+        line = Line(self.gst, 'appsrc name=entra is-live=true format=time block=true max-bytes=50000000 ! h264parse ! %s ! videoconvert ! videoscale ! '
+                              'video/x-raw,format=GRAY8,width=160,height=90 ! appsink name=sale sync=false max-buffers=200' % ('avdec_h264' if self.pc else 'mppvideodec'))
+        try:
+            for n in range(120):
+                if n % 40 == 0:
+                    line.caps('video/x-h264,stream-format=avc,alignment=au,codec_data=(buffer)' + (cover.avc[5:] if n == 40 else config).hex())
+                data = cover.next() if 40 <= n < 80 else frames[n % 40]
+                line.push(self.gst.stamp(self.gst.buffer(data[5:]), int(n * 1e9 / 30)))
+            while len(seen) < 120:
+                shot = line.pull(2)
+                if not shot:
+                    break
+                seen.append(max(self.gst.read(shot.buffer)) < 45)
+            wrong = line.trouble()
+        finally:
+            line.close()
+        # El decodificador puede quedarse con los últimos cuadros, pero nunca revolverlos.
+        turns = [n for n in range(1, len(seen)) if seen[n] != seen[n - 1]]
+        return not wrong and len(seen) > 100 and not seen[0] and len(turns) == 2 and turns[0] >= 38 and 38 <= turns[1] - turns[0] <= 42
+
     @staticmethod
     def used():
         """Segundos de procesador que lleva gastados el mezclador, sumando todos los núcleos."""
@@ -5020,7 +5214,7 @@ def measure():
         return 'Falta sudo. Usa: sudo tq-link medir'
     if running('belacoder'):
         return 'Estás transmitiendo. Detén el directo en BELABOX y vuelve a intentarlo.'
-    print('Prueba de TQ Link %s. Tarda como un minuto.' % VERSION, flush=True)
+    print('Prueba de TQ Link %s. Tarda poco más de un minuto.' % VERSION, flush=True)
     limit, told = ms() + 30000, False
     while busy():       # al apagar las cámaras, el mezclador las espera 20 s antes de cerrarse
         if ms() > limit:
@@ -5031,6 +5225,12 @@ def measure():
         time.sleep(1)
     try:
         trial, results, notes = Trial(), [], []
+        try:
+            covers = trial.cover(trial.film(1920, 1080))
+        except RuntimeError as e:
+            covers = False
+            notes.append('tapar: %s' % e)
+        print('\nTapar el directo: %s' % ('funciona en esta placa.' if covers else 'NO funciona en esta placa. No lo uses y mándame una foto.'), flush=True)
         for name, size in (('Dos cámaras en 1080p', (1920, 1080)), ('Dos cámaras en 720p', (1280, 720))):
             print('\n' + name, flush=True)
             films = [trial.film(*size)] * 2

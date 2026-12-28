@@ -17,6 +17,8 @@ KEYS = A, B, DRON
 OTHER = AVC[:-4] + b'\x68\xeb\xec\xb3'                             # el mismo tamaño con otro encabezado
 JUNK = (b'\x17', b'\x17\0', b'\x27\1\0\0', b'\x1c\0' + bytes(9), b'\x90hvc1' + bytes(9), b'\x90avc1' + bytes(9), b'\xaf', b'\xaf\0',
         b'\xaf\0\x12\x08', b'\xaf\1', b'\x2f\1\1\1', OTHER)
+BLACK = [b for c in map(tq.Cover, (720, 1080)) for b in (c.avc, *c.frames)]
+SILENCE = [tq.quiet(c)[0][2:] for c in (AAC, b'\xaf\0\x12\x08')]
 STILL, HUSH = 3000, 4000        # lo más que se acepta sin imagen nueva, o sin voz, habiendo una cámara sana
 
 
@@ -26,7 +28,7 @@ class Session:
         self.rig = r = Rig(aire=d.choice((A, None)), tipos={A: 'dji', B: 'dji', DRON: 'fly'}, registrada=True, respaldo=d.random() < 0.8,
                            voz=d.choice((None, A, B)), solo=d.random() < 0.3, recuadro={'on': d.random() < 0.7, 'k': d.choice(KEYS)},
                            buferes={k: d.choice((0, 0, 300, 500, 1500)) for k in KEYS}, autos=[k for k in KEYS if d.random() < 0.5])
-        self.log, self.still, self.hush, self.worst = [], 0, 0, [0, 0]
+        self.log, self.still, self.hush, self.worst, self.covers = [], 0, 0, [0, 0], []
         plain = r.step
 
         def step():
@@ -58,6 +60,10 @@ class Session:
         well = [k for k, c in r.cams.items() if c.on and not c.held and c.link.camera and k not in s.off and s.cameras.get(k)
                 and s.cameras[k].good and now - s.cameras[k].good > 1000 and s.cameras[k].alive(now)]
         on = s.out and s.out.on
+        if s.hidden:                                # tapado: negro parejo aunque no haya cámaras
+            self.still = self.hush = 0
+            assert not on or now - max(at for at, kind, _, b in r.out[-60:] if kind == 9) <= 200, 'tapado y sin imagen'
+            return
         if on and any(c.hold > now - 200 for c in s.cameras.values()):
             self.still = self.hush = 0              # un búfer más grande detiene la imagen ese tanto: es lo que se pidió
             return
@@ -78,8 +84,11 @@ class Session:
         r.kind = {'fps': d.choice((30, 30, 30, 30, 20)), 'late': d.choice((40, 40, 320, 1500)), 'bad': d.choice(((), (), (), ('copia',), ('copia', 'chip'))),
                   'boot': d.choice((50, 50, 1500, 9000))}
         order = None
-        if q < 0.14:
+        if q < 0.08:
             order = {'aire': key}
+        elif q < 0.14:      # una escena de la app: la grande, el recuadro y la voz en una sola orden
+            order = {'aire': key, 'voz': d.choice((None, None, *KEYS)), 'recuadro': {'on': d.random() < 0.7, 'k': d.choice([k for k in KEYS if k != key]),
+                     'tam': d.randint(15, 60), 'esq': d.choice(('ai', 'ad', 'bi', 'bd')), 'forma': d.choice(('original', 'cuadrado', 'circulo'))}}
         elif q < 0.20:
             order = {'recuadro': {'k': key}}
         elif q < 0.27:
@@ -87,6 +96,8 @@ class Session:
         elif q < 0.32:
             order = {'apagadas': [k for k in KEYS if d.random() < 0.2]}
         elif q < 0.36:
+            order = {'tapado': not s.hidden}
+        elif q < 0.38:
             order = {'buferes': {k: d.choice((0, 0, 300, 500, 1500, 3000)) for k in KEYS}, 'autos': [k for k in KEYS if d.random() < 0.5]}
         elif q < 0.40:
             order = {'voz': d.choice((None, *KEYS)), 'solo': d.random() < 0.3}
@@ -146,6 +157,8 @@ class Session:
                 self.connect(key)
         if order:
             self.note(order)
+            if 'tapado' in order:
+                self.covers.append(len(r.out))
             s.order(order)
         r.run(d.choice((0.1, 0.3, 1, 3, 10)))
 
@@ -156,6 +169,9 @@ class Session:
         r.kind = {}
         r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'solo': False, 'buferes': {k: 500 for k in KEYS},
                    'autos': [k for k in KEYS if self.dice.random() < 0.5], 'recuadro': {'on': True, 'k': B}})
+        if r.s.hidden:
+            self.covers.append(len(r.out))
+            r.s.order({'tapado': False})
         for key in (A, B):
             self.connect(key)
         if r.mixers:
@@ -183,11 +199,24 @@ class Session:
                 assert ts - (now - began) < 1500, 'hora %d ms adelantada' % (ts - (now - began))
                 last[kind] = ts
 
+    def privacy(self):
+        """Tapado no sale ni un cuadro ni un sonido de las cámaras. Y lo primero después de cada encabezado es un cuadro completo."""
+        fresh = False
+        for i, (now, kind, _, b) in enumerate(self.rig.out):
+            hidden, black = sum(n <= i for n in self.covers) % 2, b in BLACK
+            if kind == 9:
+                assert black or not hidden, 'se vio una cámara estando tapado, en %.1f' % ((now - 1e6) / 1000)
+                assert not fresh or b[1] == 0 or b[0] >> 4 == 1, 'entró a media secuencia'
+                fresh = b[1] == 0
+            elif kind == 8 and hidden and b[1] == 1:
+                assert b[2:] in SILENCE, 'se oyó una cámara estando tapado, en %.1f' % ((now - 1e6) / 1000)
+
     def play(self, events=60):
         for _ in range(events):
             self.event()
         self.settle()
         self.clocks()
+        self.privacy()
 
 
 class Chaos(unittest.TestCase):

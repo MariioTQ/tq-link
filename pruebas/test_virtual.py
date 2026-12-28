@@ -12,7 +12,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from test_video import A, B, tq
 
@@ -126,7 +126,7 @@ class Direct(unittest.TestCase):
         g = SimpleNamespace(gst_buffer_new_allocate=lambda *a: [None], gst_mini_object_unref=freed.append,
                             gst_buffer_fill=lambda b, at, data, n: b.__setitem__(0, ctypes.cast(data, ctypes.POINTER(ctypes.c_ubyte))[0]),
                             gst_buffer_copy_region=lambda b, *a: b[0])
-        k = tq.Keeper(SimpleNamespace(c=ctypes, g=g, stamp=lambda b, at: (tq.ms(), b, at)), 'memoria')
+        k = tq.Keeper(SimpleNamespace(c=ctypes, g=g, stamp=lambda b, at: (tq.ms(), b, at), buffer=lambda data: ['oscuro' if 16 <= min(data[:2073600]) and max(data) == 128 else 'otra cosa']), 'memoria')
         k.HOLD, k.freed, k.left = 700, freed, threading.Event()
         heard = []
 
@@ -198,6 +198,45 @@ class Direct(unittest.TestCase):
         self.assertFalse(k.left.is_set())
         self.assertTrue(k.left.wait(2))             # nadie más llega: suelta la señal
         self.assertEqual((k.left.code, len(k.freed)), (0, 3))
+
+    def test_keeper_covers_even_without_a_mixer(self):
+        """Tapado no sale nada más que la tapa, aunque truene el mezclador, y no se suelta la señal aunque no regrese."""
+        k, folder, out, _ = self.keeper()
+        first = self.relay(folder)
+        first.push(1)
+        time.sleep(.05)
+        first.cover(True)
+        time.sleep(.02)
+        since = len(out)
+        first.push(2)
+        time.sleep(.05)
+        self.assertTrue(k.shaded)
+        first.sock.shutdown(socket.SHUT_RDWR)
+        time.sleep(1.2)                             # más de lo que aguanta sin tapar (0.7 s en esta prueba)
+        self.assertFalse(k.left.is_set())
+        second = self.relay(folder)
+        second.cover(True)
+        second.push(3)
+        time.sleep(.05)
+        self.assertEqual({b for _, b, _ in out[since:]}, {'oscuro'})
+        since = len(out)
+        second.cover(False)
+        time.sleep(.02)
+        second.push(4)
+        time.sleep(.05)
+        self.assertEqual((out[-1][1], k.shaded), (4, False))
+        self.assertNotIn(1, [b for _, b, _ in out[since:]])       # nunca una imagen de antes de taparse
+        self.assertTrue(k.left.wait(2))                          # destapado y sin mezclador: otra vez suelta la señal
+
+    def test_the_mixer_starts_covered(self):
+        s = SimpleNamespace(air=None, hidden=object())
+        i, link = tq.Inset(s), MagicMock()
+        i.virtual = 'memoria'
+        i.start(link)
+        self.assertIs(json.loads(link.send.call_args.args[-1])['tapado'], True)
+        s.hidden = None
+        i.cover()
+        link.send.assert_called_with(b'T', 0, 0, b'')
 
     def test_keeper_leaves_at_once_when_it_is_on_purpose(self):
         k, folder, out, _ = self.keeper()

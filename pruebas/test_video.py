@@ -2,6 +2,7 @@
 import collections
 import asyncio
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
@@ -768,6 +769,148 @@ class Paces(unittest.TestCase):
         shown = [x for x in self.show([(n * 1000 / 60, n * 1000 / 60 + 15) for n in range(1200)], 350) if x is not None][60:-30]
         self.assertLess(max(b - a for a, b in zip(shown, shown[1:])), 70)
         self.assertGreater(len(shown), 480)
+
+
+class Covered(unittest.TestCase):
+    """Tapar el directo: negro y silencio sin cortar la señal."""
+    BLACK = [b for c in (tq.Cover(1080), tq.Cover(720)) for b in (c.avc, *c.frames)]
+
+    def seen(self, out):
+        return [b in self.BLACK for _, k, _, b in out if k == 9]
+
+    def silent(self, out):
+        return all(b[2:] == tq.quiet(AAC)[0][2:] for _, k, _, b in out if k == 8 and b[1] == 1)
+
+    def even(self, out, most=130):
+        for kind in (8, 9):
+            at = [ts for _, k, ts, b in out if k == kind and b[1] == 1]
+            self.assertFalse([b - a for a, b in zip(at, at[1:]) if not 0 < b - a <= most])
+
+    def test_frames(self):
+        # Hechos a mano: se guardó su huella cuando ffmpeg y openh264 los leyeron igual que Cover.raw. Si cambian, hay que volver a verlo.
+        whole = hashlib.sha256(b''.join((tq.Cover(1080).avc, *tq.Cover(1080).frames, tq.Cover(720).avc, *tq.Cover(720).frames))).hexdigest()
+        self.assertEqual(whole[:16], 'f7097f8076c35078')
+        for n in (0, 5):
+            raw = tq.Cover.raw(n)
+            self.assertEqual((len(raw), set(raw[1920 * 1080:]), min(raw), max(raw[:1920 * 1080]) <= 28), (tq.FRAME, {128}, 16, True))
+        for height, size in ((1080, (1920, 1080)), (720, (1280, 720)), (480, (1920, 1080))):
+            c = tq.Cover(height)
+            self.assertEqual((tq.picture(c.avc[5:]), (c.width, c.height)), (size, size))
+            two = c.next(), c.next()
+            self.assertEqual([(b[:2], b[9] & 31) for b in two], [(b'\x17\1', 5)] * 2)
+            self.assertNotEqual(*two)               # dos iguales seguidos parecerían uno
+
+    def test_at_once_and_back(self):
+        r = Rig(aire=A, tipos={A: 'dji', B: 'dji'}, registrada=True)
+        r.cam(A), r.cam(B)
+        r.run(5)
+        since = len(r.out)
+        r.s.order({'tapado': True})
+        self.assertEqual((r.s.report()['tapado'], r.s.report()['negro']), (True, True))
+        self.assertEqual(self.seen(r.out[since:]), [True, True])      # su encabezado y su cuadro, en ese momento
+        r.run(4)
+        self.assertTrue(all(self.seen(r.out[since:])) and self.silent(r.out[since:]))
+        r.s.order({'aire': B})                      # se prepara la otra sin que se vea
+        r.run(2)
+        self.assertEqual((r.air(), r.s.report()['salida']), (B, 'va'))
+        self.assertTrue(all(self.seen(r.out[since:])) and self.silent(r.out[since:]))
+        back = len(r.out)
+        r.s.order({'tapado': False})
+        r.run(1)
+        new = [b for _, k, _, b in r.out[back:] if k == 9]
+        self.assertEqual((new[0][1], new[1][0], new[1][9]), (0, 0x17, 1))        # encabezado, cuadro completo y ya es la otra
+        self.assertFalse(self.silent(r.out[back:]))
+        r.run(4)
+        self.even(r.out[since - 5:])
+        self.assertEqual(r.closed, 0)
+
+    def test_without_cameras(self):
+        """Tapado se puede cambiar la batería de la única cámara sin que se caiga el directo."""
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True)
+        c = r.cam(A)
+        r.run(5)
+        r.s.order({'tapado': True})
+        since = len(r.out)
+        c.on = False
+        r.s.leave(c.link)
+        r.s.order({'apagadas': [A]})
+        r.run(90)
+        self.assertEqual((r.closed, r.s.report()['negro']), (0, True))
+        self.assertGreater(len(self.seen(r.out[since:])), 2600)
+        self.assertTrue(all(self.seen(r.out[since:])) and self.silent(r.out[since:]))
+        r.s.order({'apagadas': []})
+        r.cam(A)
+        r.run(3)
+        self.assertTrue(all(self.seen(r.out[since:])))
+        r.s.order({'tapado': False})
+        r.run(2)
+        self.assertEqual((r.closed, self.seen(r.out)[-1], r.air()), (0, False, A))
+        self.even(r.out[since:])
+
+    def test_uncovered_with_nobody(self):
+        """Sin cámaras al destapar: 20 s en negro, nunca la última imagen vieja, y luego tu pantalla de espera."""
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True)
+        c = r.cam(A)
+        r.run(5)
+        r.s.order({'tapado': True})
+        c.on = False
+        r.s.leave(c.link)
+        r.run(60)
+        since = len(r.out)
+        r.s.order({'tapado': False})
+        r.run(15)
+        self.assertEqual(r.closed, 0)
+        r.run(10)
+        self.assertEqual(r.closed, 1)
+        self.assertTrue(all(self.seen(r.out[since:])))
+
+    def test_starts_covered(self):
+        """Si el programa se reinicia o BELABOX vuelve a conectarse, lo primero que sale ya va tapado."""
+        r = Rig(aire=A, tipos={A: 'dji'}, registrada=True, tapado=True)
+        r.cam(A)
+        r.run(4)
+        r.s.out.transport.close()
+        r.run(4)
+        self.assertEqual(sum(k == 18 and ts == 0 for _, k, ts, _ in r.out), 2)
+        self.assertTrue(all(self.seen(r.out)) and self.silent(r.out))
+
+    def test_remembered_until_the_box_is_turned_off(self):
+        with tempfile.TemporaryDirectory() as folder:
+            video = tq.Video(folder)
+            self.assertIs(video.setup()['tapado'], False)
+            for wrong in ('si', 1, None):
+                video.ask('x', {'tapado': wrong})
+                self.assertIs(tq.Video(folder).setup()['tapado'], False)
+            video.ask('x', {'tapado': True})
+            self.assertIs(tq.Video(folder).setup()['tapado'], True)              # se reinició el programa
+            with unittest.mock.patch.object(tq, 'this_boot', lambda: 'otra vez'):
+                self.assertIs(tq.Video(folder).setup()['tapado'], False)         # se apagó y se prendió la Belabox
+            video.ask('x', {'tapado': False})
+            self.assertIs(tq.Video(folder).setup()['tapado'], False)
+
+    def test_with_the_inset(self):
+        r = Insets('smooth').on()
+        since = len(r.out)
+        r.s.order({'tapado': True})
+        r.run(3)
+        r.mixers[-1].on = False
+        r.s.inset.fail('se cerró')                  # truena el mezclador estando tapado
+        r.run(8)
+        self.assertTrue(all(self.seen(r.out[since:])) and self.silent(r.out[since:]))
+        self.assertEqual(Insets.state(r), 'va')
+        r.s.order({'recuadro': {'on': False}})
+        r.run(2)
+        r.s.order({'recuadro': {'on': True}})
+        r.run(4)
+        self.assertTrue(all(self.seen(r.out[since:])))
+        back = len(r.out)
+        r.s.order({'tapado': False})
+        r.run(3)
+        new = [b for _, k, _, b in r.out[back:] if k == 9 and b not in self.BLACK]
+        self.assertEqual((new[0][1], new[1][0]), (0, 0x17))
+        self.assertEqual(Insets.who(r), (A, B))
+        self.even(r.out[since - 5:], 1100)          # el mezclador entra en su próximo cuadro completo
+        self.assertEqual(r.closed, 0)
 
 
 class Insets(unittest.TestCase):
