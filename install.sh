@@ -119,7 +119,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.2'
+VERSION = '1.8.3'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -3677,7 +3677,7 @@ class Inset:
                 self.fail('sin imagen secundaria' if self.ready(s.air) and not self.painted() else 'no arrancó')
         elif self.link.transport.get_write_buffer_size() > 8 << 20:
             self.fail('no alcanza')
-        elif self.live and now - self.entered > 300000:
+        elif self.live and now - self.entered > 60000:      # ya demostró que puede: lo que falle después es otra cosa y no cuesta un minuto sin recuadro
             self.fails = 0
         return False
 
@@ -4878,6 +4878,13 @@ class Video:
 
     HEARTBEAT = 8  # el hijo habla cada segundo, incluso sin cámaras
 
+    WORKED = 10     # segundos: si alcanzó a trabajar, se abre luego luego aunque ya se haya caído antes
+
+    @staticmethod
+    def rest(fails):
+        """Lo que se espera para volver a abrirlo. Solo crece si se cae nada más abrir: cada segundo es uno sin cámaras."""
+        return min(5, 2 ** max(0, fails - 3))
+
     async def run(self):
         fails = 0
         while True:
@@ -4934,14 +4941,14 @@ class Video:
                         except ProcessLookupError:
                             pass
                     await p.wait()
-            fails = 1 if time.monotonic() - began > 60 else fails + 1
+            fails = 1 if time.monotonic() - began > self.WORKED else fails + 1
             self.broken = True
             log('El proceso de video se cerró. Se vuelve a abrir.')
             try:
                 self.told()
             except Exception as e:
                 log('Video: %s: %s' % (type(e).__name__, e), 'Video: %s' % type(e).__name__)
-            await asyncio.sleep(1 if fails < 4 else 15)
+            await asyncio.sleep(self.rest(fails))
 
 
 async def watch(server, cameras):
@@ -5585,7 +5592,7 @@ StartLimitIntervalSec=0
 ExecStartPre=-+/sbin/modprobe tun
 ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link --auto 10
 Restart=always
-RestartSec=3
+RestartSec=1
 # Si se queda pasmado un minuto entero, se vuelve a abrir solo.
 WatchdogSec=60
 # Un usuario propio con un solo permiso: crear redes y sus rutas.

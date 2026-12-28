@@ -1526,6 +1526,22 @@ class Insets(unittest.TestCase):
         self.assertEqual((self.state(r), self.who(r)), ('va', (A, B)))
         self.smooth(r)
 
+    def test_old_failures_do_not_cost_a_minute(self):
+        """Con más de un minuto trabajando bien, la siguiente falla espera dos segundos, no el minuto de la tercera seguida."""
+        def gone(work):
+            r, out = self.on(), []
+            for _ in range(4):
+                r.run(work)
+                self.assertEqual(self.who(r), (A, B))
+                r.s.inset.fail('se detuvo')
+                since = r.now
+                while self.who(r) != (A, B) and r.now - since < 90000:
+                    r.run(0.5)
+                out.append(round((r.now - since) / 1000))
+            return out
+        self.assertLess(max(gone(65)), 8)
+        self.assertGreater(gone(5)[-1], 55)       # si no aguanta ni un rato, se deja en paz un minuto
+
     def test_low_input_is_not_a_broken_mixer(self):
         r = Rig(aire=A, registrada=True, tipos={A: 'dji', B: 'dji'}, recuadro={'on': True, 'k': B})
         r.kind = {'fps': 7, 'asked': 6}
@@ -1916,6 +1932,40 @@ class Survives(unittest.TestCase):
             await asyncio.sleep(0.05)
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(body(folder))
+
+
+    def test_comes_back_at_once(self):
+        """Se cae y se abre: un segundo sin cámaras cada vez, no quince, aunque se caiga seguido. Solo espera si se cae nada más abrir."""
+        self.assertEqual([tq.Video.rest(n) for n in range(1, 8)], [1, 1, 1, 2, 4, 5, 5])
+        waits, opened = [], []
+
+        async def body(folder):
+            tq.ms, tq.log = REAL[0], lambda *a: None
+            video, sleep, create = tq.Video(folder), asyncio.sleep, asyncio.create_subprocess_exec
+            video.WORKED = .3
+
+            async def fast(seconds):
+                if seconds >= 1:
+                    waits.append(seconds)
+                await sleep(min(seconds, .01))
+
+            async def spawn(*a, **k):
+                p = await create(sys.executable, '-c', 'import sys; sys.stdin.read()', **k)
+                opened.append(1)
+                asyncio.get_running_loop().call_later(.4 if len(opened) < 7 else 0, p.kill)
+                return p
+            with unittest.mock.patch.object(tq.asyncio, 'sleep', fast), unittest.mock.patch.object(tq.asyncio, 'create_subprocess_exec', spawn):
+                run = asyncio.ensure_future(video.run())
+                for _ in range(200):
+                    await sleep(.05)
+                    if len(waits) >= 12:
+                        break
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(body(folder))
+        self.assertEqual(waits[:6], [1] * 6)       # alcanzó a trabajar cada vez
+        self.assertEqual(waits[6:12], [1, 1, 2, 4, 5, 5])
 
 
 class Resume(unittest.TestCase):
