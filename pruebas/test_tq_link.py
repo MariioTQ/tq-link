@@ -518,6 +518,11 @@ class Cams(unittest.TestCase):
                 turn = struct.unpack_from('=I', data, 8)[0]
                 if data[16] == 3:
                     self.answers = [message(28, turn, head + field(1, struct.pack('=H', 28)) + field(7, group))]
+                elif data[16] == 1:
+                    modes = field(2, b'') + (field(3, b'') if data[-4:] == b'\6\0\0\0' else b'')
+                    self.answers = [message(28, turn, head + field(1, data[-4:]) + field(32 | 0x8000, modes))]
+                elif data[16] == 5 and data[4:8] == struct.pack('=HH', 28, 1):
+                    self.answers = [message(28, turn, head + field(3, data[-4:]) + field(1, struct.pack('=I', data[-4] + 4)))]
                 elif data[16] == 5:
                     one = lambda n, name, mode, *ssid: message(28, turn, head + field(3, struct.pack('=I', n)) + field(4, name + b'\0')
                                                                + field(5, struct.pack('=I', mode)) + b''.join(field(52, s) for s in ssid), 2)
@@ -537,6 +542,8 @@ class Cams(unittest.TestCase):
                 self.assertEqual(r.family, 28)
                 self.assertEqual(Fake.options, [(270, 1, struct.pack('=I', 7))])
                 self.assertEqual(r.nets(), {'wlan0': ('Casa ñ', False), 'ap0': ('BELABOX', True)})
+                with unittest.mock.patch.object(tq.socket, 'if_nametoindex', {'wlan0': 2, 'wlan1': 3}.get):
+                    self.assertEqual((r.creates('wlan0'), r.creates('wlan1')), (True, False))
                 r.stop(2)
                 self.assertEqual(sent[-1][4:8] + sent[-1][16:], struct.pack('=HHBBHHHI', 28, 5, 114, 1, 0, 8, 3, 2))
                 with self.assertRaises(OSError) as e:
@@ -544,9 +551,17 @@ class Cams(unittest.TestCase):
                 self.assertEqual(e.exception.errno, tq.errno.EOPNOTSUPP)
                 r.s.answers = [message(28, 0, b'\x21\1\0\0' + field(3, struct.pack('=I', 2))) + message(28, 0, b'\x07\1\0\0'), b'roto',
                                message(28, 0, b'\x23\1\0\0' + field(3, struct.pack('=I', 2)))]
+                r.s.answers.append(message(28, 0, b'\x30\1\0\0' + field(3, struct.pack('=I', 3)) + field(54, struct.pack('=H', 4)) + field(71, b'')))
                 heard = r.heard()
-                self.assertEqual([next(heard), next(heard)], [(33, 2), (35, 2)])
-            with self.assertRaises(StopIteration):
+                self.assertEqual([next(heard)[:2], next(heard)[:2]], [(33, 2), (35, 2)])
+                what, index, more = next(heard)
+                s = tq.Searches()
+                s.name = {3: 'wlan1'}.get
+                s.left(index, more), s.left(index, {54: b'\4\0'}), s.left(index, {}), s.left(9, more)
+                self.assertEqual((what, s.news(0)), (48, ['wlan1 se salió de su WiFi: la sacó el aparato que da el WiFi (llevaba rato sin oírla, motivo 4)',
+                                                          'wlan1 se salió de su WiFi: la soltó la Belabox: dejó de oír el WiFi (motivo 4)',
+                                                          'wlan1 se salió de su WiFi: la soltó la Belabox (motivo 0)']))
+            with self.assertRaises(KeyError):
                 tq.Radio(b'otra')
 
     def test_watches_when_the_box_looks_for_other_networks(self):
@@ -611,6 +626,100 @@ class Cams(unittest.TestCase):
                                            'En ese momento buscaba otras redes: wlan0 (2.2 s)')
         s.add('d1', 60000, 62000)
         self.assertEqual(s.look(70000, 1), 'Dejó de llegar video de d1 2.0 s. La Belabox no registró búsquedas en ese lapso')
+
+    def test_another_antenna_takes_over(self):
+        A, B, CAM, DOOR = '192.168.43.7', '192.168.43.9', '192.168.43.21', '192.168.43.1'
+        for case in ('deaf', 'gone', 'wrong way back', 'camera', 'hotspot', 'fine', 'not asked', 'lost answer', 'one antenna'):
+            with self.subTest(case=case):
+                d, clock, heard, moves, greets = tq.Detours(), [10000], [10000], [], []
+                near = {'wlan0': A, 'wlan1': B}
+                if case in ('gone', 'one antenna'):
+                    near.pop('wlan0' if case == 'gone' else 'wlan1')
+                back = 'wlan1' if case in ('gone', 'wrong way back') else 'wlan0'
+                reach = {'camera': set(), 'hotspot': set(), 'fine': {'wlan0', 'wlan1'}, 'wrong way back': {'wlan0'}, 'one antenna': set()}.get(case, {'wlan1'})
+                doors = set() if case in ('hotspot', 'one antenna') else set(near)
+                asked = []
+
+                def ask(up, peer, by):
+                    asked.append(peer)
+                    clock[0] += 350
+                    return set(reach) | ({'wlan0'} if case == 'lost answer' and len(asked) == 2 else set()), doors & set(by)
+                d.links = lambda: [('d1', A, CAM, heard[0])]
+                d.around = lambda own, peer: (near, 'wlan0' if A in near.values() else None, back)
+                d.ask, d.greet = ask, lambda *a: greets.append(a)
+                d.move = lambda own, peer, device: (moves.append(device), d.over.update({(own, peer): (device, clock[0])}))
+                d.allowed = case != 'not asked'
+                with unittest.mock.patch.object(tq, 'ms', lambda: clock[0]), unittest.mock.patch.object(tq.Searches, 'linked', lambda dev: True), \
+                     unittest.mock.patch.object(tq, 'gateways', lambda: dict.fromkeys(near, DOOR)):
+                    clock[0] = 10300
+                    d.turn()
+                    self.assertEqual(asked, [])                         # un tropiezo no es una parada
+                    clock[0] = 10500
+                    d.turn()
+                    first = len(asked)
+                    d.turn()
+                    self.assertEqual(len(asked), first)                 # no pregunta sin parar
+                    told, said = list(d.news()), d.during(10000, clock[0])
+                    self.assertEqual(moves, {'deaf': ['wlan1'], 'gone': ['wlan1'], 'wrong way back': ['wlan0']}.get(case, []))
+                    self.assertEqual(said, {
+                        'deaf': 'La antena wlan0 no alcanzaba a la cámara y wlan1 sí', 'not asked': 'La antena wlan0 no alcanzaba a la cámara y wlan1 sí',
+                        'gone': 'La antena por la que entraba se quedó sin WiFi y wlan1 sí alcanzaba a la cámara',
+                        'wrong way back': 'Se le contestaba por wlan1, que no la alcanzaba', 'camera': 'El hotspot contestaba y la cámara no',
+                        'hotspot': 'La Belabox no alcanzaba ni al hotspot ni a la cámara', 'one antenna': 'La Belabox no alcanzaba ni al hotspot ni a la cámara',
+                    }.get(case, 'La cámara sí contestaba'))
+                    self.assertEqual(told, ['d1 sigue por la antena %s: %s dejó de alcanzarla' % (moves[0], 'la otra' if case == 'gone' else back)] if moves else [])
+                    self.assertEqual((d.total, bool(greets)), (len(moves), case in ('fine', 'lost answer')))
+                    if case == 'fine':
+                        clock[0] = 14000                                # contestaba, pero tardó en volver a mandar
+                        heard[0] = 14000
+                        d.turn()
+                        self.assertEqual(d.during(10000, 14000), 'La cámara sí contestaba. La cámara ya contestaba y tardó otros 3.1 s en mandar')
+                        self.assertEqual(d.stuck, {})
+
+    def test_takeover_is_undone(self):
+        A, B, CAM, OTHER = '192.168.43.7', '192.168.43.9', '192.168.43.21', '192.168.43.22'
+        d, orders, links, clock = tq.Detours(), [], [('d1', A, CAM, 0), ('d2', A, OTHER, 0)], [0]
+        d.links = lambda: [(n, o, p, clock[0]) for n, o, p, _ in links]
+        d.around = lambda own, peer: ({'wlan1': B}, None, 'wlan1')
+        d.touch = lambda *a: None
+        with unittest.mock.patch.object(tq, 'ip', lambda *a, must=True: orders.append(' '.join(a))), \
+             unittest.mock.patch.object(tq.time, 'sleep', lambda s: None), unittest.mock.patch.object(tq, 'ms', lambda: clock[0]):
+            d.move(A, CAM, 'wlan1'), d.move(A, OTHER, 'wlan1'), d.move(A, CAM, 'wlan1')
+            self.assertEqual([x for x in orders if x.startswith('rule')], ['rule add from %s to %s lookup 7789 pref 90' % (A, p) for p in (CAM, OTHER)])
+            self.assertIn('addr add %s/32 dev wlan1 noprefixroute' % A, orders)
+            orders.clear()
+            clock[0] = 100000
+            d.turn()
+            self.assertEqual((orders, len(d.over)), ([], 2))            # mientras las cámaras sigan ahí no se toca
+            links.clear()
+            clock[0] = 159000
+            d.turn()
+            self.assertEqual(orders, [])                                # pudo ser un corte: que regrese a la misma dirección
+            clock[0] = 161000
+            d.turn()
+            self.assertEqual(orders, ['rule del from %s to %s lookup 7789' % (A, CAM), 'route del %s/32 table 7789' % CAM,
+                                      'rule del from %s to %s lookup 7789' % (A, OTHER), 'route del %s/32 table 7789' % OTHER, 'addr del %s/32 dev wlan1' % A])
+            self.assertEqual(d.over, {})
+
+    def test_reads_the_routes_of_the_system(self):
+        d, orders = tq.Detours(), []
+        answers = {'-o -4 addr show': ['1: lo    inet 127.0.0.1/8 scope host lo', '3: wlan0    inet 192.168.43.7/24 brd 192.168.43.255 scope global wlan0',
+                                       '4: wlan1    inet 192.168.43.9/24 brd 192.168.43.255 scope global wlan1', '4: wlan1    inet 192.168.43.7/32 scope global wlan1',
+                                       '5: usb0    inet 10.0.0.2/24 scope global usb0'],
+                   'route get 192.168.43.21 from 192.168.43.7': ['192.168.43.21 from 192.168.43.7 dev wlan1 table 7789 uid 0', '    cache'],
+                   'rule show table 7789': ['90:\tfrom 192.168.43.7 to 192.168.43.21 lookup 7789'],
+                   'route show table 7789': ['192.168.43.21 dev wlan1 scope link']}
+        d.show = lambda *a: answers.get(' '.join(a), [])
+        self.assertEqual(d.around('192.168.43.7', '192.168.43.21'), ({'wlan0': '192.168.43.7', 'wlan1': '192.168.43.9'}, 'wlan0', 'wlan1'))
+        self.assertEqual(d.around('172.16.0.1', '172.16.0.2'), ({}, None, None))
+        with unittest.mock.patch.object(tq, 'ip', lambda *a, must=True: orders.append(' '.join(a))):
+            d.sweep()               # si el proceso se cerró de golpe, lo suyo no se queda puesto
+        self.assertEqual(orders, ['addr del 192.168.43.7/32 dev wlan1', 'rule del lookup 7789', 'route flush table 7789'])
+        with tempfile.NamedTemporaryFile('w') as f:
+            f.write('Iface\tDestination\tGateway\nwlan0\t00000000\t012BA8C0\t0003\nwlan0\t002BA8C0\t00000000\t0001\n')
+            f.flush()
+            self.assertEqual(tq.gateways(f.name), {'wlan0': '192.168.43.1'})
+        self.assertEqual(tq.gateways('/no/existe'), {})
 
     def test_wifi_measurements_without_a_destination(self):
         def denied(*args):

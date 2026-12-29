@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.7'
+VERSION = '1.8.8'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1007,19 +1007,19 @@ class Radio:
     """Las antenas WiFi de la Box, preguntándole directo al kernel (nl80211): en qué red está cada una y cuándo sale a buscar otras.
     NetworkManager no siempre le contesta a este servicio: corre con un usuario sin nombre, y si la Box no trae cómo ponérselo
     (libnss-systemd), D-Bus lo rechaza."""
-    INTERFACES, SEARCHES, FOUND, CUT, STOP = 5, 33, 34, 35, 114
+    INTERFACES, GONE, SEARCHES, FOUND, CUT, LEFT, STOP = 5, 8, 33, 34, 35, 48, 114
 
-    def __init__(self, group=None):
+    def __init__(self, *groups):
         self.turn, self.s = 0, socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)     # NETLINK_GENERIC
         try:
             self.s.settimeout(2)
             self.s.bind((0, 0))
             info = attrs(self.ask(16, 3, b'\x0c\0\x02\0nl80211\0')[0][4:])                # CTRL_CMD_GETFAMILY
             self.family = struct.unpack('=H', info[1])[0]
-            if group:
-                groups = [attrs(g) for g in attrs(info[7]).values()]
-                number = next(g[2] for g in groups if g[1].rstrip(b'\0') == group)
-                self.s.setsockopt(270, 1, number[:4])           # SOL_NETLINK, NETLINK_ADD_MEMBERSHIP
+            if groups:
+                known = {g[1].rstrip(b'\0'): g[2][:4] for g in map(attrs, attrs(info[7]).values())}
+                for group in groups:
+                    self.s.setsockopt(270, 1, known[group])     # SOL_NETLINK, NETLINK_ADD_MEMBERSHIP
                 self.s.settimeout(None)
         except Exception:
             self.s.close()
@@ -1072,18 +1072,23 @@ class Radio:
                     found[a[4].rstrip(b'\0').decode()] = a[52].decode(), mode == 3
         return found
 
+    def creates(self, device):
+        """Si esa antena puede crear su propio WiFi (el «Hotspot mode» del panel de BELABOX)."""
+        phy = attrs(self.ask(self.family, self.INTERFACES, struct.pack('=HHI', 8, 3, socket.if_nametoindex(device)))[0][4:])[1]
+        return 3 in attrs(attrs(self.ask(self.family, 1, b'\x08\0\x01\0' + phy[:4])[0][4:]).get(32, b''))
+
     def stop(self, index):
         """Que deje la búsqueda y regrese a su red. No todas las antenas saben."""
         self.ask(self.family, self.STOP, struct.pack('=HHI', 8, 3, index), flags=5)
 
     def heard(self):
-        """(qué pasó, en qué antena), conforme pasa."""
+        """(qué pasó, en qué antena, lo demás que dice), conforme pasa."""
         while True:
             for kind, _, _, data in self.parts(self.s.recv(65536)):
-                if kind == self.family and data[0] in (self.SEARCHES, self.FOUND, self.CUT):
-                    index = attrs(data[4:]).get(3)
-                    if index:
-                        yield data[0], struct.unpack('=I', index)[0]
+                if kind == self.family and data[0] in (self.SEARCHES, self.FOUND, self.CUT, self.LEFT):
+                    more = attrs(data[4:])
+                    if more.get(3):
+                        yield data[0], struct.unpack('=I', more[3])[0], more
 
 
 def nets():
@@ -1092,6 +1097,14 @@ def nets():
             return r.nets()
     except (OSError, KeyError, IndexError, struct.error):
         return {}
+
+
+def creates(device):
+    try:
+        with Radio() as r:
+            return r.creates(device)
+    except (OSError, LookupError, struct.error):
+        return False
 
 
 def antenna(device):
@@ -1160,11 +1173,11 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}, nets=lambda: {}):
-        self.places, self.here, self.tries, self.read_nets = places, {}, 0, nets
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}, nets=lambda: {}, creates=lambda device: False):
+        self.places, self.here, self.tries, self.read_nets, self.creates = places, {}, 0, nets, creates
         self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
-        self.radios, self.woken, self.asked, self.met = [], {}, False, set()
+        self.radios, self.woken, self.asked, self.met = [], {}, False, {}
         folder = os.environ.get('STATE_DIRECTORY')
         self.boot = this_boot()
         self.wakefile = folder and self.boot and os.path.join(folder, 'antenas.json')
@@ -1190,7 +1203,7 @@ class Cameras:
     def meet(self, device):
         """La primera vez que se ve, qué antena es."""
         if device not in self.met:
-            self.met.add(device)
+            self.met[device] = self.creates(device)
             log('WiFi %s: antena %s, %s GHz' % (antenna(device), maker(device) or 'sin identificar', self.band(device) or '?'))
 
     def look(self, device):
@@ -1238,7 +1251,8 @@ class Cameras:
             if dev in seen:
                 ssid, own = seen[dev]
                 self.meet(dev)
-                found.append({'ssid': ssid, 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev)})
+                found.append({'ssid': ssid, 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev),
+                              **({'crea': True} if self.met[dev] and not own else {})})
         # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato. Con dos antenas en la misma red, la que no se duerme.
         return sorted(found, key=lambda n: (not n['propio'], n.get('ahorro') is True))[:4] or self.ask()
 
@@ -1910,16 +1924,19 @@ class Searches:
         self.total = 0                  # cuántas hubo con cámaras en esa antena
         self.stubborn = set()           # las antenas que no saben dejarlo
         self.told, self.next = set(), float('-inf')
-        self.fresh = collections.deque(maxlen=50)
+        self.fresh, self.lost = collections.deque(maxlen=50), collections.deque(maxlen=6)
 
     def listen(self):
         """Si no se puede, simplemente no se anota."""
         while True:
             try:
-                with Radio(b'scan') as events, Radio() as orders:
+                with Radio(b'scan', b'mlme') as events, Radio() as orders:
                     self.ready = True
-                    for what, index in events.heard():
-                        self.hear(what, index, orders)
+                    for what, index, more in events.heard():
+                        if what == Radio.LEFT:
+                            self.left(index, more)
+                        else:
+                            self.hear(what, index, orders)
             except (OSError, LookupError, StopIteration, struct.error):
                 self.ready = False
                 time.sleep(60)
@@ -1965,6 +1982,18 @@ class Searches:
                 if e.errno == errno.EOPNOTSUPP:
                     self.stubborn.add(device)
 
+    WHY = {2: 'la conexión ya no valía', 3: 'se salió', 4: 'llevaba rato sin oírla', 5: 'ya no cabe', 6: 'la desconoció', 7: 'la desconoció',
+           8: 'se salió', 14: 'falló la clave', 15: 'falló la clave', 16: 'falló la clave'}
+
+    def left(self, index, more):
+        """Una antena se quedó sin su red. Quién la soltó dice dónde está la falla."""
+        device = self.name(index)
+        if device:
+            code = struct.unpack('=H', more.get(54, bytes(2))[:2])[0]
+            who = 'la sacó el aparato que da el WiFi' if 71 in more else 'la soltó la Belabox: dejó de oír el WiFi' if code == 4 else 'la soltó la Belabox'
+            why = self.WHY.get(code) if 71 in more else None
+            self.lost.append('%s se salió de su WiFi: %s (%s)' % (antenna(device), who, (why + ', ' if why else '') + 'motivo %d' % code))
+
     def during(self, begin, end):
         """Las que coinciden con ese rato: [(antena, cuánto duró)]."""
         spans = [(d, a, b) for d, a, b, _ in list(self.done)] + [(d, a, end) for d, (a, _) in list(self.going.items())]
@@ -1974,6 +2003,8 @@ class Searches:
         """Lo que hay que anotar ahora: la primera en cuanto pasa, y de ahí un resumen cada cinco minutos."""
         lines = ['%s no sabe dejar de buscar otras redes' % antenna(d) for d in sorted(self.stubborn - self.told)]
         self.told |= self.stubborn
+        while self.lost:
+            lines.append(self.lost.popleft())
         if self.fresh and now >= self.next:
             groups = {}
             while self.fresh:
@@ -1987,13 +2018,218 @@ class Searches:
         return lines
 
 
+def gateways(file='/proc/net/route'):
+    """{antena: el aparato que le da el WiFi}: con el teléfono de hotspot, es el teléfono."""
+    found = {}
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        with open(file) as f:
+            for line in f.readlines()[1:]:
+                name, to, by = line.split()[:3]
+                if to == '00000000' and by != to:
+                    found.setdefault(name, socket.inet_ntoa(struct.pack('=I', int(by, 16))))
+    return found
+
+
+class Detours:
+    """Se para el video de una cámara y hay que saber en qué tramo. Por cada antena de la Box que está en ese WiFi se le pregunta a la cámara
+    y al aparato que da la red. Con eso se distingue si falló la antena, el hotspot o la cámara.
+    Si la que falló es la antena y otra de la Box está en el mismo WiFi, esa toma su lugar: contesta desde ahora por la misma dirección.
+    La cámara sigue mandando por la conexión que ya tenía, sin volver a prenderse. Solo se hace si lo pediste, y con el video ya parado.
+    Va en su propio hilo: preguntar tarda, y el video de las demás no espera. No cambia ningún archivo; al reiniciar la Box no queda nada."""
+    TABLE, LATE, AGAIN, KEEP = 7789, 400, 1000, 60000
+    ROUND = .35             # segundos que se espera cada respuesta
+
+    def __init__(self):
+        self.links = lambda: ()     # [(cámara, dirección de la Box, la de la cámara, cuándo se oyó)] de las que mandan video
+        self.allowed = False
+        self.over = {}              # {(dirección de la Box, cámara): (antena que la atiende, última vez que hizo falta)}
+        self.next, self.stuck = {}, {}      # {(dirección de la Box, cámara): (desde cuándo no manda, desde cuándo ya contesta)}
+        self.found = collections.deque(maxlen=20)       # (desde, hasta, qué tramo falló)
+        self.fresh = collections.deque(maxlen=20)       # para la bitácora
+        self.total = 0
+
+    def run(self):
+        self.sweep()
+        while True:
+            time.sleep(.2)
+            try:
+                self.turn()
+            except Exception as e:      # sin esto las cámaras siguen como siempre
+                log('Relevo de antenas: %s: %s' % (type(e).__name__, e), 'Relevo de antenas: %s' % type(e).__name__)
+                time.sleep(5)
+
+    def sweep(self):
+        """Lo que haya quedado de antes, si este proceso se cerró de golpe."""
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            kept = [line.split() for line in self.show('rule', 'show', 'table', str(self.TABLE))]
+            here = [line.split() for line in self.show('route', 'show', 'table', str(self.TABLE))]
+            for own in {w[w.index('from') + 1] for w in kept if 'from' in w}:
+                for device in {w[w.index('dev') + 1] for w in here if 'dev' in w}:
+                    ip('addr', 'del', own + '/32', 'dev', device, must=False)
+            for _ in kept:
+                ip('rule', 'del', 'lookup', str(self.TABLE), must=False)
+            ip('route', 'flush', 'table', str(self.TABLE), must=False)
+
+    @staticmethod
+    def show(*args):
+        r = subprocess.run(['/usr/bin/ip', *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=5)
+        return r.stdout.splitlines()
+
+    def turn(self):
+        now, links = ms(), list(self.links())
+        for key, (device, used) in list(self.over.items()):
+            if any(own == key[0] for _, own, _, _ in links):
+                self.over[key] = device, now
+            elif now - used > self.KEEP:
+                self.undo(key)
+        for kept in (self.next, self.stuck):
+            for key in [k for k in kept if not any(k == x[1:3] for x in links)]:
+                del kept[key]
+        # Con dos paradas a la vez, ninguna espera a que se resuelva la otra.
+        going = [threading.Thread(target=self.watch, args=(now, *x), daemon=True) for x in links if x[1:3] in self.stuck or now - x[3] >= self.LATE]
+        for one in going:
+            one.start()
+        for one in going:
+            one.join()
+
+    def watch(self, now, name, own, peer, heard):
+        key = own, peer
+        late, answered = self.stuck.get(key, (heard, None))
+        if heard != late:
+            del self.stuck[key]         # ya volvió a mandar
+            if answered and heard - answered >= 1000:
+                self.found.append((late, heard, 'La cámara ya contestaba y tardó otros %.1f s en mandar' % ((heard - answered) / 1000)))
+        elif now - heard >= self.LATE and now >= self.next.get(key, 0):
+            try:
+                if self.solve(name, own, peer, heard):
+                    answered = answered or ms()
+            except (OSError, RuntimeError, subprocess.SubprocessError, LookupError, ValueError) as e:       # las cámaras siguen como siempre
+                log('Relevo de antenas: %s: %s' % (type(e).__name__, e), 'Relevo de antenas: %s' % type(e).__name__)
+            self.stuck[key], self.next[key] = (heard, answered), ms() + self.AGAIN
+
+    def around(self, own, peer):
+        """({conexión de la Box en la red de la cámara: su dirección}, la que tiene [own], por la que se le contesta)."""
+        near, home, net = {}, None, peer.rpartition('.')[0]
+        for line in self.show('-o', '-4', 'addr', 'show'):
+            w = line.split()
+            address, _, size = w[3].partition('/')
+            if size != '32':
+                home = w[1] if address == own else home
+                if address.rpartition('.')[0] == net:
+                    near.setdefault(w[1], address)
+        out = next(iter(self.show('route', 'get', peer, 'from', own)), '').split()
+        return near, home, out[out.index('dev') + 1] if 'dev' in out else None
+
+    def solve(self, name, own, peer, heard):
+        """Regresa si la cámara contesta por donde está entrando."""
+        near, home, out = self.around(own, peer)
+        mine = self.over.get((own, peer), (home,))[0]
+        if not near:
+            return False        # viene de otra red
+        doors = {d: g for d, g in gateways().items() if d in near and g.rpartition('.')[0] == peer.rpartition('.')[0] and g != peer}
+        up = {d: a for d, a in near.items() if Searches.linked(d)}
+        cam, door = self.ask(up, peer, doors)
+        if cam and mine in up and not {mine, out} <= cam:       # una respuesta se puede perder: se confirma antes de mover nada
+            for old, new in zip((cam, door), self.ask(up, peer, doors)):
+                old |= new
+        if not any((own, peer, heard) == x[1:] for x in self.links()):
+            return False        # mientras tanto volvió a llegar
+        self.found.append((heard, ms(), self.verdict(mine, out, up, cam, door, doors)))
+        if self.allowed and cam and len(near.keys() | {mine, out}) > 1:
+            best = mine if mine in cam else sorted(cam)[0]
+            if best != mine or out not in cam:
+                self.total += 1
+                self.fresh.append('%s sigue por la antena %s: %s dejó de alcanzarla' % (
+                    name, antenna(best), antenna(next((d for d in (mine, out) if d and d != best), 'la otra'))))
+                self.move(own, peer, best)
+            else:
+                self.greet(own, peer, best)
+        return mine in cam and out in cam
+
+    @staticmethod
+    def verdict(mine, out, up, cam, door, doors):
+        """Qué tramo falló, en palabras."""
+        if mine in cam:
+            return 'La cámara sí contestaba' if out in cam else 'Se le contestaba por %s, que no la alcanzaba' % antenna(out or 'otro lado')
+        said = 'La antena %s ' % antenna(mine) if mine else 'La antena por la que entraba '
+        if mine not in up:
+            return said + 'se quedó sin WiFi' + (' y %s sí alcanzaba a la cámara' % antenna(sorted(cam)[0]) if cam else '')
+        if cam:
+            return said + 'no alcanzaba a la cámara y %s sí' % antenna(sorted(cam)[0])
+        if door:
+            return 'El hotspot contestaba y la cámara no' if mine in door else said + 'no alcanzaba el hotspot y %s sí' % antenna(sorted(door)[0])
+        return 'La Belabox no alcanzaba ni al hotspot ni a la cámara' if doors else 'La cámara no contestaba'
+
+    def ask(self, up, peer, doors):
+        """(antenas por las que contesta la cámara, antenas por las que contesta quien da el WiFi). Se pregunta como el sistema busca a
+        cualquier vecino de la red: contesta el aparato mismo, tenga o no algo que decir."""
+        asked = [(d, peer) for d in up] + [(d, doors[d]) for d in up if d in doors]
+        for device, to in asked:
+            ip('neigh', 'change', to, 'dev', device, 'nud', 'probe', must=False)
+            self.touch(up[device], device, to)
+        got, end = set(), time.monotonic() + self.ROUND
+        while time.monotonic() < end and len(got) < len(asked):
+            time.sleep(.05)
+            for to in {t for _, t in asked}:
+                for line in self.show('neigh', 'show', 'to', to):
+                    w = line.split()
+                    if 'dev' in w and w[-1] == 'REACHABLE':
+                        got.add((w[w.index('dev') + 1], to))
+        return {d for d, to in asked if to == peer and (d, to) in got}, {d for d, to in asked if to != peer and (d, to) in got}
+
+    @staticmethod
+    def touch(own, device, to):
+        """Un paquete que nadie espera, solo para que el sistema tenga que preguntar quién es [to]."""
+        with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setblocking(False)
+            s.sendmsg([b''], [(socket.IPPROTO_IP, 8, struct.pack('=i4s4x', socket.if_nametoindex(device), socket.inet_aton(own)))], 0, (to, 9))    # IP_PKTINFO
+
+    def move(self, own, peer, device):
+        """Lo que la cámara le manda a [own] ahora entra y se contesta por [device]."""
+        before = self.over.get((own, peer))
+        if self.around(own, peer)[1] != device:
+            ip('addr', 'add', own + '/32', 'dev', device, 'noprefixroute', must=False)
+        ip('route', 'replace', peer + '/32', 'dev', device, 'table', str(self.TABLE))
+        if not before:
+            ip('rule', 'add', 'from', own, 'to', peer, 'lookup', str(self.TABLE), 'pref', '90')
+        self.over[own, peer] = device, ms()
+        self.greet(own, peer, device)
+
+    def greet(self, own, peer, device):
+        """La cámara aprende por qué antena se llega a [own] cuando le preguntan desde ahí. Por WiFi esas preguntas se pierden: van tres."""
+        for _ in range(3):
+            ip('neigh', 'del', peer, 'dev', device, must=False)
+            self.touch(own, device, peer)
+            time.sleep(.1)
+
+    def undo(self, key):
+        own, peer = key
+        device, _ = self.over.pop(key)
+        ip('rule', 'del', 'from', own, 'to', peer, 'lookup', str(self.TABLE), must=False)
+        ip('route', 'del', peer + '/32', 'table', str(self.TABLE), must=False)
+        if not any(k[0] == own and d == device for k, (d, _) in self.over.items()):
+            ip('addr', 'del', own + '/32', 'dev', device, must=False)
+
+    def during(self, begin, end):
+        """Qué tramo falló en ese rato, y si la cámara tardó en reaccionar."""
+        texts = [text for a, b, text in list(self.found) if a <= end and b >= begin]
+        first = next((x for x in texts if not x.startswith('La cámara ')), texts[0] if texts else None)
+        last = next((x for x in texts if 'tardó' in x), None)
+        return '. '.join(x for x in (first, last if last != first else None) if x)
+
+    def news(self):
+        while self.fresh:
+            yield self.fresh.popleft()
+
+
 class Stops:
     """Cada vez que deja de llegar video: a cuáles cámaras, cuánto y si en ese momento la Box andaba buscando redes. Con eso se sabe si
     falló una cámara, el hotspot o la antena de la Box."""
     LEAST, REST, EVERY = 1000, 2500, 15000
 
-    def __init__(self, searches):
-        self.searches, self.spans, self.next = searches, [], float('-inf')
+    def __init__(self, searches, where=lambda begin, end: None):
+        self.searches, self.where, self.spans, self.next = searches, where, [], float('-inf')
 
     def add(self, name, begin, end):
         if end - begin >= self.LEAST:
@@ -2024,7 +2260,8 @@ class Stops:
                 text += '. En ese momento buscaba otras redes: ' + ' y '.join('%s (%.1f s)' % (d, much / 1000) for d, much in found)
             elif self.searches.ready:
                 text += '. La Belabox no registró búsquedas en ese lapso'
-            return text
+            where = self.where(begin, end)
+            return text + ('. ' + where if where else '')
 
 
 class Clock:
@@ -4348,7 +4585,9 @@ class Studio:
         self.inset = Inset(self)
         self.searches = Searches()
         self.searches.busy = self.busy
-        self.stops = Stops(self.searches)
+        self.detours = Detours()
+        self.detours.links = self.sending
+        self.stops = Stops(self.searches, self.detours.during)
 
     # --- Entradas ---
 
@@ -4356,6 +4595,15 @@ class Studio:
         """Las direcciones de la Box por las que está entrando video."""
         now = ms()
         return {link.transport.get_extra_info('sockname')[0] for link in list(self.links) if link.camera and now - link.heard < 3000}
+
+    def sending(self):
+        """Las conexiones de las cámaras: [(cámara, dirección de la Box, la de la cámara, cuándo se oyó)]."""
+        found = []
+        for link in list(self.links):
+            camera, own, peer = link.camera, link.transport.get_extra_info('sockname'), link.transport.get_extra_info('peername')
+            if camera and own and peer and own[0] != peer[0]:
+                found.append((camera.key.split('-', 1)[-1], own[0], peer[0], link.heard))
+        return found
 
     def known(self, key):
         return bool(self.token and key not in self.off and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key)
@@ -4980,7 +5228,7 @@ class Studio:
     def notes(self, now):
         """Cada vez que falla el WiFi, lo que haga falta para saber por qué."""
         text = self.stops.look(now, sum(1 for c in self.cameras.values() if c.link and now - c.received < self.stops.LEAST))
-        for line in ([text] if text else []) + self.searches.news(now):
+        for line in ([text] if text else []) + self.searches.news(now) + list(self.detours.news()):
             log(line)
 
     def order(self, m):
@@ -5026,7 +5274,7 @@ class Studio:
         if 'solo' in m:
             self.only = bool(m['solo'])
         if 'despierto' in m:
-            self.searches.avoid = bool(m['despierto'])
+            self.searches.avoid = self.detours.allowed = bool(m['despierto'])
         if 'tapado' in m:
             self.hide(bool(m['tapado']))
         if 'recuadro' in m:
@@ -5082,7 +5330,7 @@ class Studio:
         return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
-                'busquedas': self.searches.total,
+                'busquedas': self.searches.total, 'relevos': self.detours.total,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason,
@@ -5115,6 +5363,7 @@ async def studio(port=Studio.PORT):
     s.alarm = alarm
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
     threading.Thread(target=s.searches.listen, daemon=True).start()
+    threading.Thread(target=s.detours.run, daemon=True).start()
     for height in (1080, 720):
         loop.run_in_executor(None, Cover, height)       # que ya esté hecha cuando la pidas
 
@@ -5914,7 +6163,7 @@ async def main(a):
     server.video = Video(server.folder)
     server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
-    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places, nets=nets)))
+    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places, nets=nets, creates=creates)))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))

@@ -4,12 +4,12 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Para probar **1.8.7**, copia el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.8.7.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
+Para probar **1.8.8**, usa el botón **Actualizar Belabox** de la app 0.6.169 o posterior. También puedes copiar el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.8.8.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
 
-    sudo sh tq-link-1.8.7.sh
+    sudo sh tq-link-1.8.8.sh
     tq-link --version
 
-Comprueba que diga `1.8.7`. La app 0.6.167 es compatible. Su botón **Actualizar Belabox** ofrece la 1.8.6 y el de la 0.6.158 ofrece la 1.6.0. Usa el archivo de esta versión tanto para instalar como para regresar. La versión de `main` es anterior y carece del recuadro.
+Comprueba que diga `1.8.8`. Las apps 0.6.167 y 0.6.168 son compatibles. El botón **Actualizar Belabox** de cada app ofrece la versión que salió con ella. Usa el archivo de esta versión tanto para instalar como para regresar. La versión de `main` es anterior y carece del recuadro.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
@@ -42,7 +42,9 @@ En **Ajustes** de cada cámara eliges:
 - **Resolución y Mbps** (de 1 a 20), con la cámara apagada. Es lo que va de la cámara a BELABOX; lo que sale a tu directo lo decide BELABOX. Los del dron se ponen en DJI Fly.
 - **Búfer** (de 0 a 5 segundos), cuando quieras. Guardar ese tanto de video puede cubrir un retraso de la red, a cambio de esa demora. Desde la 1.8.7, si tras una pausa llega primero toda la voz o todo el video, la Box intercala las dos pistas según su hora RTMP y conserva el orden dentro de cada una. Si una cámara va adelantada de las otras, súbele el suyo.
 - **WiFi de la Belabox siempre atento.** Solo aparece si la antena por la que entran tus cámaras ahorra energía o sale a buscar otras redes: las dos cosas pueden entregar el video a tirones. Con poca señal (menos de −70 dBm) el sistema busca otras redes cada 30 segundos. Viene apagado. Al prenderlo la antena no ahorra energía y se cancela cada búsqueda mientras entra video por ahí. Si pierde su red la busca como siempre. Desde la 1.8.7, al apagar la opción se restaura el ahorro solo en las antenas donde TQ Link lo desactivó. La Box recuerda esas antenas en su carpeta privada aunque se reinicie el servicio. El registro caduca al reiniciar la Box. No todas las antenas lo permiten y en ese caso lo dice en la bitácora. Mientras esté prendido y haya cámaras, el panel de BELABOX puede enseñar una lista de redes vieja.
-- **Por qué se paró el video.** Cada pausa de más de un segundo queda en la bitácora: de cuáles cámaras, cuánto duró y si en ese momento la Belabox buscaba otras redes. Si se paran todas a la vez y la Belabox no buscaba, revisa el teléfono que da el hotspot.
+- **Por qué se paró el video.** Cada pausa de más de un segundo queda en la bitácora: de cuáles cámaras, cuánto duró y si en ese momento la Belabox buscaba otras redes. Si se paran todas a la vez y la Belabox no buscaba, revisa el teléfono que da el hotspot. Desde la 1.8.8, medio segundo después de que se para una cámara la Box le pregunta a ella y al aparato que da el WiFi, por cada antena. Con eso anota qué tramo falló: la antena, el hotspot o la cámara. También anota cuándo una antena se sale de su WiFi y quién la soltó.
+- **Dos antenas en el mismo WiFi.** Con «WiFi de la Belabox siempre atento» prendido, si la antena por la que entra una cámara deja de alcanzarla y la otra sí la alcanza, la otra toma su lugar. Contesta por la misma dirección, así que la cámara sigue con la conexión que ya tenía y no hay que volver a prenderla. En una máquina virtual con NetworkManager, una antena sorda durante 30 segundos dejó 3.3 segundos sin video en lugar de 54. No sirve de nada si falla el hotspot completo. Agrega una regla y una ruta temporales (tabla 7789) y las quita un minuto después de que se va la cámara.
+- **Mejor: que las cámaras entren directo a la Belabox.** Por el hotspot de un teléfono el video hace dos viajes por WiFi, de la cámara al teléfono y del teléfono a la Box. Con dos antenas, una puede crear su propio WiFi (botón «Hotspot mode» del panel de BELABOX) y la otra seguir en el hotspot. La app lo sugiere cuando se puede.
 - **Que crezca solo** (apagado de fábrica). Cuando el video llega más tarde que el búfer elegido, la Box le suma lo que hizo falta, hasta 2 segundos, para que el siguiente tirón igual ya no se note. Después de 3 minutos sin necesitarlo lo devuelve de a poco. Mientras crece, esa cámara se atrasa respecto a las demás: con la voz fija en otra, los labios se pueden desfasar.
 
 **Dron, OBS u otra cámara RTMP:** en **Cámaras** toca **Agregar dron o cámara RTMP**. La app te da la dirección (y un QR) para escribirla en DJI Fly. El control del dron debe estar en el mismo WiFi. Tiene que mandar H.264; con H.265 la app te avisa.
@@ -105,10 +107,10 @@ Pruébala fuera de un directo y conserva el instalador. La primera vez que arran
 
 Con el PiP habitual, la Box comprime la mezcla en H.264, la envía al puerto local 1935 y vuelve a abrirla para codificar el directo. En la prueba, el mezclador entrega la imagen ya preparada y el sonido por memoria compartida. BELABOX hace la compresión final. Las entradas de las cámaras siguen en 1937 y se manejan con los mismos controles de Android.
 
-1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.8.7.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
+1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.8.8.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
 2. Enciende las cámaras con TQ Link y espera a que llegue su video. Actualiza el panel de BELABOX y elige **TQ Link directo 1080p30** en los perfiles personalizados. Haz una transmisión de prueba a tu monitor. Si el perfil no aparece, vuelve al modo normal.
 3. Con las dos a 1080p, 6 Mbps y el mismo búfer, graba una palmada, mueve las manos en ambas tomas y cambia de cámara diez veces. Prueba apagar y prender el recuadro. Desconecta y reconecta solo la pequeña, después prueba el dron en grande. Revisa la grabación y el Registro del PiP. Compara con RTMP a los mismos ajustes, en especial las imágenes nuevas, las pausas y la sincronía de la voz.
-4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.8.7.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
+4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.8.8.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
 
 **Límites.** La imagen se mantiene en 1920 × 1080 a 30 fps incluso con una sola cámara o una entrada de 720p. Se procesa audio AAC-LC mono o estéreo y se entrega sonido estéreo de 48 kHz. Si falta audio válido, se genera silencio. Las conexiones locales bajo `/run/tq-programa` son privadas para root y requieren que el codificador las pueda leer. Una confirmación significa que se entregó el cuadro a la salida local. La vista de OBS permite verificar que el codificador lo está leyendo.
 
@@ -116,7 +118,7 @@ En la bitácora busca «Lectores locales». Es normal que diga «sin lector» an
 
 El mezclador sigue activo al apagar el recuadro. Si pierde la pequeña intenta recuperarla sola. Desde la 1.7.1, BELABOX no lee del mezclador sino de un programa chico aparte, `tq-salida`. Si el mezclador truena o se reinicia TQ Link, ese programa sigue mandando la última imagen y silencio hasta 20 segundos, y el codificador no se entera. Mientras no haya imagen se reintenta cada 2 segundos como máximo. Si apagas todas las cámaras o se agota la espera, se cierra la conexión de memoria para que entre tu pantalla de espera. Puede ser necesario iniciar otra vez la transmisión de prueba tras recuperar el video. Cambiar el perfil en BELABOX requiere detener la transmisión. Mantén el modo habitual para directos importantes hasta validar todo esto en tu Orange Pi.
 
-**Opción avanzada.** `sudo sh tq-link-1.8.7.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
+**Opción avanzada.** `sudo sh tq-link-1.8.8.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
 
 ### Si vuelve a fallar
 
@@ -170,7 +172,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Al actualizar se guarda el programa anterior. Si la nueva versión te falla y el instalador confirmó que guardó la anterior, puedes regresar sin internet y conservar tus ajustes. **Regresar quita el perfil de salida directa.** Si lo usas, primero detén la transmisión y selecciona `h265_rtmp_localhost_publish_live_30fps` en BELABOX.
 
-    sudo sh tq-link-1.8.7.sh regresar
+    sudo sh tq-link-1.8.8.sh regresar
 
 Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
 
@@ -178,7 +180,7 @@ Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva,
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.8.7.sh quitar
+    sudo sh tq-link-1.8.8.sh quitar
 
 ## Ver qué hace
 
