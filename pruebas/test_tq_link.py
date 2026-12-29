@@ -409,20 +409,20 @@ class Cams(unittest.TestCase):
         cams = tq.Cameras(self.cards, lambda: self.xml, lambda dev: 5, lambda dev: {'ahorro': saves[dev]}, power, lambda: want[0])
         tq.log.heard = diary.append
         self.addCleanup(setattr, tq.log, 'heard', None)
-        seen = lambda now: {n['propio']: n['ahorro'] for n in cams.read(now, False)['redes']}
-        self.assertEqual(seen(0), {True: True, False: True})
-        self.assertEqual(seen(20), {True: True, False: True})
+        seen = lambda now: {n['propio']: n.get('ahorro') for n in cams.read(now, False)['redes']}
+        self.assertEqual(seen(0), {True: None, False: True})    # el que crea la Box no se duerme: ella lo mantiene
+        self.assertEqual(seen(20), {True: None, False: True})
         self.assertFalse(orders)                                # si no lo pides no se toca nada
         want[0] = True
-        self.assertEqual(seen(21), {True: True, False: False})  # luego luego, y el WiFi que crea la Box ni se toca
+        self.assertEqual(seen(21), {True: None, False: False})  # luego luego, y el WiFi que crea la Box ni se toca
         self.assertEqual(orders, [('wlan0', False)])
         seen(40)
         self.assertEqual(len(orders), 1)
         saves['wlan0'] = True                                   # se reconectó y el sistema se lo volvió a poner
-        self.assertEqual(seen(60), {True: True, False: False})
+        self.assertEqual(seen(60), {True: None, False: False})
         self.assertEqual((len(orders), len(diary)), (2, 1))
         want[0] = False
-        self.assertEqual(seen(61), {True: True, False: True})   # queda como estaba
+        self.assertEqual(seen(61), {True: None, False: True})   # queda como estaba
         self.assertEqual(orders[-1], ('wlan0', True))
         seen(80)
         self.assertEqual(len(orders), 3)
@@ -432,7 +432,7 @@ class Cams(unittest.TestCase):
         seen(0)
         self.assertEqual(len(orders), 3)
         want[0] = False
-        self.assertEqual(seen(1), {True: True, False: False})
+        self.assertEqual(seen(1), {True: None, False: False})
         self.assertEqual(len(orders), 3)
         # Una antena que no se deja: se dice la verdad y no se apunta como hecho
         saves['terco'], want[0] = True, True
@@ -459,7 +459,7 @@ class Cams(unittest.TestCase):
                 want, boot = [True], ['boot1']
                 def receiver():
                     return tq.Cameras(places=lambda: {'wlan0': '10.0.0.2', 'wlan1': '10.0.0.3'},
-                                      nets=lambda: {d: ('prueba', False) for d in saves}, band=lambda dev: 5,
+                                      nets=lambda: {d: ('prueba', False, 5) for d in saves}, band=lambda dev: 5,
                                       air=lambda dev: {'ahorro': saves[dev]}, power=saves.__setitem__, awake=lambda: want[0])
                 with unittest.mock.patch.dict(os.environ, STATE_DIRECTORY=folder), \
                      unittest.mock.patch.object(tq, 'this_boot', lambda: boot[0]), \
@@ -478,7 +478,7 @@ class Cams(unittest.TestCase):
 
     def test_asks_the_kernel_before_networkmanager(self):
         here = {'wlan0': '192.168.43.7', 'wlan1': '192.168.43.9', 'wlan2': '10.42.0.1', 'wlan3': '10.0.0.5'}
-        nets = {'wlan0': ('POCO ñ', False), 'wlan1': ('POCO ñ', False), 'wlan2': ('BELABOX', True), 'wlan9': ('sin dirección', False)}
+        nets = {'wlan0': ('POCO ñ', False, 5), 'wlan1': ('POCO ñ', False, None), 'wlan2': ('BELABOX', True, 2.4), 'wlan9': ('sin dirección', False, 5)}
         saves, diary = {'wlan0': True, 'wlan1': False, 'wlan2': True}, []
         tq.log.heard = diary.append
         self.addCleanup(setattr, tq.log, 'heard', None)
@@ -487,6 +487,7 @@ class Cams(unittest.TestCase):
         # Primero la que crea la Box. Con dos antenas en la misma red, la que no se duerme.
         self.assertEqual([(n['ssid'], n['ip'], n['propio']) for n in found['redes']],
                          [('BELABOX', '10.42.0.1', True), ('POCO ñ', '192.168.43.9', False), ('POCO ñ', '192.168.43.7', False)])
+        self.assertEqual([n['ghz'] for n in found['redes']], [2.4, 5, 5])
         self.assertFalse(self.asked)                    # a NetworkManager ni se le pregunta
         self.assertEqual(len(diary), 3)
         cams.read(20, False)
@@ -496,6 +497,29 @@ class Cams(unittest.TestCase):
         self.assertEqual((tq.antenna('wlan0'), tq.antenna('wlx00c0cab1c2d3')), ('wlan0', 'wlx…d3'))
         self.assertIsNone(tq.maker('no-existe'))
         self.assertIsInstance(tq.nets(), dict)
+
+    def test_tells_the_country_only_if_needed(self):
+        for allowed, helps in (('si', True), ('pais', True), ('pais', False)):
+            with self.subTest(allowed=allowed, helps=helps):
+                can, place, told, diary = {'crea': True, 'cinco': allowed}, [None], [], []
+
+                def settle(code):
+                    told.append(code)
+                    if helps:
+                        can['cinco'] = 'si'
+                    return helps
+                with unittest.mock.patch.object(tq, 'log', lambda text, *_: diary.append(text)):
+                    cams = tq.Cameras(self.cards, band=lambda dev: 5, air=lambda dev: {}, places=lambda: {'wlan0': '192.168.43.7'},
+                                      nets=lambda: {'wlan0': ('POCO', False, 5)}, creates=lambda dev: dict(can), country=lambda: place[0],
+                                      settle=settle, antennas=lambda: ['wlan0', 'wlan1'])
+                    seen = lambda now: cams.read(now, False)['redes'][0]['cinco']
+                    self.assertEqual((seen(0), told), (allowed, []))        # sin que lo pidas no se toca nada
+                    place[0] = 'MX'
+                    self.assertEqual(seen(1), 'si' if helps else 'pais')    # luego luego
+                    for now in range(2, 90):
+                        cams.read(now, False)
+                    self.assertEqual(told, ['MX'] if allowed == 'pais' else [])     # una vez, aunque no sirva
+                    self.assertEqual([x for x in diary if 'país' in x], ['Se le dijo al WiFi en qué país está: MX' + ('' if helps else '. No lo aceptó')] if told else [])
 
     def test_talks_to_the_kernel(self):
         def field(kind, data):
@@ -508,7 +532,7 @@ class Cams(unittest.TestCase):
         test, sent = self, []
 
         class Fake:
-            answers, options = [], []
+            answers, options, closed = [], [], ()
 
             def __init__(self, *kind):
                 test.assertEqual(kind, (tq.socket.AF_NETLINK, tq.socket.SOCK_RAW, 16))
@@ -519,12 +543,19 @@ class Cams(unittest.TestCase):
                 if data[16] == 3:
                     self.answers = [message(28, turn, head + field(1, struct.pack('=H', 28)) + field(7, group))]
                 elif data[16] == 1:
-                    modes = field(2, b'') + (field(3, b'') if data[-4:] == b'\6\0\0\0' else b'')
-                    self.answers = [message(28, turn, head + field(1, data[-4:]) + field(32 | 0x8000, modes))]
+                    modes = field(2, b'') + (field(3, b'') if data[-4:] != b'\7\0\0\0' else b'')
+                    channel = lambda n, mhz, *no: field(n, field(1, struct.pack('=I', mhz)) + b''.join(field(k, b'') for k in no))
+                    five = channel(0, 5170, 2) + channel(1, 5180, *Fake.closed) + channel(2, 5745)
+                    bands = field(0, field(1, channel(0, 2412))) + (field(1, field(1, five)) if data[-4:] != b'\x08\0\0\0' else b'')
+                    self.answers = [message(28, turn, head + field(1, data[-4:]) + field(32 | 0x8000, modes) + field(22, bands))]
+                elif data[16] == 17:
+                    one = lambda n, *level: message(28, turn, head + field(3, data[-4:]) + field(6, bytes([2, 0, 0, 0, 0, n]))
+                                                    + field(21, field(1, bytes(4)) + b''.join(field(7, struct.pack('=b', x)) for x in level)), 2)
+                    self.answers = [one(9, -61) + one(10) + message(3, turn, bytes(4), 2)]
                 elif data[16] == 5 and data[4:8] == struct.pack('=HH', 28, 1):
                     self.answers = [message(28, turn, head + field(3, data[-4:]) + field(1, struct.pack('=I', data[-4] + 4)))]
                 elif data[16] == 5:
-                    one = lambda n, name, mode, *ssid: message(28, turn, head + field(3, struct.pack('=I', n)) + field(4, name + b'\0')
+                    one = lambda n, name, mode, *ssid: message(28, turn, head + field(3, struct.pack('=I', n)) + field(4, name + b'\0') + (field(38, struct.pack('=I', 5180)) if mode == 3 else b'')
                                                                + field(5, struct.pack('=I', mode)) + b''.join(field(52, s) for s in ssid), 2)
                     self.answers = [one(2, b'wlan0', 2, 'Casa ñ'.encode()) + one(3, b'wlan1', 2) + one(4, b'ap0', 3, b'BELABOX'),
                                     one(5, b'wlan2', 2, b'\xff\xfe') + one(6, b'mon0', 6, b'x') + message(3, turn, bytes(4), 2)]
@@ -541,9 +572,19 @@ class Cams(unittest.TestCase):
             with tq.Radio(b'scan') as r:
                 self.assertEqual(r.family, 28)
                 self.assertEqual(Fake.options, [(270, 1, struct.pack('=I', 7))])
-                self.assertEqual(r.nets(), {'wlan0': ('Casa ñ', False), 'ap0': ('BELABOX', True)})
-                with unittest.mock.patch.object(tq.socket, 'if_nametoindex', {'wlan0': 2, 'wlan1': 3}.get):
-                    self.assertEqual((r.creates('wlan0'), r.creates('wlan1')), (True, False))
+                self.assertEqual(r.nets(), {'wlan0': ('Casa ñ', False, None), 'ap0': ('BELABOX', True, 5)})
+                with unittest.mock.patch.object(tq.socket, 'if_nametoindex', {'wlan0': 2, 'wlan1': 3, 'wlan2': 4}.get):
+                    self.assertEqual([r.creates(d) for d in ('wlan0', 'wlan1', 'wlan2')], [{'crea': True, 'cinco': 'si'}, {}, {'crea': True, 'cinco': 'no'}])
+                    for Fake.closed in ((2,), (3,)):        # el primero que usaría NetworkManager está cerrado, aunque 5745 no
+                        self.assertEqual(r.creates('wlan0')['cinco'], 'pais')
+                    self.assertEqual(r.guests('wlan0'), {'020000000009': -61, '02000000000a': None})
+                    with open(os.path.join(tempfile.mkdtemp(), 'arp'), 'w') as f:
+                        f.write('IP address HW type Flags HW address Mask Device\n10.42.0.21 0x1 0x2 02:00:00:00:00:09 * ap0\n'
+                                '10.42.0.22 0x1 0x2 02:00:00:00:00:09 * wlan0\n10.42.0.23 0x1 0x0 00:00:00:00:00:00 * ap0\n')
+                    with unittest.mock.patch.object(tq.socket, 'if_nametoindex', {'ap0': 4}.get):
+                        self.assertEqual(tq.guests(f.name), {'10.42.0.21': ('ap0', '020000000009', -61)})
+                r.country('MX')
+                self.assertEqual(sent[-1][4:8] + sent[-1][16:], struct.pack('=HHBBHHH4s', 28, 5, 27, 1, 0, 7, 33, b'MX'))
                 r.stop(2)
                 self.assertEqual(sent[-1][4:8] + sent[-1][16:], struct.pack('=HHBBHHHI', 28, 5, 114, 1, 0, 8, 3, 2))
                 with self.assertRaises(OSError) as e:
@@ -675,6 +716,24 @@ class Cams(unittest.TestCase):
                         d.turn()
                         self.assertEqual(d.during(10000, 14000), 'La cámara sí contestaba. La cámara ya contestaba y tardó otros 3.1 s en mandar')
                         self.assertEqual(d.stuck, {})
+
+    def test_a_camera_in_the_own_wifi(self):
+        OWN, CAM = '10.42.0.1', '10.42.0.21'
+        here = {'aa': -83}
+        for case, text in (('far', 'La cámara no contestaba (su última señal: -83 dBm)'), ('left', 'La cámara se salió del WiFi de la Belabox (su última señal: -80 dBm)'),
+                           ('unknown', 'La cámara no contestaba')):
+            with self.subTest(case=case):
+                d, clock = tq.Detours(), [10000]
+                d.links = lambda: [('d1', OWN, CAM, 10000)]
+                d.signal = {CAM: ('ap0', 'aa', -80)}
+                d.staying = lambda device: {'far': here, 'left': {}, 'unknown': None}[case]
+                d.around = lambda own, peer: ({'ap0': OWN}, 'ap0', 'ap0')
+                d.ask = lambda up, peer, by: (set(), set())
+                with unittest.mock.patch.object(tq, 'ms', lambda: clock[0]), unittest.mock.patch.object(tq.Searches, 'linked', lambda dev: True), \
+                     unittest.mock.patch.object(tq, 'gateways', dict):
+                    clock[0] = 10500
+                    d.turn()
+                    self.assertEqual(d.during(10000, 10500), text)
 
     def test_takeover_is_undone(self):
         A, B, CAM, OTHER = '192.168.43.7', '192.168.43.9', '192.168.43.21', '192.168.43.22'

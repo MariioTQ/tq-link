@@ -1950,6 +1950,32 @@ class Telling(unittest.TestCase):
             self.assertFalse(tq.Video(folder).awake())
             r.s.order({'despierto': True})                  # al proceso de video no le dice nada
 
+    def test_remembers_the_country(self):
+        with tempfile.TemporaryDirectory() as folder:
+            r = Rig(aire=A)
+            r.run(1)
+            v = tq.Video(folder)
+            v.hear(r.s.report())
+            self.assertNotIn('pais', v.message())
+            for wrong in ('mx', 'MEX', 'M', 5, None, 'M1'):
+                v.ask('tel', {'pais': wrong})
+            self.assertIsNone(v.country())
+            v.ask('tel', {'pais': 'MX'})
+            self.assertEqual((tq.Video(folder).country(), v.message()['pais']), ('MX', 'MX'))
+
+    def test_says_how_strong_a_camera_arrives(self):
+        r = Rig(aire=A)
+        r.cam(A)
+        r.run(1)
+        entry = lambda: next(e for e in r.s.report()['entradas'] if e['k'] == A)
+        self.assertNotIn('dbm', entry())                # por el hotspot de otro aparato no se sabe
+        c = r.s.cameras[A]
+        c.link.transport.get_extra_info = {'peername': ('10.42.0.21', 5000), 'sockname': ('10.42.0.1', 1937)}.get
+        r.s.detours.signal = {'10.42.0.21': ('ap0', 'aa', -71)}
+        self.assertEqual(entry()['dbm'], -71)
+        r.s.detours.signal = {'10.42.0.21': ('ap0', 'aa', None)}
+        self.assertNotIn('dbm', entry())
+
     def test_says_it_when_the_picture_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             video, told = tq.Video(folder), []

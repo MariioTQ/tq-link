@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.8'
+VERSION = '1.8.9'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1062,20 +1062,45 @@ class Radio:
                     return found
 
     def nets(self):
-        """{antena: (nombre de la red, si la crea la Box)} de las que están en una."""
+        """{antena: (nombre de la red, si la crea la Box, en qué banda)} de las que están en una."""
         found = {}
         for data in self.ask(self.family, self.INTERFACES, flags=0x301):
             a = attrs(data[4:])
             mode = struct.unpack('=I', a.get(5, bytes(4)))[0]
             with contextlib.suppress(UnicodeDecodeError):
                 if a.get(4) and a.get(52) and mode in (2, 3):       # conectada a una red, o creando la suya
-                    found[a[4].rstrip(b'\0').decode()] = a[52].decode(), mode == 3
+                    mhz = struct.unpack('=I', a.get(38, bytes(4)))[0]
+                    found[a[4].rstrip(b'\0').decode()] = a[52].decode(), mode == 3, 2.4 if 2000 < mhz < 3000 else 5 if 4900 < mhz < 7200 else None
         return found
 
+    FIVE = 5180, 5200, 5220, 5745, 5765, 5785, 5805
+
     def creates(self, device):
-        """Si esa antena puede crear su propio WiFi (el «Hotspot mode» del panel de BELABOX)."""
+        """Si esa antena puede crear su propio WiFi (el «Hotspot mode» del panel de BELABOX) y si puede ser de 5 GHz: 'si', 'no', o 'pais' si
+        el sistema no lo deja. Sin saber en qué país está, Linux no deja estrenar un canal de 5 GHz. NetworkManager usa siempre el primero
+        de [FIVE] que la antena conozca, así que se ve ese."""
         phy = attrs(self.ask(self.family, self.INTERFACES, struct.pack('=HHI', 8, 3, socket.if_nametoindex(device)))[0][4:])[1]
-        return 3 in attrs(attrs(self.ask(self.family, 1, b'\x08\0\x01\0' + phy[:4])[0][4:]).get(32, b''))
+        info = attrs(self.ask(self.family, 1, b'\x08\0\x01\0' + phy[:4])[0][4:])
+        if 3 not in attrs(info.get(32, b'')):
+            return {}
+        for group in attrs(info.get(22, b'')).values():
+            for channel in map(attrs, attrs(attrs(group).get(1, b'')).values()):
+                if struct.unpack('=I', channel.get(1, bytes(4)))[0] in self.FIVE:
+                    return {'crea': True, 'cinco': 'pais' if channel.keys() & {2, 3} else 'si'}       # apagado, o solo se puede oír
+        return {'crea': True, 'cinco': 'no'}
+
+    def country(self, code):
+        """En qué país está la Box, para saber qué canales puede usar. Dura hasta que se apague."""
+        self.ask(self.family, 27, struct.pack('=HH4s', 7, 33, code.encode('ascii')), flags=5)
+
+    def guests(self, device):
+        """{dirección de la antena: con cuánta señal llega} de los aparatos que están en el WiFi que crea [device]."""
+        found = {}
+        for data in self.ask(self.family, 17, struct.pack('=HHI', 8, 3, socket.if_nametoindex(device)), flags=0x301):
+            a = attrs(data[4:])
+            level = attrs(a.get(21, b'')).get(7)
+            found[a[6].hex()] = struct.unpack('=b', level[:1])[0] if level else None
+        return found
 
     def stop(self, index):
         """Que deje la búsqueda y regrese a su red. No todas las antenas saben."""
@@ -1104,7 +1129,43 @@ def creates(device):
         with Radio() as r:
             return r.creates(device)
     except (OSError, LookupError, struct.error):
+        return {}
+
+
+def country(code):
+    try:
+        with Radio() as r:
+            r.country(code)
+        return True
+    except (OSError, LookupError, struct.error):
         return False
+
+
+def antennas(root='/sys/class/net'):
+    with contextlib.suppress(OSError):
+        return [d for d in sorted(os.listdir(root)) if os.path.exists('%s/%s/phy80211' % (root, d))]
+    return []
+
+
+def guests(neighbours='/proc/net/arp'):
+    """{dirección: (antena de la Box, la del aparato, con cuánta señal llega)} de los que están en el WiFi que crea la Box."""
+    try:
+        with Radio() as r:
+            here = {(d, mac): level for d, net in r.nets().items() if net[1] for mac, level in r.guests(d).items()}
+        with open(neighbours) as f:
+            rows = [(w[0], (w[5], w[3].replace(':', ''))) for w in map(str.split, f.readlines()[1:]) if len(w) > 5] if here else []
+        return {ip: (*who, here[who]) for ip, who in rows if who in here}
+    except (OSError, LookupError, struct.error):
+        return {}
+
+
+def staying(device):
+    """{antena del aparato: su señal} de los que siguen en el WiFi que crea [device], o None si no se pudo saber."""
+    try:
+        with Radio() as r:
+            return r.guests(device)
+    except (OSError, LookupError, struct.error):
+        return None
 
 
 def antenna(device):
@@ -1173,11 +1234,13 @@ class Cameras:
     La clave del WiFi no se lee ni se manda: se escribe una vez en la app."""
     APP, NAME, PORT = 'publish', 'live', 1935
 
-    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}, nets=lambda: {}, creates=lambda device: False):
+    def __init__(self, nmcli=nmcli, stats=stats, band=band, air=air, power=power, awake=lambda: False, places=lambda: {}, nets=lambda: {}, creates=lambda device: {},
+                 country=lambda: None, settle=country, antennas=antennas):
         self.places, self.here, self.tries, self.read_nets, self.creates = places, {}, 0, nets, creates
+        self.country, self.settle, self.antennas, self.settled, self.told = country, settle, antennas, None, None
         self.nmcli, self.stats, self.band, self.air, self.power, self.awake = nmcli, stats, band, air, power, awake
         self.next, self.nets, self.before = float('-inf'), [], None
-        self.radios, self.woken, self.asked, self.met = [], {}, False, {}
+        self.radios, self.woken, self.asked, self.met = [], {}, False, set()
         folder = os.environ.get('STATE_DIRECTORY')
         self.boot = this_boot()
         self.wakefile = folder and self.boot and os.path.join(folder, 'antenas.json')
@@ -1203,7 +1266,7 @@ class Cameras:
     def meet(self, device):
         """La primera vez que se ve, qué antena es."""
         if device not in self.met:
-            self.met[device] = self.creates(device)
+            self.met.add(device)
             log('WiFi %s: antena %s, %s GHz' % (antenna(device), maker(device) or 'sin identificar', self.band(device) or '?'))
 
     def look(self, device):
@@ -1249,10 +1312,10 @@ class Cameras:
         found, seen = [], self.read_nets()
         for dev, ip in sorted(self.places().items()):
             if dev in seen:
-                ssid, own = seen[dev]
+                ssid, own, ghz = seen[dev]
                 self.meet(dev)
-                found.append({'ssid': ssid, 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev),
-                              **({'crea': True} if self.met[dev] and not own else {})})
+                found.append({'ssid': ssid, 'ip': ip, 'propio': own, 'ghz': ghz or self.band(dev), **({} if own else self.look(dev)),
+                              **{k: v for k, v in self.creates(dev).items() if k == 'cinco' or not own}})
         # Primero el WiFi que crea la Box: ahí las cámaras no dependen de otro aparato. Con dos antenas en la misma red, la que no se duerme.
         return sorted(found, key=lambda n: (not n['propio'], n.get('ahorro') is True))[:4] or self.ask()
 
@@ -1268,7 +1331,7 @@ class Cameras:
             ip = address[0].split(' ')[0].split('/')[0] if address else ''
             if info and info[0] and ip:
                 own = len(info) > 1 and info[1] == 'ap'
-                found.append({'ssid': info[0], 'ip': ip, 'propio': own, 'ghz': self.band(dev), **(self.air if own else self.look)(dev)})
+                found.append({'ssid': info[0], 'ip': ip, 'propio': own, 'ghz': self.band(dev), **({} if own else self.look(dev))})
         return sorted(found, key=lambda n: not n['propio'])[:4]
 
     def video(self, now):
@@ -1291,9 +1354,14 @@ class Cameras:
     def read(self, now, video=True):
         # Al reiniciarse el hotspot la dirección es otra: las cámaras no pueden esperar 15 s para saber a cuál mandar.
         here = self.places()
-        if now >= self.next or here != self.here or self.awake() != self.asked:
+        if now >= self.next or here != self.here or self.awake() != self.asked or self.country() != self.told:
             self.tries = 0 if here != self.here else self.tries
-            self.next, self.asked, self.here = now + 15, self.awake(), here
+            self.next, self.asked, self.here, self.told = now + 15, self.awake(), here, self.country()
+            place = self.country()
+            if place and place != self.settled and any(self.creates(d).get('cinco') == 'pais' for d in self.antennas()):
+                self.settled = place
+                log('Se le dijo al WiFi en qué país está: %s%s' % (place, '' if self.settle(place) else '. No lo aceptó'))
+                self.next = now + 2     # el sistema tarda un momento en abrir los canales
             try:
                 self.nets = self.wifis()
             except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
@@ -2047,6 +2115,7 @@ class Detours:
         self.found = collections.deque(maxlen=20)       # (desde, hasta, qué tramo falló)
         self.fresh = collections.deque(maxlen=20)       # para la bitácora
         self.total = 0
+        self.guests, self.staying, self.signal, self.when = guests, staying, {}, 0      # {cámara: cómo llega} al WiFi que crea la Box, y cuándo se vio
 
     def run(self):
         self.sweep()
@@ -2054,6 +2123,10 @@ class Detours:
             time.sleep(.2)
             try:
                 self.turn()
+                if ms() - self.when >= 3000:
+                    self.when = ms()
+                    here = {x[2] for x in self.links()}
+                    self.signal = {k: v for k, v in {**self.signal, **self.guests()}.items() if k in here} if here else {}
             except Exception as e:      # sin esto las cámaras siguen como siempre
                 log('Relevo de antenas: %s: %s' % (type(e).__name__, e), 'Relevo de antenas: %s' % type(e).__name__)
                 time.sleep(5)
@@ -2135,7 +2208,7 @@ class Detours:
                 old |= new
         if not any((own, peer, heard) == x[1:] for x in self.links()):
             return False        # mientras tanto volvió a llegar
-        self.found.append((heard, ms(), self.verdict(mine, out, up, cam, door, doors)))
+        self.found.append((heard, ms(), (None if cam else self.gone(peer)) or self.verdict(mine, out, up, cam, door, doors)))
         if self.allowed and cam and len(near.keys() | {mine, out}) > 1:
             best = mine if mine in cam else sorted(cam)[0]
             if best != mine or out not in cam:
@@ -2146,6 +2219,15 @@ class Detours:
             else:
                 self.greet(own, peer, best)
         return mine in cam and out in cam
+
+    def gone(self, peer):
+        """Una cámara en el WiFi que crea la Box no contesta: si sigue ahí, con cuánta señal, o si se salió."""
+        device, mac, level = self.signal.get(peer, (None,) * 3)
+        here = device and self.staying(device)
+        if here is not None and device:
+            text = 'La cámara no contestaba' if mac in here else 'La cámara se salió del WiFi de la Belabox'
+            level = here.get(mac) or level
+            return text + (' (su última señal: %d dBm)' % level if level else '')
 
     @staticmethod
     def verdict(mine, out, up, cam, door, doors):
@@ -2214,7 +2296,7 @@ class Detours:
     def during(self, begin, end):
         """Qué tramo falló en ese rato, y si la cámara tardó en reaccionar."""
         texts = [text for a, b, text in list(self.found) if a <= end and b >= begin]
-        first = next((x for x in texts if not x.startswith('La cámara ')), texts[0] if texts else None)
+        first = next((x for x in texts if not x.startswith('La cámara ')), None) or next((x for x in texts if 'se salió' in x), texts[0] if texts else None)
         last = next((x for x in texts if 'tardó' in x), None)
         return '. '.join(x for x in (first, last if last != first else None) if x)
 
@@ -4605,6 +4687,12 @@ class Studio:
                 found.append((camera.key.split('-', 1)[-1], own[0], peer[0], link.heard))
         return found
 
+    def level(self, camera):
+        """Con cuánta señal llega, si está en el WiFi que crea la Box."""
+        peer = camera.link and camera.link.transport.get_extra_info('peername')
+        level = self.detours.signal.get(peer[0], (None,))[-1] if peer else None
+        return {'dbm': level} if level else {}
+
     def known(self, key):
         return bool(self.token and key not in self.off and re.fullmatch(self.token + '-[A-Za-z0-9-]{1,30}', key)
                     and (not self.registered or key in self.kinds or key == self.token + '-cam'))
@@ -5333,7 +5421,7 @@ class Studio:
                 'busquedas': self.searches.total, 'relevos': self.detours.total,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
-                              'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason,
+                              'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
                               'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,
                               'pausaBuferMs': c.playback.peak(now) if c.there() else None,
@@ -5475,6 +5563,9 @@ class Video:
         for name in ('respaldo', 'solo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]
+        if isinstance(m.get('pais'), str) and re.fullmatch('[A-Z]{2}', m['pais']) and m['pais'] != self.saved.get('pais'):
+            self.saved['pais'] = m['pais']
+            self.keep()
         if isinstance(m.get('tapado'), bool):
             order['tapado'], self.saved['tapado'] = m['tapado'], self.boot if m['tapado'] else None
         if isinstance(m.get('recuadro'), dict):
@@ -5491,6 +5582,11 @@ class Video:
     def awake(self):
         """Pediste que el WiFi de la Box no ahorre energía."""
         return self.saved.get('despierto') is True
+
+    def country(self):
+        """En qué país está la Box, si se lo dijiste para que pueda crear WiFi de 5 GHz."""
+        place = self.saved.get('pais')
+        return place if isinstance(place, str) and re.fullmatch('[A-Z]{2}', place) else None
 
     def hear(self, state):
         if state['elegida'] != self.saved.get('aire'):
@@ -5523,7 +5619,7 @@ class Video:
         mine = next((e for e in self.state['entradas'] if e['k'] == old), {})
         names = self.saved['lista']
         return {**self.state, 'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + old,
-                **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')}, 'despierto': self.awake(),
+                **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')}, 'despierto': self.awake(), **({'pais': self.country()} if self.country() else {}),
                 'entradas': [{**e, 'n': names.get(e['k'], {}).get('n')} for e in self.state['entradas']]}
 
     HEARTBEAT = 8  # el hijo habla cada segundo, incluso sin cámaras
@@ -6163,7 +6259,7 @@ async def main(a):
     server.video = Video(server.folder)
     server.video.told, server.video.heard = server.tell_cameras, server.diary.add
     video = asyncio.ensure_future(server.video.run())
-    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places, nets=nets, creates=creates)))
+    cameras = asyncio.ensure_future(watch(server, Cameras(awake=server.video.awake, places=places, nets=nets, creates=creates, country=server.video.country)))
     kickfeed, loop = KickFeed(os.path.join(server.folder, 'kickfeed')), asyncio.get_running_loop()
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))
