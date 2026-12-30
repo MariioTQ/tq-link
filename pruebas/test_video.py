@@ -1054,8 +1054,17 @@ class Running(unittest.TestCase):
 
             def saved(clock):
                 clock.writer.join(5)
+                self.assertFalse(clock.writer.is_alive())
                 with open(file) as f:
                     return f.read()
+
+            def restart(now):
+                # Cada instancia simula un proceso distinto. Espera su escritura
+                # antes de abrir otro o de preparar el siguiente archivo de prueba.
+                clock = tq.Clock()
+                epoch = clock.resume(now)
+                saved(clock)
+                return epoch
             a = tq.Clock()
             self.assertEqual(a.resume(5000), 5000)
             self.assertEqual(saved(a), '%s 5000 5000' % boot)
@@ -1065,12 +1074,12 @@ class Running(unittest.TestCase):
             a.keep(5000, 65000)
             self.assertEqual(saved(a), '%s 5000 65000' % boot)
             self.assertEqual(a.resume(65300), 5000)                         # BELABOX se volvió a conectar
-            self.assertEqual(tq.Clock().resume(120000), 5000)               # se volvió a abrir el programa
-            self.assertEqual(tq.Clock().resume(121000 + tq.Clock.LONG), 721000)       # ya es otro directo
+            self.assertEqual(restart(120000), 5000)                        # se volvió a abrir el programa
+            self.assertEqual(restart(121000 + tq.Clock.LONG), 721000)      # ya es otro directo
             for text in ('%s 5000 130000' % boot, 'otra 5000 65000', 'basura', '', '%s nan nan' % boot, '%s 1 2 3' % boot, '5000 65000'):
                 with open(file, 'w') as f:
                     f.write(text)
-                self.assertEqual(tq.Clock().resume(120000), 120000)         # la Box se reinició, o no se entiende
+                self.assertEqual(restart(120000), 120000)                   # la Box se reinició, o no se entiende
         gone = tq.Clock()
         gone.path = os.path.join(folder, 'reloj')                           # ya no hay dónde guardar: no estorba
         self.assertEqual(gone.resume(7), 7)
