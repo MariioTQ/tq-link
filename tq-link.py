@@ -7,6 +7,7 @@ al teléfono, que lo saca por su SIM, y al revés. No modifica nada de BELABOX y
 Modo AUTO: el teléfono encuentra la Box por mDNS (_tqlink._tcp) y acuerda con ella una clave propia, sin QR.
 Solo se aceptan teléfonos nuevos durante los primeros minutos de encendida. Los ya vinculados entran siempre."""
 import argparse
+import array
 import asyncio
 import base64
 import collections
@@ -38,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.11'
+VERSION = '1.8.12'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -4786,12 +4787,334 @@ class Inset:
                 'intentos': list(self.tries.values()) if self.conf['on'] else []}
 
 
+def microphones(root='/sys/class/sound'):
+    """Los micrófonos USB conectados: [(tarjeta, entrada, conexión, nombre)], primero los de DJI.
+    Una cámara o una capturadora también traen audio por USB, pero no son un micrófono: se dejan en paz."""
+    def read(*path):
+        try:
+            with open(os.path.join(*path), encoding='utf-8', errors='replace') as f:
+                return f.read().strip()
+        except OSError:
+            return ''
+    found = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    for name in names:
+        m = re.fullmatch(r'pcmC(\d+)D(\d+)c', name)
+        part = m and os.path.realpath(os.path.join(root, 'card' + m[1], 'device'))
+        home = part and os.path.dirname(part)
+        vendor = home and read(home, 'idVendor')
+        if not vendor or any(f[0] == int(m[1]) for f in found):
+            continue
+        try:
+            kinds = {read(home, d, 'bInterfaceClass') for d in os.listdir(home) if ':' in d}
+        except OSError:
+            continue
+        if '0e' in kinds:
+            continue
+        title = re.sub(r'[^\w .,()+-]', ' ', read(home, 'product')).strip()[:30] or 'Micrófono USB'
+        found.append((int(m[1]), int(m[2]), '%s/%s' % (os.path.basename(home), read(home, 'devnum')), title, vendor != '2ca3'))
+    return [f[:4] for f in sorted(found, key=lambda f: (f[4], f[0]))]
+
+
+SOUND = struct.Struct('>cdH')        # tipo, hora en que se grabó y cuánto mide
+
+
+class Encoder:
+    """PCM a AAC con la biblioteca que ya usa BELABOX para su audio."""
+    ASKED = 0x42211040               # VO_PID_AAC_ENCPARAM
+
+    def __init__(self, rate=48000, bits=128000):
+        import ctypes as c
+        P, U = c.c_void_p, c.c_uint32
+
+        class Api(c.Structure):
+            _fields_ = [('init', c.CFUNCTYPE(U, c.POINTER(P), c.c_int, P)), ('put', c.CFUNCTYPE(U, P, P)), ('get', c.CFUNCTYPE(U, P, P, P)),
+                        ('set', c.CFUNCTYPE(U, P, c.c_int32, P)), ('ask', c.CFUNCTYPE(U, P, c.c_int32, P)), ('end', c.CFUNCTYPE(U, P))]
+
+        class Piece(c.Structure):
+            _fields_ = [('data', P), ('size', U), ('time', c.c_int64)]
+
+        class User(c.Structure):
+            _fields_ = [('flag', c.c_int), ('memory', P), ('more', U * 2)]
+
+        class Wish(c.Structure):
+            _fields_ = [('rate', c.c_int), ('bits', c.c_int), ('channels', c.c_short), ('adts', c.c_short)]
+        self.c, self.Piece = c, Piece
+        lib = c.CDLL('libvo-aacenc.so.0')
+        lib.voGetAACEncAPI.argtypes, lib.voGetAACEncAPI.restype = [P], c.c_int32
+        self.api, self.box = Api(), P()
+        # Pide que le digan con qué tomar y soltar memoria: con lo que ella misma trae, igual que GStreamer.
+        self.memory = (P * 7)(*(c.cast(getattr(lib, 'cmnMem' + n), P).value for n in ('Alloc', 'Free', 'Set', 'Copy', 'Check')))
+        user = User(0, c.addressof(self.memory))
+        wish = Wish(rate, bits, 2, 0)
+        if (lib.voGetAACEncAPI(c.byref(self.api)) or self.api.init(c.byref(self.box), 0, c.byref(user))
+                or self.api.set(self.box, self.ASKED, c.byref(wish))):
+            raise OSError('no se pudo preparar el sonido')
+        self.room, self.told = c.create_string_buffer(8192), c.create_string_buffer(64)
+
+    def __call__(self, pcm):
+        c = self.c
+        entry = c.create_string_buffer(pcm, len(pcm))
+        given = self.Piece(c.addressof(entry), len(pcm), 0)
+        self.api.put(self.box, c.byref(given))
+        made = self.Piece(c.addressof(self.room), len(self.room), 0)
+        return self.room.raw[:made.size] if self.api.get(self.box, c.byref(made), self.told) == 0 else b''
+
+
+def both(pcm):
+    """Con un solo transmisor en estéreo, su voz viene de un lado y el otro va vacío: que se oiga en los dos."""
+    a = array.array('h', pcm)
+    left, right = a[0::2], a[1::2]
+    if any(left) == any(right):
+        return pcm
+    a[0::2] = a[1::2] = left if any(left) else right
+    return a.tobytes()
+
+
+def hearing(device):
+    """El proceso que escucha el receptor USB. Va aparte: si el aparato o su controlador fallan, el directo no se entera."""
+    import ctypes as c
+    import errno
+    out = sys.stdout.buffer
+
+    def say(kind, at, body):
+        out.write(SOUND.pack(kind, at, len(body)) + body)
+        out.flush()
+    try:
+        with open('/proc/self/oom_score_adj', 'w', encoding='ascii') as f:
+            f.write('1000')          # si falta memoria, que se vaya este y no el video
+    except OSError:
+        pass
+    try:
+        lib, encode = c.CDLL('libasound.so.2'), Encoder()
+        for name, back, *args in (('snd_pcm_open', c.c_int, c.POINTER(c.c_void_p), c.c_char_p, c.c_int, c.c_int),
+                                  ('snd_pcm_set_params', c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_uint, c.c_uint, c.c_int, c.c_uint),
+                                  ('snd_pcm_readi', c.c_long, c.c_void_p, c.c_void_p, c.c_ulong),
+                                  ('snd_pcm_start', c.c_int, c.c_void_p), ('snd_pcm_recover', c.c_int, c.c_void_p, c.c_int, c.c_int)):
+            f = getattr(lib, name)
+            f.restype, f.argtypes = back, args
+    except (OSError, AttributeError) as e:
+        say(b'E', 0, ('piezas %s' % e).encode()[:200])
+        return 1
+
+    def wrong(code):
+        kind = {errno.EBUSY: 'ocupado', errno.EACCES: 'permiso', errno.EPERM: 'permiso', errno.ENOENT: 'fuera', errno.ENODEV: 'fuera'}.get(-code, 'falla')
+        say(b'E', 0, ('%s código %d' % (kind, code)).encode())
+        return 1
+    pcm, frames = c.c_void_p(), 1024
+    code = lib.snd_pcm_open(c.byref(pcm), device.encode(), 1, 1)       # grabar, y sin esperar a que otro programa lo suelte
+    if code < 0:
+        return wrong(code)
+    lib.snd_pcm_nonblock.argtypes = [c.c_void_p, c.c_int]
+    lib.snd_pcm_nonblock(pcm, 0)
+    # S16_LE, intercalado, dos canales, 48000, que ALSA convierta lo que el receptor mande de otro modo, y 200 ms de reserva
+    code = lib.snd_pcm_set_params(pcm, 2, 3, 2, 48000, 1, 200000)
+    if code < 0:
+        return wrong(code)
+    room, have, start, count, last = c.create_string_buffer(frames * 4), 0, None, 0, 0.0
+    lib.snd_pcm_start(pcm)
+    failures = 0
+    while True:
+        got = lib.snd_pcm_readi(pcm, c.byref(room, have * 4), frames - have)
+        if got <= 0:
+            failures += 1
+            code = lib.snd_pcm_recover(pcm, int(got), 1) if got else 0
+            if code < 0 or failures > 20:
+                return wrong(int(code or got))
+            lib.snd_pcm_start(pcm)
+            have, start = 0, None    # lo que se perdió queda como hueco, no recorre la voz
+            continue
+        have += got
+        if have < frames:
+            continue
+        have = failures = 0
+        if start is None:
+            start, count = max(ms() - frames / 48, last + frames / 48), 0
+        last = start + count * frames / 48
+        count += 1
+        made = encode(both(room.raw))
+        if made:
+            say(b'A', last, made)
+
+
+def lag(mine, other, most=3000):
+    """Cuánto después aparece en `other` lo que sonó en `mine`, en ms, o None si no se parecen lo suficiente. Son renglones (hora, volumen).
+    Compara cómo sube y baja el volumen: dos micrófonos que oyen lo mismo suben y bajan juntos aunque suenen distinto."""
+    def grid(row, since, step, n):
+        cells = [None] * n
+        for at, level in row:
+            i = int((at - since) // step)
+            if 0 <= i < n:
+                cells[i] = level if cells[i] is None else max(cells[i], level)
+        for i in range(1, n):
+            cells[i] = cells[i - 1] if cells[i] is None else cells[i]
+        return [(b or 0) - (a or 0) for a, b in zip(cells, cells[1:])]
+
+    def score(a, b, shift):
+        pairs = [(a[i], b[i + shift]) for i in range(max(0, -shift), min(len(a), len(b) - shift))]
+        top = sum(x * y for x, y in pairs)
+        size = math.sqrt(sum(x * x for x, _ in pairs) * sum(y * y for _, y in pairs))
+        return top / size if size else 0
+    if not mine or not other:
+        return None
+    since, until = max(mine[0][0], other[0][0] - most), min(mine[-1][0], other[-1][0])
+    if until - since < 8000:
+        return None
+    n = int((until - since) // 40)
+    a, b = grid(mine, since, 40, n), grid(other, since, 40, n)
+    if sum(1 for x in a if abs(x) > 3) < 15:     # casi no hablaste
+        return None
+    row = {k: score(a, b, k) for k in range(-5, most // 40 + 1)}
+    best = max(row, key=row.get)
+    rest = max((v for k, v in row.items() if abs(k - best) > 3), default=0)
+    if row[best] < 0.35 or rest > row[best] * 0.7:
+        return None
+    a, b = grid(mine, since, 20, 2 * n), grid(other, since, 20, 2 * n)
+    return 20 * max(range(2 * best - 3, 2 * best + 4), key=lambda k: score(a, b, k))
+
+
+class Wire:
+    """La conexión del receptor, con lo mismo que tiene la de una cámara."""
+    def __init__(self, ear):
+        self.camera, self.transport, self.reason = ear.camera, self, None
+        self.abort = ear.abort
+
+
+class Ear:
+    """El receptor de tus micrófonos, conectado por USB a la Box. Para lo demás es una voz más: con su fila, su búfer y su respaldo.
+    Solo se abre si lo elegiste."""
+    KEY, START, MOST = 'usb', 500, 3000
+    PATIENCE = 4                         # segundos sin que llegue nada para darlo por pasmado
+
+    def __init__(self, studio):
+        self.studio, self.camera = studio, Camera('x-' + self.KEY, 'usb')
+        self.camera.key = self.KEY
+        self.heard = float('-inf')
+        self.adjust = self.START         # cuánto tarda la imagen de una DJI en llegar aquí: eso se espera a la voz
+        self.found, self.child, self.state, self.fault, self.why = None, None, 'no', None, None
+        self.mine, self.theirs, self.whose = collections.deque(maxlen=1200), collections.deque(maxlen=1200), None
+        self.measured, self.checked, self.lower = None, 0.0, None
+
+    def wanted(self):
+        return self.studio.voice == self.KEY
+
+    def abort(self):
+        if self.child and self.child.returncode is None:
+            try:
+                self.child.kill()
+            except ProcessLookupError:
+                pass
+
+    def condition(self, now):
+        """no está, listo, abre, va, mudo, o por qué no se pudo usar."""
+        if not self.found:
+            return 'no'
+        if not self.wanted():
+            return 'listo'
+        if self.camera.link and now - self.heard < 1500:
+            return 'mudo' if self.camera.blank and now - self.camera.blank > 3000 else 'va'
+        return self.fault or 'abre'
+
+    def tick(self, now):
+        """El búfer que le toca: el mayor de tus cámaras prendidas más tu ajuste. Así la voz no brinca al cambiar de cámara."""
+        s = self.studio
+        rows = [(s.waits.get(k, 0), s.cameras.get(k)) for k in s.kinds if k not in s.off] or [(c.wait, c) for c in s.cameras.values()]
+        goal = max((wait + (c.extra if c else 0) for wait, c in rows), default=0) + self.adjust
+        if goal >= self.camera.wait:
+            self.lower = None            # y si lo acabas de bajar tú, sin esperar
+        elif self.lower is None:
+            self.lower = now
+        # Hacia abajo se salta voz: solo si ya se quedó así.
+        if goal > self.camera.wait or self.lower is not None and now - self.lower > 5000:
+            s.stretch(self.camera, goal)
+            self.lower = None
+        state = self.condition(now)
+        if state != self.state:
+            before, self.state = self.state, state
+            text = {'no': 'se desconectó', 'listo': 'conectado, sin usar', 'va': 'ya se oye', 'mudo': 'llega en silencio total', 'ocupado': 'lo está usando otro programa',
+                    'permiso': 'no hay permiso para usarlo', 'piezas': 'falta una pieza de audio', 'falla': 'falló'}.get(state)
+            if text and (before, state) != ('mudo', 'va'):
+                log('Receptor USB (%s): %s%s' % (self.found[3] if self.found else 'ninguno', text, ' (%s)' % self.why if self.why and state == self.fault else ''))
+        air = s.air
+        if air is not self.whose:
+            self.whose, self.measured = air, None
+            self.theirs.clear()
+        if state == 'va' and air and now - self.checked > 10000:
+            self.checked = now
+            mine, theirs = list(self.mine), list(self.theirs)
+
+            def measure():
+                got = lag(mine, theirs)
+                if got is not None and self.whose is air:
+                    self.measured = max(0, got)
+            threading.Thread(target=measure, daemon=True).start()
+
+    def note(self, camera, own):
+        """Para medir cuánto tarda la imagen: lo fuerte que sonó cada pedazo y cuándo, sin contar búferes."""
+        level = camera.habits.gains[-1] if camera.habits.gains else None
+        if own and level is not None:
+            if camera is self.camera:
+                self.mine.append((own[0] + own[1][0], level))
+            elif camera is self.whose and self.wanted():
+                self.theirs.append((own[0] + own[1][0], level))
+
+    def report(self, now, talker):
+        c = self.camera
+        return {'n': self.found[3] if self.found else None, 'estado': self.condition(now), 'oye': c is talker, 'ajuste': self.adjust,
+                'espera': round(c.wait), 'medido': self.measured, 'mic': c.habits.report(now - c.sound < 1500) if self.wanted() else None}
+
+    async def run(self, look=microphones, every=1.0):
+        while True:
+            try:
+                row = look()
+                self.found = row[0] if row else None
+                if self.found and self.wanted():
+                    await self.listen('plughw:%d,%d' % self.found[:2])
+            except Exception as e:       # pase lo que pase con el receptor, lo demás sigue
+                self.fault, self.why = 'falla', '%s: %s' % (type(e).__name__, e)
+            await asyncio.sleep(every)
+
+    async def listen(self, device):
+        c = self.camera
+        p = self.child = await asyncio.create_subprocess_exec(sys.executable, '-I', '-B', os.path.abspath(__file__), 'oido', device,
+                                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while self.wanted():
+                kind, at, size = SOUND.unpack(await asyncio.wait_for(p.stdout.readexactly(SOUND.size), self.PATIENCE))
+                body = await asyncio.wait_for(p.stdout.readexactly(size), self.PATIENCE)
+                if kind == b'E':
+                    self.fault, _, self.why = body.decode('utf-8', 'replace').partition(' ')
+                    if self.fault == 'fuera':
+                        self.fault = self.found = None
+                    return
+                if not c.link:
+                    c.link, self.fault, self.why = Wire(self), None, None
+                    c.since, c.blank, c.woke = ms(), None, float('-inf')      # lo callado de antes no cuenta contra esta conexión
+                    self.studio.take(c, 8, 0, b'\xaf\0' + LISTENS)
+                self.heard = ms()
+                self.studio.take(c, 8, int(at), b'\xaf\x01' + body)
+        except asyncio.IncompleteReadError:
+            self.fault, self.why = 'falla', 'se cerró'
+        except asyncio.TimeoutError:
+            self.fault, self.why = 'falla', 'dejó de contestar'
+        finally:
+            c.link = None                # lo que ya está en su fila todavía se oye
+            self.abort()
+            await p.wait()
+
+
+LISTENS = b'\x11\x90'                 # AAC-LC, 48000, dos canales
+
+
 class Studio:
     """Recibe a todas y saca una sola señal continua.
     · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
     · Si la del aire se corta, deja fija su última imagen y, si hay otra, la pone. BELABOX no llega a notarlo.
     · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
-    # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=256M.
+    # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=320M.
     QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, HUSH, BACK, WAIT = 1937, 20000, 1500, 1000, 300, 5000, 5000
     LOOSE = 45     # cuánto puede bailar la voz contra la imagen antes de acomodarla, en ms: menos de eso no se nota en los labios
@@ -4829,6 +5152,7 @@ class Studio:
         self.detours = Detours()
         self.detours.links = self.sending
         self.stops = Stops(self.searches, self.detours.during)
+        self.ear = Ear(self)
 
     # --- Entradas ---
 
@@ -4984,7 +5308,7 @@ class Studio:
     def flow(self):
         """Saca de cada fila lo que ya le toca. Regresa a qué hora sale lo siguiente."""
         now, following = ms(), float('inf')
-        for camera in list(self.cameras.values()):
+        for camera in [*self.cameras.values(), self.ear.camera]:
             try:
                 while camera.line and camera.line[0][0] - now < 1:
                     self.play(camera, *self.next(camera))
@@ -5286,6 +5610,7 @@ class Studio:
         elif camera.blank:
             camera.woke, camera.blank = now if now - camera.blank > self.DUMB else camera.woke, None
         said = own and camera.habits.sound(own[0], body[2:])
+        self.ear.note(camera, own)
         if said:
             log('%s: %s' % (camera.key.split('-', 1)[-1], said))
         if not (self.out and self.out.on) or self.hidden or camera.taken < self.clean or camera is not self.talks(now):
@@ -5402,7 +5727,7 @@ class Studio:
         """La que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
         def can(c):
             return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1000 and c.key not in self.off
-        fixed = self.cameras.get(self.voice)
+        fixed = self.ear.camera if self.voice == Ear.KEY else self.cameras.get(self.voice)
         if can(fixed):
             return fixed
         if self.voice and self.only:
@@ -5459,6 +5784,7 @@ class Studio:
         """Diez veces por segundo: sostiene la imagen y el audio, y revisa a las cámaras."""
         now = ms()
         self.health(now)
+        self.ear.tick(now)
         if not self.out:
             if self.leaving is not None and now - self.leaving > 5000:
                 self.uncover()            # no hay señal que destapar
@@ -5583,6 +5909,8 @@ class Studio:
             self.spare = bool(m['respaldo'])
         if 'voz' in m:
             self.voice = m['voz']
+        if 'ajuste' in m:
+            self.ear.adjust, self.ear.lower = m['ajuste'], float('-inf')
         if 'solo' in m:
             self.only = bool(m['solo'])
         if 'mudo' in m:
@@ -5608,7 +5936,7 @@ class Studio:
             self.inset.conf['k'] = before    # pusiste en grande la del recuadro: se intercambian
         if 'apagadas' in m and self.out and self.out.on and not self.hidden and not self.air and not self.want(ms()):
             self.out.close()              # no queda nada que mostrar: tu pantalla de espera entra ya, no la última imagen
-        if self.voice and self.registered and self.voice not in self.kinds:
+        if self.voice and self.registered and self.voice not in self.kinds and self.voice != Ear.KEY:
             self.voice = None
         if m.get('soltar') in self.cameras and self.cameras[m['soltar']].link:
             self.cameras[m['soltar']].link.transport.abort()
@@ -5647,7 +5975,7 @@ class Studio:
         return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
-                'busquedas': self.searches.total, 'relevos': self.detours.total,
+                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
@@ -5678,6 +6006,7 @@ async def studio(port=Studio.PORT):
         bell[:] = None, float('inf')
         alarm(s.flow())
     s.alarm = alarm
+    listening = asyncio.ensure_future(s.ear.run())
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
     threading.Thread(target=s.searches.listen, daemon=True).start()
     threading.Thread(target=s.detours.run, daemon=True).start()
@@ -5719,6 +6048,8 @@ async def studio(port=Studio.PORT):
             log('Orden: %s: %s' % (type(e).__name__, e), 'Orden: %s' % type(e).__name__)
         print(json.dumps({**s.report(), 'orden': True}), flush=True)
     listener.close()
+    listening.cancel()
+    s.ear.abort()
     if ticking.done():
         ticking.result()
 
@@ -5759,7 +6090,7 @@ class Video:
                 'tipos': {k: c['t'] for k, c in cards.items()},
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
                 'autos': [k for k, c in cards.items() if c.get('a')],
-                'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
+                'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'ajuste': self.saved.get('ajuste', Ear.START),
                 'solo': self.saved.get('solo', False), 'mudo': self.saved.get('mudo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
                 # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
                 'tapado': self.saved.get('tapado') == self.boot,
@@ -5788,7 +6119,9 @@ class Video:
             order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'autos', 'registrada')}
         for name in ('aire', 'voz'):
             if name in m:
-                self.saved[name] = order[name] = self.mine(m[name])
+                self.saved[name] = order[name] = Ear.KEY if name == 'voz' and m[name] == Ear.KEY else self.mine(m[name])
+        if type(m.get('ajuste')) is int:
+            self.saved['ajuste'] = order['ajuste'] = min(max(m['ajuste'], 0), Ear.MOST)
         for name in ('respaldo', 'solo', 'mudo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]
@@ -6512,7 +6845,7 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual'],
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual', 'oido'],
                    help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; medir: probar el recuadro sin transmitir; '
                         'chip: achicar con el chip; chip no: dejar de hacerlo; las demás opciones son de uso interno')
     p.add_argument('token', nargs='?')
@@ -6527,6 +6860,11 @@ if __name__ == '__main__':
         sys.exit(mixer())
     if args.orden == 'salida':
         sys.exit(keeper())
+    if args.orden == 'oido':
+        try:
+            sys.exit(hearing(args.token or ''))
+        except BrokenPipeError:
+            os._exit(0)
     if args.orden == 'medir':
         sys.exit(measure())
     if args.orden == 'chip':

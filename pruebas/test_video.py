@@ -1066,7 +1066,7 @@ class Running(unittest.TestCase):
             self.assertEqual(saved(a), '%s 5000 65000' % boot)
             self.assertEqual(a.resume(65300), 5000)                         # BELABOX se volvió a conectar
             self.assertEqual(tq.Clock().resume(120000), 5000)               # se volvió a abrir el programa
-            self.assertEqual(tq.Clock().resume(5000 + 65000 + tq.Clock.LONG), 670000)       # ya es otro directo
+            self.assertEqual(tq.Clock().resume(121000 + tq.Clock.LONG), 721000)       # ya es otro directo
             for text in ('%s 5000 130000' % boot, 'otra 5000 65000', 'basura', '', '%s nan nan' % boot, '%s 1 2 3' % boot, '5000 65000'):
                 with open(file, 'w') as f:
                     f.write(text)
@@ -2165,6 +2165,243 @@ class Telling(unittest.TestCase):
                            {'aire': 'b', 'salida': 'va', 'orden': True}, {'salida': 'fija'}):
                 video.hear({**now, **change})
             self.assertEqual(told, [None, 'a', 'b', 'b', None])
+
+
+class Receiver(unittest.TestCase):
+    """El receptor de los micrófonos, por USB en la Belabox."""
+    LOUD, MUTE = Air.LOUD, Air.MUTE
+
+    def rig(self, waits=None, **order):
+        waits = waits or {}
+        rig = Rig(**{'aire': A, 'voz': 'usb', 'tipos': {A: 'dji', B: 'dji'}, 'registrada': True, 'buferes': waits, 'ajuste': 600, **order})
+        rig.s.ear.found, rig.usb = (1, 0, '1-1/5', 'DJI MIC 3 RX'), [0]
+        return rig
+
+    def talk(self, rig, seconds, raw=None, every=lambda: None):
+        """El receptor manda; lo que sale al aire se regresa como [(ahora, cuándo se grabó)]."""
+        ear, c, start = rig.s.ear, rig.s.ear.camera, len(rig.out)
+        if not c.link:
+            c.link = tq.Wire(ear)
+            rig.s.take(c, 8, 0, b'\xaf\0' + tq.LISTENS)
+            rig.usb = [rig.now]
+        for _ in range(int(seconds * 100)):
+            rig.step()
+            while rig.usb[0] <= rig.now:
+                ear.heard = rig.now
+                # Se distingue de la voz de una cámara: mide 15 y no 14.
+                rig.s.take(c, 8, int(rig.usb[0]), b'\xaf\x01' + (raw or struct.pack('!Id', 0x211a8fff, rig.now) + b'U'))
+                rig.usb[0] += 64 / 3
+            every()
+        return [(now, struct.unpack('!d', body[6:14])[0]) for now, kind, _, body in rig.out[start:] if kind == 8 and len(body) == 15 and body[-1:] == b'U']
+
+    def test_goes_with_the_lips(self):
+        rig = self.rig({A: 2000, B: 2000})
+        rig.cam(A), rig.cam(B)
+        out = self.talk(rig, 8)
+        self.assertGreater(len(out), 200)
+        for now, taken in out[-50:]:
+            self.assertAlmostEqual(now - taken, 2600, delta=40)          # el búfer de la imagen más tu ajuste
+        r = rig.s.report()
+        self.assertEqual((r['usb']['estado'], r['usb']['oye'], r['usb']['espera'], r['usb']['n']), ('va', True, 2600, 'DJI MIC 3 RX'))
+        self.assertFalse(any(e['oye'] for e in r['entradas']))
+        rig.s.order({'aire': B})
+        out = self.talk(rig, 4)
+        jumps = [b[1] - a[1] for a, b in zip(out, out[1:])]
+        self.assertLess(max(jumps), 45, 'cambiar de cámara no toca la voz')
+        self.assertEqual(rig.air(), B)
+
+    def test_keeps_the_longest_buffer(self):
+        rig = self.rig({A: 2000, B: 4000})
+        rig.cam(A), rig.cam(B)
+        self.talk(rig, 8)
+        for key in (B, A, B):
+            rig.s.order({'aire': key})
+            out = self.talk(rig, 3)
+            self.assertLess(max(b[1] - a[1] for a, b in zip(out, out[1:])), 45)
+            self.assertEqual(rig.s.report()['usb']['espera'], 4600)
+
+    def test_a_camera_that_drops_does_not_touch_it(self):
+        rig = self.rig({A: 1000})
+        a = rig.cam(A)
+        self.talk(rig, 6)
+        a.on = False
+        a.link.connection_lost(None)
+        out = self.talk(rig, 8)
+        self.assertGreater(len(out), 8 * 46)
+        self.assertLess(max(b[1] - a[1] for a, b in zip(out, out[1:])), 45)
+        self.assertEqual(rig.closed, 0)
+
+    def test_the_fine_adjustment_applies_at_once(self):
+        rig = self.rig({A: 1000})
+        rig.cam(A)
+        self.talk(rig, 5)
+        for much in (900, 300, 0, 3000):
+            rig.s.order({'ajuste': much})
+            out = self.talk(rig, 6)
+            self.assertAlmostEqual(out[-1][0] - out[-1][1], 1000 + much, delta=40)
+
+    def test_unplugged_someone_else_is_heard(self):
+        for order, other in (({}, True), ({'solo': True}, False)):
+            rig = self.rig({A: 1000}, **order)
+            rig.cam(A)
+            self.talk(rig, 5)
+            rig.s.ear.camera.link = rig.s.ear.found = None
+            start = rig.now
+            rows = [(now, len(body)) for now, kind, _, body in rig.run(6) if kind == 8]
+            last = max(now for now, size in rows if size == 15)
+            self.assertAlmostEqual(last - start, 1600, delta=60, msg='se oye hasta lo último que se grabó')
+            camera = [now for now, size in rows if size == 14 and now > last]
+            self.assertEqual(bool(camera), other)
+            if other:
+                self.assertLess(camera[0] - last, 1200)
+            r = rig.s.report()
+            self.assertEqual((r['usb']['estado'], r['usb']['oye'], r['usb']['n']), ('no', False, None))
+            rig.s.ear.found = (2, 0, '1-1/6', 'DJI MIC 3 RX')         # lo volviste a conectar
+            self.assertGreater(len(self.talk(rig, 5)), 100)
+            self.assertTrue(rig.s.report()['usb']['oye'])
+            self.assertEqual(rig.closed, 0)
+
+    def test_mute(self):
+        for order, other in (({}, False), ({'mudo': True}, True)):
+            rig = self.rig({A: 0}, **order)
+            rig.cam(A)
+            self.talk(rig, 5, self.LOUD)
+            self.talk(rig, 6, self.MUTE)
+            r = rig.s.report()
+            self.assertEqual((r['usb']['estado'], r['usb']['oye'], r['entradas'][0]['oye']), ('mudo', not other, other))
+            self.talk(rig, 6, self.LOUD)
+            r = rig.s.report()
+            self.assertEqual((r['usb']['estado'], r['usb']['oye']), ('va', True))
+            self.assertEqual(r['usb']['mic'][1], 1)
+
+    def test_covered_nothing_is_heard(self):
+        rig = self.rig({A: 1000})
+        rig.cam(A)
+        self.talk(rig, 5)
+        rig.s.order({'tapado': True})
+        self.assertEqual(self.talk(rig, 4), [])
+        start = rig.now
+        rig.s.order({'tapado': False})
+        out = self.talk(rig, 6)
+        self.assertGreater(len(out), 50)
+        self.assertGreaterEqual(min(taken for _, taken in out), start - 30, 'nada de lo que dijiste tapado')
+
+    def test_only_if_chosen(self):
+        rig = self.rig(voz=None)
+        rig.cam(A)
+        rig.run(3)
+        r = rig.s.report()['usb']
+        self.assertEqual((r['estado'], r['oye'], r['mic']), ('listo', False, None))
+        self.assertFalse(rig.s.ear.wanted())
+
+    def test_measures_how_late_the_picture_is(self):
+        rnd = random.Random(5)
+        for late, noise in ((0, 0), (640, 0), (1240, 6), (2500, 6)):
+            at, speech = 0, []
+            while at < 24000:                 # palabras y pausas
+                size, level = rnd.randint(80, 500), rnd.choice((90, 140, 150, 160))
+                speech.append((at, level))
+                at += size
+
+            def level(t):
+                return next((v for s, v in reversed(speech) if s <= t), 90)
+            mine = [(1e6 + i * 64 / 3, level(i * 64 / 3) + rnd.uniform(-1, 1) * noise) for i in range(1100)]
+            other = [(1e6 + i * 64 / 3, .7 * level(i * 64 / 3 - late) + 30 + rnd.uniform(-1, 1) * noise) for i in range(1100)]
+            self.assertAlmostEqual(tq.lag(mine, other), late, delta=45)
+        other = [(t, rnd.uniform(90, 160)) for t, _ in other]
+        self.assertIsNone(tq.lag(mine, other), 'no oyen lo mismo: no se inventa')
+        self.assertIsNone(tq.lag([(t, 90) for t, _ in mine], other))
+        self.assertIsNone(tq.lag([], []))
+        self.assertIsNone(tq.lag(mine[:100], other[:100]))
+
+    def test_finds_only_microphones(self):
+        with tempfile.TemporaryDirectory() as root:
+            def plug(card, port, vendor, product, kinds, capture=True):
+                home = os.path.join(root, 'devices', 'usb1', port)
+                for i, kind in enumerate(kinds):
+                    os.makedirs(os.path.join(home, '%s:1.%d' % (port, i)))
+                    with open(os.path.join(home, '%s:1.%d' % (port, i), 'bInterfaceClass'), 'w') as f:
+                        f.write(kind + '\n')
+                for name, text in (('idVendor', vendor), ('product', product), ('devnum', str(card + 3))):
+                    with open(os.path.join(home, name), 'w') as f:
+                        f.write(text + '\n')
+                place = os.path.join(home, port + ':1.0', 'sound', 'card%d' % card)
+                os.makedirs(place)
+                os.symlink('../../../' + port + ':1.0', os.path.join(place, 'device'))
+                os.symlink(place, os.path.join(root, 'class', 'card%d' % card))
+                os.makedirs(os.path.join(root, 'class', 'pcmC%dD0%s' % (card, 'c' if capture else 'p')))
+            os.makedirs(os.path.join(root, 'class', 'pcmC0D0c'))
+            os.makedirs(os.path.join(root, 'class', 'card0'))                     # el sonido de la propia placa
+            look = lambda: tq.microphones(os.path.join(root, 'class'))
+            self.assertEqual(look(), [])
+            plug(1, '1-1', '0d8c', 'USB Audio', ('01', '01'))
+            plug(2, '1-2', '2ca3', 'Osmo Pocket 3', ('0e', '01'))                # cámara por USB
+            plug(3, '1-3', '1234', 'Bocina', ('01',), capture=False)
+            self.assertEqual(look(), [(1, 0, '1-1/4', 'USB Audio')])
+            plug(4, '1-4', '2ca3', 'DJI MIC 3\x07 "RX"', ('01', '01', '03'))
+            self.assertEqual(look(), [(4, 0, '1-4/7', 'DJI MIC 3   RX'), (1, 0, '1-1/4', 'USB Audio')])
+            self.assertEqual(tq.microphones(os.path.join(root, 'nada')), [])
+
+    def test_one_side_is_heard_on_both(self):
+        import array
+        pcm = lambda *v: array.array('h', v).tobytes()
+        self.assertEqual(tq.both(pcm(5, 0, 6, 0)), pcm(5, 5, 6, 6))
+        self.assertEqual(tq.both(pcm(0, 5, 0, 6)), pcm(5, 5, 6, 6))
+        self.assertEqual(tq.both(pcm(1, 5, 0, 6)), pcm(1, 5, 0, 6))
+        self.assertEqual(tq.both(pcm(0, 0, 0, 0)), pcm(0, 0, 0, 0))
+
+    def test_the_process_that_listens(self):
+        """Con un proceso de mentiras: arranca, habla, se cae, se pasma, dice por qué no puede. Nada de eso sale de ahí."""
+        tq.ms, tq.log = REAL
+        self.addCleanup(lambda: setattr(tq, 'ms', REAL[0]))
+        talk = "import sys,struct,time\no=sys.stdout.buffer\nfor i in range(%d):\n o.write(struct.pack('>cdH',b'A',time.monotonic()*1000,3)+b'abc');o.flush();time.sleep(.02)\n%s"
+        why = "import sys,struct\nb=b'%s'\nsys.stdout.buffer.write(struct.pack('>cdH',b'E',0,len(b))+b)"
+
+        async def go():
+            s = tq.Studio()
+            s.order({'token': 'k7m2p', 'voz': 'usb', 'ajuste': 0})
+            s.ear.camera.blank = tq.ms() - 60000             # estaba mudo cuando lo desconectaste
+            real, codes, opened = asyncio.create_subprocess_exec, [], []
+
+            async def fake(*a, **k):
+                opened.append(a[-1])
+                return await real(sys.executable, '-c', codes.pop(0) if codes else talk % (3000, ''), **k)
+            codes += [why % 'ocupado codigo -16', talk % (10, ''), 'import time;time.sleep(60)', why % 'fuera codigo -19', 'raise SystemExit(3)']
+            card = [[(1, 0, 'x', 'Rx')]]
+            seen = []
+            with unittest.mock.patch.object(tq.asyncio, 'create_subprocess_exec', fake), unittest.mock.patch.object(tq.Ear, 'PATIENCE', .5):
+                task = asyncio.ensure_future(s.ear.run(lambda: card[0], .1))
+                until = time.time() + 15
+                while time.time() < until and len(opened) < 6:
+                    seen.append(s.ear.condition(tq.ms()))
+                    await asyncio.sleep(.02)
+                await asyncio.sleep(.5)
+                self.assertEqual(s.ear.condition(tq.ms()), 'va')
+                self.assertGreater(s.ear.camera.blank or float('inf'), tq.ms() - 5000)
+                self.assertEqual(opened, ['plughw:1,0'] * 6)
+                self.assertLessEqual({'ocupado', 'va', 'falla'}, set(seen))
+                s.order({'voz': None})                       # ya no lo quieres: se suelta
+                await asyncio.sleep(.6)
+                self.assertIsNotNone(s.ear.child.returncode)
+                self.assertEqual((s.ear.condition(tq.ms()), len(opened)), ('listo', 6))
+                task.cancel()
+        asyncio.run(go())
+
+    def test_remembers_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            v = tq.Video(folder)
+            self.assertEqual(v.setup()['ajuste'], 500)
+            v.ask('tel', {'voz': 'usb', 'ajuste': 720})
+            v = tq.Video(folder)
+            self.assertEqual((v.setup()['voz'], v.setup()['ajuste']), ('usb', 720))
+            for wrong, kept in ((-5, 0), (99999, 3000), ('5', 3000), (True, 3000), (None, 3000)):
+                v.ask('tel', {'ajuste': wrong})
+                self.assertEqual(v.setup()['ajuste'], kept)
+            v.ask('tel', {'aire': 'usb'})
+            self.assertIsNone(v.setup()['aire'], 'no es una cámara')
+            s = tq.Studio()
+            s.order(v.setup())
+            self.assertEqual(s.voice, 'usb')
 
 
 class Whole(unittest.TestCase):

@@ -91,6 +91,8 @@ cat > "$tmp/door" <<'FIN_DE_LA_ENTRADA'
 @@ENTRADA@@FIN_DE_LA_ENTRADA
 cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
 @@SALIDA@@FIN_DE_LA_SALIDA
+# Un grupo que no existe impediría abrir TQ Link.
+getent group audio > /dev/null || sed -i '/^SupplementaryGroups=audio$/d' "$tmp/unit"
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
 python3 -I -B "$tmp/bin" --version > /dev/null
 
