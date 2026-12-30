@@ -559,6 +559,91 @@ class Air(unittest.TestCase):
         for n in range(20):
             tq.blank(bytes([0xde] * n))                                                  # aunque venga roto, no truena
 
+    LOUD, MUTE = bytes.fromhex('211a8fffffffb40131618f68585a3816') + bytes(300), bytes.fromhex('210049900219002380')
+
+    def speak(self, rig, c, raw, seconds):
+        """La cámara c manda siempre ese mismo pedazo de sonido."""
+        c.audio, n = False, int((rig.now - c.t0) * 3 / 64) + 1
+        for _ in range(int(seconds * 100)):
+            rig.step()
+            while raw and n * 64 / 3 <= rig.now - c.t0:
+                rig.put(c, 8, int(n * 64 / 3), b'\xaf\x01' + raw)
+                n += 1
+
+    def test_what_its_microphone_did(self):
+        """Los silencios del micrófono y los huecos de la cámara se cuentan aparte de lo que hace el WiFi."""
+        rig, said = Rig(aire=A, tipos={A: 'dji'}, registrada=True), []
+        tq.log = lambda *a: said.append(' '.join(map(str, a)))
+        a = rig.cam(A)
+        mic = lambda: rig.s.report()['entradas'][0]['mic']
+        self.speak(rig, a, self.LOUD, 10)
+        strong = mic()[0]
+        self.assertEqual((strong > 100, mic()[1:]), (True, [0, 0, 0, 0]))
+        self.assertTrue([x for x in said if 'manda 1080p a 30.0' in x and 'imagen completa cada 1' in x and 'pedazos de 21.3 ms' in x], said)
+        self.speak(rig, a, self.MUTE, 5)
+        self.assertEqual(mic()[0], 0)
+        self.speak(rig, a, self.LOUD, 3)
+        self.assertEqual((mic()[1], mic()[3]), (1, 0))
+        self.assertAlmostEqual(mic()[2], 5000, delta=60)
+        self.assertIn('daaaaaa: su sonido volvió. Estuvo 5 s en silencio total', said)
+        self.speak(rig, a, None, 4)
+        self.assertIsNone(mic()[0])
+        self.speak(rig, a, self.LOUD, 3)
+        self.assertEqual((mic()[1], mic()[3]), (1, 1))
+        self.assertAlmostEqual(mic()[4], 4000, delta=60)
+        self.assertIn('daaaaaa: su sonido volvió. Mandó imagen sin sonido 4 s', said)
+        a.held = True                      # dos segundos sin WiFi: ni silencio ni hueco suyo
+        self.speak(rig, a, self.LOUD, 2)
+        a.held = False
+        self.speak(rig, a, self.LOUD, 3)
+        self.assertEqual((mic()[1], mic()[3]), (1, 1))
+        rig.run(1)
+
+    def test_another_voice_when_one_goes_mute(self):
+        """Solo si lo pediste: a lo mejor callaste tu micrófono a propósito."""
+        for order, swaps in (({}, False), ({'mudo': True}, True), ({'mudo': True, 'voz': A}, True), ({'mudo': True, 'voz': A, 'solo': True}, False)):
+            rig = Rig(aire=A, tipos={A: 'dji', B: 'dji', DRON: 'fly'}, registrada=True, **order)
+            c, a, b = rig.cam(DRON), rig.cam(A), rig.cam(B)
+            heard = lambda: [e['k'] for e in rig.s.report()['entradas'] if e['oye']]
+            b.audio = c.audio = False
+
+            def speak(raw, seconds):
+                a.audio, n = False, int((rig.now - a.t0) * 3 / 64) + 1
+                for _ in range(int(seconds * 100)):
+                    rig.step()
+                    while n * 64 / 3 <= rig.now - a.t0:
+                        rig.put(a, 8, int(n * 64 / 3), b'\xaf\x01' + raw)
+                        for x in (b, c):
+                            rig.put(x, 8, int(n * 64 / 3), b'\xaf\x01' + self.LOUD)
+                        n += 1
+            speak(self.LOUD, 5)
+            self.assertEqual(heard(), [A])
+            speak(self.MUTE, 2.5)
+            self.assertEqual(heard(), [A], 'un silencio corto no la cambia')
+            speak(self.MUTE, 2)
+            self.assertEqual(heard(), [B] if swaps else [A], order)
+            wait = rig.s.cameras[A].wait / 1000
+            self.assertEqual(rig.s.report()['entradas'][0 if rig.s.report()['entradas'][0]['k'] == A else 1]['sonido'], 'mudo' if order.get('mudo') else None)
+            for _ in range(4):             # falla a ratos: no va y viene, ni deja huecos
+                speak(self.LOUD, .5)
+                speak(self.MUTE, .5)
+            self.assertEqual(heard(), [B] if swaps else [A], order)
+            speak(self.LOUD, 1.5 + wait)
+            self.assertEqual(heard(), [B] if swaps else [A], 'que suene un rato seguido')
+            speak(self.LOUD, 1)
+            self.assertEqual(heard(), [A], 'vuelve')
+
+    def test_loudness_without_decoding(self):
+        """Pedazos de verdad, de dos codificadores, con el mismo sonido a volumen normal y 40 dB más bajo."""
+        for raw, gain in (('211a8fffffffb40131618f68585a3816', 152), ('211a8fffffffffc101618cb41be14ab5', 128),
+                          ('211b8fb3618370001276a65215828510', 147), ('211b8fffffffff800f362a941a870705', 121)):
+            self.assertEqual(tq.loud(bytes.fromhex(raw) + bytes(300)), gain)
+        self.assertEqual(tq.loud(self.MUTE), 0)
+        self.assertEqual(tq.loud(bytes.fromhex('204c') + bytes(300)), 0x4c)               # dos canales, cada uno por su lado
+        dice = random.Random(2)
+        for _ in range(3000):
+            tq.loud(blob(dice, dice.randrange(80)))
+
     def test_clock_drift(self):
         """Cinco horas con un reloj que adelanta y otro que atrasa 200 ms por hora: nunca se junta retraso."""
         dice = random.Random(1)

@@ -233,7 +233,15 @@ class Direct(unittest.TestCase):
         quiet = contextlib.redirect_stderr(io.StringIO())
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
-        threading.Thread(target=run, daemon=True).start()
+        line = threading.Thread(target=run, daemon=True)
+        line.start()
+
+        def end():
+            # Sin imágenes se despide sola. Si se le deja a medias, lo haría ya sin este _exit de mentira y cerraría todas las pruebas.
+            k.covered = False
+            if k.last:
+                line.join(3)
+        self.addCleanup(end)
         return k, folder.name, out, heard
 
     @staticmethod

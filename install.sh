@@ -120,7 +120,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.10'
+VERSION = '1.8.11'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -646,6 +646,8 @@ class Phone:
             m = {**m, 'recuadro': {**inset, 'intentos': []}}
         if self.size(m) > self.ROOM - 400:
             m = {k: v for k, v in m.items() if k != 'radios'}
+        if self.size(m) > self.ROOM - 400 and m.get('entradas'):
+            m = {**m, 'entradas': [{k: v for k, v in e.items() if k != 'mic'} for e in m['entradas']]}
         first = [m.get('aire'), m.get('elegida'), inset.get('k'), m.get('voz')]
         while self.size(m) > self.ROOM and m.get('entradas'):
             spare = [i for i, e in enumerate(m['entradas']) if e['k'] not in first] or [len(m['entradas']) - 1]
@@ -1723,22 +1725,51 @@ def quiet(config):
     return b'\xaf\x01' + frame, 1024000 / RATES[rate]
 
 
-def blank(raw):
-    """¿Ese pedazo AAC es silencio total? Se sabe sin decodificarlo: casi no ocupa, o dice que no trae ninguna frecuencia."""
+def loud(raw):
+    """Qué tan fuerte suena un pedazo AAC-LC, sin decodificarlo: 0 si es silencio total, None si no se entiende. Es la escala con la que se
+    guardó, unos 6 puntos por cada 10 dB: no dice decibeles, pero sí cuándo un micrófono se vino abajo."""
     if len(raw) <= 10:
-        return True
+        return 0
     size, bits, at = min(len(raw), 64) * 8, int.from_bytes(raw[:64], 'big'), 0
 
-    def take(skip, n):
-        return bits >> max(0, size - at - skip - n) & (1 << n) - 1
-    while take(0, 3) == 6 and at + 60 < size:     # relleno: algunos equipos ponen ahí su nombre de vez en cuando
-        n = take(3, 4)
-        at += 7 + 8 * n if n < 15 else 15 + 8 * (14 + take(7, 8))
-    kind = take(0, 3)                             # 0 un canal, 1 los dos. De otro modo empieza distinto
-    if kind > 1 or kind == 1 and not take(7, 1) or at + 30 > size:
-        return False
-    head = 8 if kind else 15                      # lo que sigue: tipo de ventana y hasta qué frecuencia llega
-    return not take(head + 4, 4) if take(head + 1, 2) == 2 else take(head + 4, 6) < 2
+    def take(n):
+        nonlocal at
+        at += n
+        return bits >> max(0, size - at) & (1 << n) - 1
+    kind = take(3)
+    while kind == 6 and at + 60 < size:           # relleno: algunos equipos ponen ahí su nombre de vez en cuando
+        n = take(4)
+        take(8 * (n if n < 15 else 14 + take(8)))
+        kind = take(3)
+    if kind > 1:                                  # 0 un canal, 1 los dos. De otro modo empieza distinto
+        return None
+    take(4)
+    gain = None if kind else take(8)
+    if kind and not take(1):                      # cada canal por su lado: se sabe del primero, y no que los dos callen
+        return max(1, take(8))
+    take(1)
+    short = take(2) == 2                          # tipo de ventana, y hasta qué frecuencia llega
+    take(1)
+    top = take(4 if short else 6)
+    if at + 8 > size:
+        return None
+    if top < (1 if short else 2):
+        return 0
+    if kind:
+        groups = 8 - bin(take(7)).count('1') if short else 1
+        if not short:
+            take(1)
+        if take(2) == 1:
+            take(top * groups)
+        if at + 8 > size:
+            return None
+        gain = take(8)
+    return max(1, gain)
+
+
+def blank(raw):
+    """¿Ese pedazo es silencio total?"""
+    return loud(raw) == 0
 
 
 def ms():
@@ -1839,11 +1870,75 @@ class Cover:
         return picture + b'\x80' * (1920 * 1080 // 2)
 
 
+class Habits:
+    """Cómo manda cada cámara, medido con su propio reloj: así lo que hace el WiFi no se confunde con lo que hace ella o su micrófono."""
+    def __init__(self):
+        self.mutes = self.mute = 0       # veces que su micrófono se quedó en silencio total, y la más larga en ms
+        self.holes = self.hole = 0       # veces que siguió mandando imagen sin mandar sonido, y la más larga
+        self.fresh(None)
+
+    def fresh(self, base):
+        """Otra conexión, u otro reloj."""
+        self.base, self.full, self.every, self.frames, self.first, self.latest = base, None, 0, 0, None, None
+        self.heard, self.since, self.seen, self.bytes, self.begun = None, None, 0, 0, None
+        self.gains, self.told = collections.deque(maxlen=94), False      # lo de los últimos dos segundos
+
+    def video(self, ts, key):
+        self.seen += 1
+        self.frames += 1
+        self.latest = ts
+        if self.first is None:
+            self.first = ts
+        if key:
+            if self.full is not None:
+                self.every = max(self.every, ts - self.full)
+            self.full = ts
+
+    def sound(self, ts, raw):
+        """Regresa qué anotar, o None."""
+        said, gain = None, loud(raw)
+        if self.begun is None:
+            self.begun = ts
+        gap = ts - self.heard if self.heard is not None else 0
+        # Que de verdad falte solo el sonido: mientras tanto siguieron llegando imágenes.
+        if gap > 100 and self.seen * 66 >= gap:
+            self.holes, self.hole = self.holes + 1, max(self.hole, gap)
+            if gap >= 3000:
+                said = 'su sonido volvió. Mandó imagen sin sonido %.0f s' % (gap / 1000)
+        self.heard, self.seen, self.bytes = ts, 0, self.bytes + len(raw)
+        if gain is not None:
+            self.gains.append(gain)
+        if gain == 0:
+            self.since = ts if self.since is None else self.since
+        elif self.since is not None:
+            quiet, self.since = ts - self.since, None
+            if quiet >= 300:
+                self.mutes, self.mute = self.mutes + 1, max(self.mute, quiet)
+            if quiet >= 3000:
+                said = 'su sonido volvió. Estuvo %.0f s en silencio total' % (quiet / 1000)
+        return said
+
+    def report(self, sounding):
+        """Qué tan fuerte sonó lo más fuerte de los últimos dos segundos, y la cuenta de silencios y huecos con el más largo."""
+        return [max(self.gains, default=None) if sounding else None, self.mutes, round(self.mute), self.holes, round(self.hole)]
+
+    def portrait(self, camera):
+        """Un renglón, una vez por conexión, para comparar dos cámaras."""
+        if self.told or self.first is None or self.full is None or self.full - self.first < 8000:
+            return None
+        self.told = True
+        text = 'manda %dp a %.2f cuadros, imagen completa cada %.1f s' % (camera.height, 1000 * (self.frames - 1) / max(1, self.latest - self.first), self.every / 1000)
+        if self.heard and self.begun is not None and self.heard - self.begun > 1000 and camera.aac and quiet(camera.aac):
+            text += ', sonido %d kbps en pedazos de %.1f ms' % (8 * self.bytes / (self.heard - self.begun), quiet(camera.aac)[1])
+        return text
+
+
 class Camera:
     """Lo que llega con una llave: una DJI, el dron, OBS…"""
     def __init__(self, key, kind):
         self.key, self.kind, self.link = key, kind, None
         self.breaks, self.reason = 0, None
+        self.habits = Habits()
         self.wait = 0                # su búfer, en milisegundos
         self.auto, self.extra = False, 0.0      # búfer automático: lo que ya creció solo, encima de lo que elegiste
         self.busy = float('-inf')    # la última vez que ese extra hizo falta
@@ -1857,6 +1952,7 @@ class Camera:
         self.width = self.height = self.slow = 0
         self.odd = float('-inf')     # la última vez que mandó un sonido que no es AAC
         self.blank = None            # desde cuándo su sonido es silencio total
+        self.woke = float('-inf')    # cuándo volvió a sonar después de estar mudo
         self.said = None             # lo último que se anotó de su sonido
         self.late = None             # si su voz llega vieja: desde cuándo no alcanza el presente y cuánto le falta
         self.last, self.least = {}, float('inf')
@@ -1969,13 +2065,13 @@ class Camera:
     def alive(self, now):
         return bool(self.there() and self.still and not self.wrong and now - max(self.video, self.hold) < 1500)
 
-    def voice(self, now):
+    def voice(self, now, patience=10000):
         """Qué tiene de malo su sonido, o None: «formato», «no» manda sonido, o «mudo»: llega, pero en silencio total."""
         if not self.alive(now) or now - self.since < self.wait + self.extra + 5000 or now < self.hold:
             return None
         if now - self.sound > 3000:
             return 'formato' if now - self.odd < 3000 else 'no'
-        return 'mudo' if self.blank and now - self.blank > 10000 else None
+        return 'mudo' if self.blank and now - self.blank > patience else None
 
     def starting(self, now):
         # El teléfono puede llevar varios segundos contando el corte anterior.
@@ -4781,6 +4877,7 @@ class Studio:
     QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, HUSH, BACK, WAIT = 1937, 20000, 1500, 1000, 300, 5000, 5000
     LOOSE = 45     # cuánto puede bailar la voz contra la imagen antes de acomodarla, en ms: menos de eso no se nota en los labios
+    DUMB, WAKES = 3000, 2000       # cuánto silencio total se le aguanta a un micrófono si pediste cambiarlo, y cuánto debe sonar para volver
     EARLY, FRESH = 600, 200        # adelantar el respaldo solo con otra imagen en movimiento
     # Búfer automático: hasta cuánto crece, cuánto deja de sobra, y cuánto devuelve después de cuánto rato tranquilo.
     EXTRA, MARGIN, LESS, CALM = 2000, 150, 250, 180000
@@ -4795,6 +4892,7 @@ class Studio:
         self.chosen = self.voice = None
         self.spare = True
         self.only = False                 # con un micrófono fijo: si falla, silencio en vez de otro
+        self.swaps = False                # si un micrófono llega en silencio total, que se oiga otro. Apagado: a lo mejor lo callaste a propósito
         self.refused = self.measured = float('-inf')
         self.out = self.air = self.talker = None
         self.wrong, self.again, self.picked = None, float('-inf'), False
@@ -4958,6 +5056,8 @@ class Studio:
             return
         if own:
             camera.taken = own[0] + own[1][0]
+            if camera.habits.base is not own[1]:
+                camera.habits.fresh(own[1])
         if kind == 8:
             self.sound(camera, at, body, own)
         else:
@@ -5089,6 +5189,8 @@ class Studio:
         camera.playback.advance(now)
         camera.video = now
         camera.count[0] += 1
+        if own:
+            camera.habits.video(own[0], key)
         if key:
             camera.still = body
         if camera.taken < self.clean:     # de cuando estaba tapado: eso ya no se enseña, aunque salga después del búfer
@@ -5260,7 +5362,14 @@ class Studio:
             camera.odd = now             # AAC, pero de un tipo que la salida directa no decodifica
             return
         camera.sound = now
-        camera.blank = (camera.blank or now) if blank(body[2:]) else None
+        if blank(body[2:]):
+            # Uno que suena un instante y se vuelve a callar sigue descompuesto: no se le espera otra vez desde cero.
+            camera.blank = camera.blank or (now - self.DUMB if now - camera.woke < self.WAKES else now)
+        elif camera.blank:
+            camera.woke, camera.blank = now if now - camera.blank > self.DUMB else camera.woke, None
+        said = own and camera.habits.sound(own[0], body[2:])
+        if said:
+            log('%s: %s' % (camera.key.split('-', 1)[-1], said))
         if not (self.out and self.out.on) or self.hidden or camera.taken < self.clean or camera is not self.talks(now):
             return
         at -= self.epoch
@@ -5360,7 +5469,19 @@ class Studio:
         return best
 
     def talks(self, now):
-        """De quién se oye: la que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
+        """De quién se oye. Si lo pediste, uno que lleva rato en silencio total le deja el lugar a otro que sí suena, hasta que vuelva."""
+        who = self.speaker(now)
+        if not self.swaps or not who or self.voice and self.only or not self.dumb(who, now):
+            return who
+        row = [self.talker, self.air, *self.cameras.values()]
+        return next((c for c in row if c and c.kind != 'fly' and c.there() and c.aac and not c.blank and now - max(c.sound, c.hold) < 1000 and c.key not in self.off), who)
+
+    def dumb(self, camera, now):
+        """Su micrófono no sirve en este momento. Al volver se le pide sonar un rato seguido, para no ir y venir."""
+        return now - camera.blank > self.DUMB if camera.blank else self.talker is not camera and now - camera.woke < self.WAKES
+
+    def speaker(self, now):
+        """La que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
         def can(c):
             return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1000 and c.key not in self.off
         fixed = self.cameras.get(self.voice)
@@ -5475,10 +5596,13 @@ class Studio:
                     continue
             c.second(now, passed)
             self.relax(c, now)
-            said, c.said = c.said, c.voice(now)
+            said, c.said = c.said, c.voice(now, self.DUMB if self.swaps else 10000)
             if c.said and c.said != said:
                 log('%s: %s' % (c.key.split('-', 1)[-1], {'no': 'manda imagen sin sonido', 'mudo': 'su sonido llega en silencio total',
                                                           'formato': 'su sonido no es compatible'}[c.said]))
+            portrait = c.habits.portrait(c)
+            if portrait:
+                log('%s %s' % (c.key.split('-', 1)[-1], portrait))
             if c.kind != 'dji' or not c.link or now - c.since < 8000:
                 c.slow = 0
                 continue
@@ -5543,6 +5667,8 @@ class Studio:
             self.voice = m['voz']
         if 'solo' in m:
             self.only = bool(m['solo'])
+        if 'mudo' in m:
+            self.swaps = bool(m['mudo'])
         if 'despierto' in m:
             self.searches.avoid = self.detours.allowed = bool(m['despierto'])
         if 'tapado' in m:
@@ -5600,12 +5726,12 @@ class Studio:
         airing = self.out and self.out.on and not self.hidden and math.isfinite(self.spoke)
         voice = {'sinMs': round(now - self.spoke) if airing else None, 'cortes': self.cuts, 'mayorMs': round(self.longest), 'ajustes': self.fixes,
                  **({'salida': self.inset.state.get('sonido')} if self.inset.virtual else {})}
-        return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
+        return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'busquedas': self.searches.total, 'relevos': self.detours.total,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
-                              'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now),
+                              'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
                               'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,
@@ -5716,7 +5842,7 @@ class Video:
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
                 'autos': [k for k, c in cards.items() if c.get('a')],
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'),
-                'solo': self.saved.get('solo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
+                'solo': self.saved.get('solo', False), 'mudo': self.saved.get('mudo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
                 # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
                 'tapado': self.saved.get('tapado') == self.boot,
                 'recuadro': {**Inset.START, **self.saved.get('recuadro', {})}}
@@ -5745,7 +5871,7 @@ class Video:
         for name in ('aire', 'voz'):
             if name in m:
                 self.saved[name] = order[name] = self.mine(m[name])
-        for name in ('respaldo', 'solo', 'despierto'):
+        for name in ('respaldo', 'solo', 'mudo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]
         if isinstance(m.get('pais'), str) and re.fullmatch('[A-Z]{2}', m['pais']) and m['pais'] != self.saved.get('pais'):
