@@ -2713,6 +2713,97 @@ class Auto(unittest.TestCase):
         self.assertEqual((camera.wait, r.closed), (1000, 0))
 
 
+class Recovery(unittest.TestCase):
+    def test_ack_on_incomplete_message_and_scan_protection(self):
+        r = Rig()
+        link = r.cam(A).link
+        link.transport.get_extra_info = lambda name: ('10.0.0.1', 1935) if name == 'sockname' else None
+        link.step, link.chunks.size = 2, 4096
+        data = tq.packet(6, 9, 1, b'\x17\x01' + bytes(150000))
+        for n in (311, 4108):
+            link.data_received(data[link.got:n])
+            r.s.health(r.now)
+            r.s.health(r.now)
+        link.data_received(data[4108:])
+        messages = tq.Chunks().feed(bytes(link.transport.sent))
+        self.assertEqual([(k, struct.unpack('!I', body)[0]) for k, _, body in messages],
+                         [(3, 311), (3, 4108), (3, len(data))])
+        r.now += 5306
+        self.assertEqual(r.s.busy(), {'10.0.0.1'})
+        link.connection_lost(None)
+        self.assertFalse(r.s.busy())
+
+    def test_late_bursts_rejoin_at_a_keyframe_without_flooding_the_mixer(self):
+        for stall in (1.5, 2.884, 5.306, 10):
+            with self.subTest(stall=stall):
+                r = Rig(aire=A, buferes={A: 2000})
+                r.s.inset.virtual = 'memoria'
+                a = r.cam(A)
+                r.run(9)
+                cam = r.s.cameras[A]
+                feed, frames, sounds, sound = r.s.inset.feed, [], [], r.s.sound
+
+                def video(c, at, body, key):
+                    frames.append((r.now, int.from_bytes(body[5:9], 'big'), key))
+                    feed(c, at, body, key)
+
+                def audio(c, at, body, own):
+                    sounds.append((r.now, own[0]))
+                    sound(c, at, body, own)
+
+                r.s.inset.feed, r.s.sound = video, audio
+                r.run(1)
+                a.held = True
+                r.run(stall)
+                a.held = False
+                r.run(7)
+                self.assertEqual((r.air(), r.closed, len(r.mixers)), (A, 0, 1))
+                self.assertEqual(cam.queued, sum(len(body) for _, _, body, _ in cam.line))
+                self.assertEqual(cam.wait + cam.extra, 2000)
+                self.assertEqual(cam.skipped > 0, stall > 2)
+                self.assertEqual(cam.skipped, frames[-1][1] - frames[0][1] + 1 - len(frames))
+                for (start, i, _), (end, j, key) in zip(frames, frames[1:]):
+                    self.assertGreater(j, i)
+                    self.assertTrue(j == i + 1 or key)
+                    self.assertGreater(end, start)
+                    if stall < 2:
+                        self.assertLessEqual(end - start, 50)
+                self.assertLessEqual(max(collections.Counter(t for t, _ in sounds).values()), 2)
+                self.assertTrue(all(y > x for (_, x), (_, y) in zip(sounds, sounds[1:])))
+                self.assertAlmostEqual(frames[-1][1] * 100 / 3, r.now - a.t0 - 2000, delta=50)
+                self.assertAlmostEqual(sounds[-1][1], r.now - a.t0 - 2000, delta=50)
+
+    def test_never_crosses_missing_key_header_clock_or_reconnection(self):
+        for barrier in ('future', 'header', 'session', 'clock', 'delta'):
+            with self.subTest(barrier=barrier):
+                c = tq.Camera(A, 'dji')
+                c.enqueue(0, 9, b'\x27', (0, c.base, 0))
+                if barrier == 'header':
+                    c.enqueue(5, 9, AVC, None)
+                if barrier == 'session':
+                    c.reconnect()
+                if barrier == 'clock':
+                    c.base = [10]
+                c.enqueue(500, 9, b'\x27' if barrier == 'delta' else b'\x17', (500, c.base, 500))
+                c.recover(499 if barrier == 'future' else 600)
+                self.assertEqual((c.skipped, c.line[0][0]), (0, 0))
+
+    def test_late_audio_before_the_new_key_is_not_replayed(self):
+        r = Rig(aire=A)
+        r.s.inset.virtual = 'memoria'
+        a = r.cam(A)
+        r.run(5)
+        a.held = True
+        r.run(3.41)
+        a.held = False
+        r.run(.1)
+        c = r.s.cameras[A]
+        self.assertGreater(c.skipped, 0)
+        before = list(c.line)
+        r.put(a, 8, c.resume[0] - 10, b'\xaf\x01abc')
+        self.assertEqual(list(c.line), before)
+
+
 class Stability(unittest.TestCase):
     def test_backup_uses_buffered_motion_before_the_freeze(self):
         for pip in (False, True):

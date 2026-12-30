@@ -741,7 +741,7 @@ class Cams(unittest.TestCase):
         d.links = lambda: [(n, o, p, clock[0]) for n, o, p, _ in links]
         d.around = lambda own, peer: ({'wlan1': B}, None, 'wlan1')
         d.touch = lambda *a: None
-        with unittest.mock.patch.object(tq, 'ip', lambda *a, must=True: orders.append(' '.join(a))), \
+        with unittest.mock.patch.object(tq, 'ip', lambda *a, must=True: orders.append(' '.join(a)) or True), \
              unittest.mock.patch.object(tq.time, 'sleep', lambda s: None), unittest.mock.patch.object(tq, 'ms', lambda: clock[0]):
             d.move(A, CAM, 'wlan1'), d.move(A, OTHER, 'wlan1'), d.move(A, CAM, 'wlan1')
             self.assertEqual([x for x in orders if x.startswith('rule')], ['rule add from %s to %s lookup 7789 pref 90' % (A, p) for p in (CAM, OTHER)])
@@ -760,10 +760,65 @@ class Cams(unittest.TestCase):
                                       'rule del from %s to %s lookup 7789' % (A, OTHER), 'route del %s/32 table 7789' % OTHER, 'addr del %s/32 dev wlan1' % A])
             self.assertEqual(d.over, {})
 
+    def test_takeover_expires_per_camera_and_releases_only_its_alias(self):
+        own, a, b = '192.168.43.7', '192.168.43.21', '192.168.43.22'
+        d, orders = tq.Detours(), []
+        d.around = lambda *_: ({}, 'wlan0', 'wlan0')
+        d.greet = lambda *_: None
+        d.links = lambda: [('d2', own, b, tq.ms())]
+        with unittest.mock.patch.object(tq, 'ip', lambda *args, **kw: orders.append(' '.join(args)) or True), \
+             unittest.mock.patch.object(tq, 'ms', return_value=100000):
+            d.move(own, a, 'wlan1')
+            d.move(own, b, 'wlan1')
+            d.over[own, a] = 'wlan1', 0
+            orders.clear()
+            d.turn()
+            self.assertEqual(set(d.over), {(own, b)})
+            self.assertFalse(any(x.startswith('addr del') for x in orders))
+            d.move(own, b, 'wlan0')
+            d.undo((own, b))
+            self.assertEqual([x for x in orders if x.startswith('addr del')], ['addr del %s/32 dev wlan1' % own])
+
+    def test_failed_takeover_rolls_back_and_is_not_counted(self):
+        own, peer = '192.168.43.7', '192.168.43.21'
+        d, orders = tq.Detours(), []
+        d.allowed = True
+        d.links = lambda: [('d1', own, peer, 1000)]
+        d.around = lambda *_: ({'wlan0': own, 'wlan1': '192.168.43.9'}, 'wlan0', 'wlan0')
+        d.ask = lambda *_: ({'wlan1'}, set())
+
+        def fail(*args, **kwargs):
+            orders.append(args)
+            if args[:2] == ('rule', 'add'):
+                raise RuntimeError('falló la regla')
+            return True
+
+        with unittest.mock.patch.object(tq, 'ip', fail), unittest.mock.patch.object(tq, 'gateways', return_value={}), \
+             unittest.mock.patch.object(tq.Searches, 'linked', return_value=True):
+            with self.assertRaises(RuntimeError):
+                d.solve(*d.links()[0])
+            self.assertEqual((d.total, list(d.news()), d.over, d.added), (0, [], {}, set()))
+            self.assertEqual([x[:2] for x in orders[-2:]], [('route', 'del'), ('addr', 'del')])
+
+    def test_reconnect_keeps_the_new_route_and_existing_address(self):
+        own, new, peer = '192.168.43.7', '192.168.43.8', '192.168.43.21'
+        d, orders = tq.Detours(), []
+        d.around = lambda *_: ({}, None, 'wlan0')
+        d.greet = lambda *_: None
+        d.show = lambda *_: ['4: wlan1 inet %s/32 scope global wlan1' % ip for ip in (own, new)]
+        with unittest.mock.patch.object(tq, 'ip', lambda *args, **kw: orders.append(args) or args[0] != 'addr'):
+            d.move(own, peer, 'wlan0')
+            d.move(new, peer, 'wlan1')
+            orders.clear()
+            d.undo((own, peer))
+            self.assertEqual(orders[-1][:5], ('route', 'replace', peer + '/32', 'dev', 'wlan1'))
+            d.undo((new, peer))
+            self.assertFalse(any(x[0] == 'addr' for x in orders))
+
     def test_reads_the_routes_of_the_system(self):
         d, orders = tq.Detours(), []
         answers = {'-o -4 addr show': ['1: lo    inet 127.0.0.1/8 scope host lo', '3: wlan0    inet 192.168.43.7/24 brd 192.168.43.255 scope global wlan0',
-                                       '4: wlan1    inet 192.168.43.9/24 brd 192.168.43.255 scope global wlan1', '4: wlan1    inet 192.168.43.7/32 scope global wlan1',
+                                       '4: wlan1    inet 192.168.43.9/24 brd 192.168.43.255 scope global wlan1', '4: wlan1    inet 192.168.43.7/32 scope global noprefixroute wlan1',
                                        '5: usb0    inet 10.0.0.2/24 scope global usb0'],
                    'route get 192.168.43.21 from 192.168.43.7': ['192.168.43.21 from 192.168.43.7 dev wlan1 table 7789 uid 0', '    cache'],
                    'rule show table 7789': ['90:\tfrom 192.168.43.7 to 192.168.43.21 lookup 7789'],
