@@ -2733,6 +2733,30 @@ class Recovery(unittest.TestCase):
         link.connection_lost(None)
         self.assertFalse(r.s.busy())
 
+    def test_initial_half_second_in_one_read_keeps_its_rhythm(self):
+        for wait in (0, 2000):
+            with self.subTest(wait=wait):
+                r = Rig(aire=A, buferes={A: wait})
+                r.s.inset.virtual = 'memoria'
+                a = r.cam(A)
+                feed, frames = r.s.inset.feed, []
+
+                def video(c, at, body, key, kind=b'V'):
+                    if kind == b'V':  # el mezclador también pide su cuadro de arranque
+                        frames.append(r.now)
+                    feed(c, at, body, key, kind)
+
+                r.s.inset.feed = video
+                a.held = True
+                r.run(.50)
+                a.held = False
+                r.run(8)
+                self.assertGreater(len(frames), 170)
+                self.assertGreaterEqual(min(y - x for x, y in zip(frames, frames[1:])), 10)
+                self.assertGreater(frames[14] - frames[0], 340)
+                self.assertEqual(r.s.cameras[A].skipped, 0)
+                self.assertAlmostEqual(r.now - a.t0 - (len(frames) - 1) * 100 / 3, wait, delta=55)
+
     def test_late_bursts_rejoin_at_a_keyframe_without_flooding_the_mixer(self):
         for stall in (1.5, 2.884, 5.306, 10):
             with self.subTest(stall=stall):

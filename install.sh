@@ -121,7 +121,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.13'
+VERSION = '1.8.14'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1967,6 +1967,7 @@ class Camera:
         self.queued = 0
         self.pace, self.skipped, self.resume = None, 0, None
         self.arriving = None
+        self.catching = False
         self.good = None             # desde cuándo llega bien, sin interrupciones
         self.moving = None           # desde cuándo salen cuadros seguidos del búfer
         self.played, self.noted = None, float('-inf')
@@ -2060,7 +2061,7 @@ class Camera:
         self.move(much)
 
     def move(self, much):
-        self.pace = None
+        self.pace, self.catching = None, False
         self.line = collections.deque((at + much, *rest) for at, *rest in self.line)
 
     def recover(self, now):
@@ -2070,7 +2071,7 @@ class Camera:
         at, _, _, own = self.line[0]
         if own is None:
             return at
-        if now - at >= 350:
+        if now - at >= 500:
             # El decodificador tiene sitio para 180 cuadros. No enviarle varios
             # segundos de golpe si YA llegó otra imagen completa que ya toca.
             # Nunca saltar un encabezado, un cambio de reloj ni una reconexión.
@@ -2090,16 +2091,22 @@ class Camera:
         # Recuperar el resto un poco más rápido (hasta 1,18x). Si la red
         # vuelve lenta, reanudar con el primer cuadro disponible. Conservamos
         # el tiempo de captura original para destapar y para el diagnóstico.
-        due = at
+        # Al arrancar o reconectar, los primeros cuadros pueden llegar juntos.
+        # Mientras se estima el reloj de la cámara tienen la misma hora local.
+        # Usar la distancia entre sus DTS para que también salgan espaciados.
+        due, stamp = at, own[0]
         if self.pace and self.pace[2] is own[1]:
             prev, sent, _ = self.pace
-            due = max(at, sent + max(0, at - prev) * .85)
-            at = max(at, prev)
+            stamp = max(prev, stamp)
+            # Un brinco del reloj RTMP no debe crear una espera artificial.
+            if stamp - prev <= 250:
+                due = max(at, sent + (stamp - prev) * .85)
         if due - now >= 1:
             return due
         if now - due > 60:
             due = now
-        self.pace = (at, due, own[1]) if due > at else None
+        self.pace = stamp, due, own[1]
+        self.catching = due - at > 60
         return due
 
     def there(self):
@@ -5446,7 +5453,7 @@ class Studio:
                 and ts < camera.resume[0]):
             return  # la voz llegó por separado, antes del punto al que se saltó
         direct = self.inset.virtual and camera is not self.ear.camera
-        if not camera.line and at - now < 1 and not (direct and timed and (camera.pace or now - at > 60)):
+        if not camera.line and at - now < 1 and not (direct and timed):
             return self.play(camera, kind, at, body, own)
         if (len(camera.line) >= self.FRAME_LIMIT or camera.queued + len(body) > self.QUEUE_LIMIT
                 or sum(c.queued for c in self.cameras.values()) + len(body) > self.TOTAL_LIMIT):
@@ -5463,6 +5470,7 @@ class Studio:
     def play(self, camera, kind, at, body, own=None):
         if kind == 0:   # aquí termina la parte guardada de la conexión anterior
             camera.pace = camera.resume = None
+            camera.catching = False
             self.inset.discontinuity(camera)
             camera.playback = Pauses()
             camera.played, camera.moving = None, None
@@ -5870,7 +5878,7 @@ class Studio:
             # otra cámara haya vuelto a callar. Comprobar también la llegada.
             fresh = [c for c in ready if c.gop and not c.old and now - c.video < self.FRESH
                      and c.moving is not None and c.video - c.moving >= self.FRESH
-                     and (not c.pace or c.arriving is not None and c.received - c.arriving >= self.FRESH
+                     and (not c.catching or c.arriving is not None and c.received - c.arriving >= self.FRESH
                           and now - c.received < self.FRESH)]
             if fresh:
                 return mine if mine in fresh else self.following(fresh, self.chosen)
