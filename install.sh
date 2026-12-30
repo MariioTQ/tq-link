@@ -120,7 +120,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.9'
+VERSION = '1.8.10'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -1723,6 +1723,24 @@ def quiet(config):
     return b'\xaf\x01' + frame, 1024000 / RATES[rate]
 
 
+def blank(raw):
+    """¿Ese pedazo AAC es silencio total? Se sabe sin decodificarlo: casi no ocupa, o dice que no trae ninguna frecuencia."""
+    if len(raw) <= 10:
+        return True
+    size, bits, at = min(len(raw), 64) * 8, int.from_bytes(raw[:64], 'big'), 0
+
+    def take(skip, n):
+        return bits >> max(0, size - at - skip - n) & (1 << n) - 1
+    while take(0, 3) == 6 and at + 60 < size:     # relleno: algunos equipos ponen ahí su nombre de vez en cuando
+        n = take(3, 4)
+        at += 7 + 8 * n if n < 15 else 15 + 8 * (14 + take(7, 8))
+    kind = take(0, 3)                             # 0 un canal, 1 los dos. De otro modo empieza distinto
+    if kind > 1 or kind == 1 and not take(7, 1) or at + 30 > size:
+        return False
+    head = 8 if kind else 15                      # lo que sigue: tipo de ventana y hasta qué frecuencia llega
+    return not take(head + 4, 4) if take(head + 1, 2) == 2 else take(head + 4, 6) < 2
+
+
 def ms():
     return time.monotonic() * 1000
 
@@ -1836,7 +1854,11 @@ class Camera:
         """Conexión nueva: su reloj y su imagen empiezan de cero."""
         self.since = self.turn = ms()
         self.avc = self.aac = self.still = self.wrong = self.offset = self.lag = None
-        self.width = self.height = self.late = self.slow = 0
+        self.width = self.height = self.slow = 0
+        self.odd = float('-inf')     # la última vez que mandó un sonido que no es AAC
+        self.blank = None            # desde cuándo su sonido es silencio total
+        self.said = None             # lo último que se anotó de su sonido
+        self.late = None             # si su voz llega vieja: desde cuándo no alcanza el presente y cuánto le falta
         self.last, self.least = {}, float('inf')
         self.floor, self.worst, self.half = None, [0] * 10, (float('-inf'), 0, float('inf'))
         self.missed = [0] * 10
@@ -1868,7 +1890,7 @@ class Camera:
         self.offset = self.lag = self.good = self.floor = None
         self.last, self.least = {}, float('inf')
         self.since = self.turn = ms()
-        self.late = self.slow = 0
+        self.late, self.slow = None, 0
 
     def clock(self, ts, now, kind=9):
         """Hora de la cámara → hora de aquí. El cuadro que menos tardó en llegar dice cuál es la diferencia."""
@@ -1946,6 +1968,14 @@ class Camera:
 
     def alive(self, now):
         return bool(self.there() and self.still and not self.wrong and now - max(self.video, self.hold) < 1500)
+
+    def voice(self, now):
+        """Qué tiene de malo su sonido, o None: «formato», «no» manda sonido, o «mudo»: llega, pero en silencio total."""
+        if not self.alive(now) or now - self.since < self.wait + self.extra + 5000 or now < self.hold:
+            return None
+        if now - self.sound > 3000:
+            return 'formato' if now - self.odd < 3000 else 'no'
+        return 'mudo' if self.blank and now - self.blank > 10000 else None
 
     def starting(self, now):
         # El teléfono puede llevar varios segundos contando el corte anterior.
@@ -2961,8 +2991,12 @@ def adts(config, raw):
 class Program:
     """NV12 sin recomprimir y sonido PCM continuo. El codificador final pertenece a BELABOX.
     `owner` es el programa que la sostiene (Keeper)."""
+    # Cuánto se puede atrasar o adelantar la voz de la imagen, en ms, antes de acomodarla. Menos de eso no se nota en los labios.
+    LATE, EARLY, STALE = 60, 45, 150
+
     def __init__(self, owner, mode):
         self.owner, self.frames = owner, collections.deque(maxlen=64)
+        self.last, self.missed, self.slips, self.holes = None, 2, 0, 0      # lo último que sonó, turnos seguidos sin voz y la cuenta
         g = self.gst = owner.gst
         decoder = direct_plugins(g, mode)
         folder = PROGRAM
@@ -3019,6 +3053,32 @@ class Program:
         self.muted = False
         self.frames.append((at, config, data))
 
+    def pick(self, target):
+        """El pedazo de voz que toca, o None si no hay.
+        Una vez que empieza a hablar, van uno tras otro aunque su hora baile. La hora la marca la imagen grande, y una cámara de
+        29.97 cuadros la va corriendo 33 ms de ida y vuelta: perseguirla quitaba pedazos y metía silencios, que se oyen como tronidos.
+        Solo si ya se alejó de más se salta o se repite uno, que es lo que menos se nota."""
+        row = self.frames
+        if self.owner.covered:
+            row.clear()
+            self.missed = 2
+            return None
+        if self.missed < 2 and row and -self.STALE <= row[0][0] - target < -self.LATE and len(row) > 1:
+            row.popleft()
+            self.slips += 1
+        if self.missed > 1 or row and row[0][0] < target - self.LATE:
+            while len(row) > 1 and row[1][0] <= target:
+                row.popleft()
+        if row and target - self.STALE <= row[0][0] <= target + (self.EARLY if self.missed < 2 else 0):
+            self.missed, self.last = 0, row.popleft()
+            return self.last
+        if row and row[0][0] < target:
+            row.popleft()
+        self.missed += 1
+        self.slips += self.missed == 1
+        self.holes += self.missed == 2
+        return self.last if self.missed == 1 else None
+
     def sound(self):
         """Un reloj propio para el audio. Respetar la espera de la imagen y cubrir los huecos con silencio."""
         due, config = ms(), QUIET[2:]
@@ -3028,11 +3088,7 @@ class Program:
             if due > now:
                 time.sleep((due - now) / 1000)
             due = max(due, ms() - 40)
-            target, data = due - self.owner.delay, None
-            while self.frames and self.frames[0][0] <= target + 10:
-                at, config, data = self.frames.popleft()
-                if at < target - 80 or self.owner.covered:
-                    data = None
+            _, config, data = self.pick(due - self.owner.delay) or (0, config, None)
             silence, duration = quiet(b'\xaf\0' + config)
             b = self.gst.buffer(data or adts(config, silence[2:]))
             self.audio.push(self.gst.stamp(b, int((due - began) * 1e6)))
@@ -3170,15 +3226,17 @@ class Keeper:
 
     def confirm(self):
         """Cuenta los cuadros entregados al dispositivo o a memoria, incluso sin espectador."""
-        p, done, audio, heard, previous, told = self.program, 0, 0, ms(), None, (None, None)
+        p, done, audio, heard, previous, told, counted = self.program, 0, 0, ms(), None, (None, None, None), float('-inf')
         while True:
             reading, shaded = {k: bool(v) for k, v in p.readers.items()}, self.shaded
-            if (reading, self.peer, shaded) != (previous, *told):
+            if ms() - counted > 1000:
+                counted, voice = ms(), (p.slips, p.holes)
+            if (reading, self.peer, shaded, voice) != (previous, *told):
                 if reading != previous:
                     print('Lectores locales. ' + ', '.join(k + (' conectado' if v else ' sin lector') for k, v in reading.items()),
                           file=sys.stderr, flush=True)
-                previous, told = reading, (self.peer, shaded)
-                self.say(b'J', json.dumps({'lectores': reading, 'tapado': shaded}).encode())
+                previous, told = reading, (self.peer, shaded, voice)
+                self.say(b'J', json.dumps({'lectores': reading, 'tapado': shaded, 'sonido': {'ajustes': voice[0], 'huecos': voice[1]}}).encode())
             count, sent = p.video.rendered(), p.audio.rendered()
             if sent != audio:
                 audio, heard = sent, ms()
@@ -4721,7 +4779,8 @@ class Studio:
     · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
     # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=256M.
     QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
-    PORT, HOLD, FREEZE, MUTE, BACK, WAIT = 1937, 20000, 1500, 1000, 5000, 5000
+    PORT, HOLD, FREEZE, MUTE, HUSH, BACK, WAIT = 1937, 20000, 1500, 1000, 300, 5000, 5000
+    LOOSE = 45     # cuánto puede bailar la voz contra la imagen antes de acomodarla, en ms: menos de eso no se nota en los labios
     EARLY, FRESH = 600, 200        # adelantar el respaldo solo con otra imagen en movimiento
     # Búfer automático: hasta cuánto crece, cuánto deja de sobra, y cuánto devuelve después de cuánto rato tranquilo.
     EXTRA, MARGIN, LESS, CALM = 2000, 150, 250, 180000
@@ -4742,6 +4801,8 @@ class Studio:
         # Lo de la salida, por si llega una orden antes de que BELABOX la acepte por primera vez.
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
+        self.cuts = self.longest = self.fixes = 0      # cuántas veces se cortó la voz al aire, la peor en ms, y pedazos acomodados
+        self.beat = None                  # de qué reloj y de qué hora de cámara es el último pedazo de voz que salió
         self.clock = Clock()
         self.real = self.spoke = float('-inf')
         self.hidden = self.leaving = None         # la tapa, mientras el directo está tapado, y cuándo pediste quitarla
@@ -4898,7 +4959,7 @@ class Studio:
         if own:
             camera.taken = own[0] + own[1][0]
         if kind == 8:
-            self.sound(camera, at, body)
+            self.sound(camera, at, body, own)
         else:
             self.video(camera, at, body, own)
 
@@ -5183,30 +5244,70 @@ class Studio:
         """¿De verdad ya no se ve ni se oye nada? El relevo de la salida directa lo confirma aparte."""
         return bool(self.hidden) and (not (self.out and self.out.on) or not self.inset.virtual or bool(self.inset.link and self.inset.state.get('tapado')))
 
-    def sound(self, camera, at, body):
-        if body[0] >> 4 != 10 or len(body) < 3:
-            return
+    def sound(self, camera, at, body, own=None):
         now = ms()
+        if body[0] >> 4 != 10:
+            camera.odd = now
+            return
+        if len(body) < 3:
+            return
         if body[1] == 0:
             camera.aac = body if len(body) > 3 else None
             return
         if not camera.aac:
             return
+        if self.inset.virtual and not quiet(camera.aac):
+            camera.odd = now             # AAC, pero de un tipo que la salida directa no decodifica
+            return
         camera.sound = now
+        camera.blank = (camera.blank or now) if blank(body[2:]) else None
         if not (self.out and self.out.on) or self.hidden or camera.taken < self.clean or camera is not self.talks(now):
             return
         at -= self.epoch
+        step, self.beat = own[0] - self.beat[1] if own and self.beat and self.beat[0] is own[1] else 0, own and (own[1], own[0])
+        if 0 < step < 200:
+            # Va pegada al pedazo anterior. La diferencia entre su reloj y el de aquí baila con el WiFi, y seguirla al pie de la letra
+            # encimaba o separaba pedazos: se oye como un tronido. Si ya se alejó, se salta o se repite uno solo.
+            off = at - self.heard - step
+            self.fixes += self.LOOSE < abs(off) < self.LOOSE + 50
+            if self.LOOSE < -off < self.LOOSE + 50:
+                return
+            if self.LOOSE < off < self.LOOSE + 50:
+                self.heard += step
+                self.out.send(8, self.heard, body)
+            if abs(off) < self.LOOSE + 50:
+                at = self.heard + step
+        elif self.heard < at < self.heard + 10:
+            return                       # otra voz encima del último pedazo de la anterior: empieza con el que sigue
         if at <= self.heard:
-            camera.late += 1
-            if camera.late < 100:
+            # Lo que se quedó atorado en el WiFi llega de golpe y ya es viejo: se salta mientras vaya alcanzando el presente.
+            # Si en un segundo no avanzó, es que siempre viene así de atrasada.
+            behind = self.heard - at
+            if not camera.late or behind < camera.late[1] - 100:
+                camera.late = now, behind
+            if now - camera.late[0] < 1000:
                 return
             camera.push(self.heard + 1 - at)
             at = self.heard + 1
-        camera.late = 0
+        camera.late = None
         self.talker = camera
+        if not self.inset.virtual and at - self.heard > 50:
+            self.hush(at - 10)           # el hueco que dejó la anterior, para que la hora del sonido no brinque
         self.tone(camera.aac)
+        if 400 < now - self.spoke < float('inf'):
+            self.cuts, self.longest = self.cuts + 1, max(self.longest, now - self.spoke)
         self.heard, self.spoke = at, now
         self.out.send(8, at, body)
+
+    def hush(self, until):
+        """Silencio, pedazo por pedazo, hasta esa hora."""
+        made = quiet(self.voiced)
+        if not made:
+            self.tone(QUIET)
+            made = quiet(QUIET)
+        while self.heard + made[1] < until:
+            self.heard += made[1]
+            self.out.send(8, self.heard, made[0])
 
     def tone(self, config):
         if config != self.voiced:
@@ -5261,7 +5362,7 @@ class Studio:
     def talks(self, now):
         """De quién se oye: la que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
         def can(c):
-            return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1500 and c.key not in self.off
+            return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1000 and c.key not in self.off
         fixed = self.cameras.get(self.voice)
         if can(fixed):
             return fixed
@@ -5291,7 +5392,7 @@ class Studio:
             self.hidden = Cover(camera.height)
         first = self.hidden or camera
         self.air, self.cut, self.frozen, self.real, self.spoke = camera, True, first.still, now, now
-        self.header, self.voiced, self.wrong = first.avc, None, None
+        self.header, self.voiced, self.wrong, self.beat = first.avc, None, None, None
         self.metadata(first, here)
         out.send(9, here, first.avc)
         talker = self.talks(now)
@@ -5350,14 +5451,9 @@ class Studio:
             self.cut = True
             self.shown = here
             self.out.send(9, here, self.frozen)
-        if not self.inset.virtual and now - self.spoke > self.MUTE:
-            made = quiet(self.voiced)
-            if not made:
-                self.tone(QUIET)
-                made = quiet(QUIET)
-            while self.heard + made[1] < here - 100:
-                self.heard += made[1]
-                self.out.send(8, self.heard, made[0])
+        # BELABOX junta imagen y voz por su hora: sin voz tampoco saca la imagen. Si esa sigue llegando, el silencio entra pronto.
+        if not self.inset.virtual and now - self.spoke > (self.HUSH if self.shown - self.heard > self.HUSH else self.MUTE):
+            self.hush(here - 100)
         return False
 
     def health(self, now):
@@ -5379,6 +5475,10 @@ class Studio:
                     continue
             c.second(now, passed)
             self.relax(c, now)
+            said, c.said = c.said, c.voice(now)
+            if c.said and c.said != said:
+                log('%s: %s' % (c.key.split('-', 1)[-1], {'no': 'manda imagen sin sonido', 'mudo': 'su sonido llega en silencio total',
+                                                          'formato': 'su sonido no es compatible'}[c.said]))
             if c.kind != 'dji' or not c.link or now - c.since < 8000:
                 c.slow = 0
                 continue
@@ -5497,12 +5597,15 @@ class Studio:
             recent.sort(key=lambda c: not c.there())
         past = [{'k': k, 't': self.kinds[k], 'con': False, 'ok': False, 'oye': False, 'cortes': n, 'corte': reason}
                 for k, (n, reason) in reversed(self.past.items())]
-        return {'muestra': int(now), 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
+        airing = self.out and self.out.on and not self.hidden and math.isfinite(self.spoke)
+        voice = {'sinMs': round(now - self.spoke) if airing else None, 'cortes': self.cuts, 'mayorMs': round(self.longest), 'ajustes': self.fixes,
+                 **({'salida': self.inset.state.get('sonido')} if self.inset.virtual else {})}
+        return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'busquedas': self.searches.total, 'relevos': self.detours.total,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
-                              'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500,
+                              'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
                               'sinVideoMs': round(now - c.received) if math.isfinite(c.received) else None,
                               'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,

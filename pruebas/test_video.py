@@ -465,6 +465,100 @@ class Air(unittest.TestCase):
         self.assertIs(rig.s.talks(rig.now), rig.s.cameras[A])   # mejor la otra que quedarte sin voz
         self.check(rig)
 
+    def heard(self, rig, start=0):
+        """[(cuándo salió, su hora, qué pedazo o None si es silencio)] de la voz que recibió BELABOX."""
+        return [(now, ts, struct.unpack('!I', b[2:6])[0] if len(b) == 14 else None) for now, k, ts, b in rig.out[start:] if k == 8 and b[1] == 1]
+
+    def test_voice_has_no_clicks_with_uneven_wifi(self):
+        """El retraso del WiFi va y viene entre 5 y 200 ms, con un reloj que no va igual: ni un pedazo perdido ni encimado."""
+        for wait in (0, 1500):
+            dice, rig = random.Random(3), Rig(buferes={A: wait})
+            link = tq.Incoming(rig.s)
+            link.connection_made(Pipe())
+            rig.s.publish(link, A)
+            link.take(9, 0, AVC), link.take(8, 0, AAC)
+            t0, free, n, a, line = rig.now, 0, 0, 0, collections.deque()
+            while a < 46.875 * 240:
+                kind, ts = (9, n * 1001 / 30) if n * 1001 / 30 <= a * 64 / 3 else (8, a * 64 / 3)
+                free = max(free, ts * 1.00005 + 5 + 120 * (int(ts // 20000) % 2) + dice.expovariate(1 / 15))
+                body = (b'\x17' if n % 30 == 0 else b'\x27') + b'\1\0\0\0' + struct.pack('!IBd', n, 0, 0) + bytes(400) if kind == 9 else b'\xaf\1' + struct.pack('!Id', a, 0)
+                line.append((free, kind, int(ts), body))
+                n, a = n + (kind == 9), a + (kind == 8)
+            while line:
+                rig.step()
+                while line and line[0][0] <= rig.now - t0:
+                    link.take(*line.popleft()[1:])
+            got = [x for x in self.heard(rig) if x[0] - t0 > wait + 5000]
+            self.assertGreater(len(got), 10000)
+            self.assertLessEqual({b[2] - a[2] for a, b in zip(got, got[1:])}, {0, 1})                 # nada perdido
+            self.assertLessEqual(sum(b[2] == a[2] for a, b in zip(got, got[1:])), 4)                    # casi nada repetido
+            self.assertLessEqual({round(b[1] - a[1]) for a, b in zip(got, got[1:])}, {20, 21, 22, 23})  # una hora tras otra
+
+    def test_old_voice_is_skipped_after_a_long_stall(self):
+        """Un tirón más largo que el búfer: lo atorado llega de golpe. La voz vuelve al día, junto con su imagen, y no con dos segundos de atraso."""
+        rig = Rig(aire=A, voz=B, buferes={A: 2000, B: 2000}, tipos={A: 'dji', B: 'dji'}, registrada=True)
+        rig.cam(A), rig.cam(B)
+        rig.run(6)
+        rig.cams[B].held = True
+        rig.run(6)
+        rig.cams[B].held = False
+        start = len(rig.out)
+        rig.run(8)
+        self.assertIs(rig.s.talks(rig.now), rig.s.cameras[B])
+        for now, ts, n in self.heard(rig, start):
+            if n is not None:
+                self.assertLess(abs(now - 1e6 - n * 64 / 3 - 2000), 80, n)
+        self.check(rig)
+
+    def test_silence_comes_in_before_the_picture_waits(self):
+        """Se calla la del micrófono y la del aire sigue: BELABOX no saca imagen sin sonido, así que el silencio entra enseguida."""
+        rig = Rig(aire=A, voz=B, buferes={A: 1000, B: 1000}, tipos={A: 'dji', B: 'dji'}, registrada=True)
+        rig.cam(A), rig.cam(B)
+        rig.run(5)
+        rig.cams[B].on = False
+        start = len(rig.out)
+        rig.run(4)
+        got = self.heard(rig, start)
+        self.assertLess(max(b[0] - a[0] for a, b in zip(got, got[1:])), 450)
+        self.assertIn(None, [n for _, _, n in got])
+        self.assertLess(max(b[1] - a[1] for a, b in zip(got, got[1:])), 45)         # sin huecos en la hora
+        self.assertIs(rig.s.talks(rig.now), rig.s.cameras[A])
+        self.assertEqual(rig.s.report()['sonido']['cortes'], 1)
+
+    def test_what_is_wrong_with_its_sound(self):
+        rig = Rig(aire=A, tipos={A: 'dji', B: 'rtmp', DRON: 'fly'}, registrada=True)
+        a, b, c = rig.cam(A), rig.cam(B), rig.cam(DRON, audio=False)
+        said = lambda: {e['k']: e['sonido'] for e in rig.s.report()['entradas']}
+        rig.run(4)
+        self.assertEqual(said(), {A: None, B: None, DRON: None})                      # recién conectada no se juzga
+        b.audio = False
+        for _ in range(100):
+            rig.run(.1)
+            b.link.take(8, int(rig.now - b.t0), b'\x2f\xff\xfb\x90\x64' + bytes(300))        # MP3
+        self.assertEqual(said(), {A: None, B: 'formato', DRON: 'no'})
+        a.audio = False
+        for i in range(600):
+            rig.run(.02)
+            a.link.take(8, int(rig.now - a.t0), tq.quiet(AAC)[0])
+        self.assertEqual((said()[A], rig.s.report()['sonido']['cortes']), ('mudo', 0))
+        a.audio, a.a = True, int((rig.now - a.t0) * 3 / 64)
+        rig.run(1)
+        self.assertIsNone(said()[A])
+
+    def test_blank_sound(self):
+        self.assertTrue(tq.blank(tq.quiet(AAC)[0][2:]))
+        self.assertTrue(tq.blank(bytes.fromhex('21004990021900') + bytes(300)))       # el mismo, relleno hasta su tamaño de siempre
+        self.assertTrue(tq.blank(bytes.fromhex('2100000000') + bytes(300)))
+        self.assertFalse(tq.blank(bytes.fromhex('214ff4800d') + bytes(300)))
+        self.assertTrue(tq.blank(bytes.fromhex('011c0000') + bytes(300)))             # un solo canal
+        self.assertFalse(tq.blank(bytes.fromhex('011c7e00') + bytes(300)))
+        # Algunos codificadores ponen su nombre al principio, de vez en cuando: corto, o largo con su propia cuenta
+        name = bytes.fromhex('de02004c61766336302e33312e313032')
+        self.assertTrue(tq.blank(name + bytes.fromhex('00422008c11838')))
+        self.assertFalse(tq.blank(name + bytes.fromhex('0042551f') + bytes(300)))
+        for n in range(20):
+            tq.blank(bytes([0xde] * n))                                                  # aunque venga roto, no truena
+
     def test_clock_drift(self):
         """Cinco horas con un reloj que adelanta y otro que atrasa 200 ms por hora: nunca se junta retraso."""
         dice = random.Random(1)
@@ -602,7 +696,7 @@ class Buffer(unittest.TestCase):
             rig.run(8)
             _, _, ts, b = next(x for x in reversed(rig.out) if x[1] == 9 and len(x[3]) > 300)
             _, _, heard, a = next(x for x in reversed(rig.out) if x[1] == 8 and len(x[3]) == 14)
-            self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:6])[0] * 64 / 3)), 5)
+            self.assertLess(abs((ts - struct.unpack('!I', b[5:9])[0] * 100 / 3) - (heard - struct.unpack('!I', a[2:6])[0] * 64 / 3)), 46)   # lo que no se nota en los labios
             self.assertLess(abs(self.delay(rig) - wait), 40)
 
     def test_rtmp_burst_grouped_by_track(self):

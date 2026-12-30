@@ -17,7 +17,13 @@ from unittest.mock import MagicMock, Mock, patch
 from test_video import A, B, tq
 
 
+CLOCK = tq.ms
+
+
 class Direct(unittest.TestCase):
+    def setUp(self):
+        tq.ms = CLOCK                  # las de video dejan puesto su reloj de mentiras
+
     def test_profile(self):
         for mode in ('v4l2', 'memoria'):
             profile = tq.direct_profile(mode)
@@ -123,6 +129,65 @@ class Direct(unittest.TestCase):
         link = i.link = Mock()
         i.close()
         self.assertFalse(link.send.called)
+
+    def speak(self, delay, seconds=120, ppm=0, late=lambda t: 0, lost=()):
+        """La voz de la salida directa con un reloj de mentiras: [número de pedazo, o None si fue silencio], la clase y cuánto se separó de la imagen."""
+        p = tq.Program.__new__(tq.Program)
+        p.owner, p.frames = SimpleNamespace(covered=False, delay=0), tq.collections.deque(maxlen=64)
+        p.last, p.missed, p.slips, p.holes = None, 2, 0, 0
+        line = tq.collections.deque((n * 64 / 3 * (1 + ppm / 1e6), n) for n in range(int(seconds * 46.875)) if n not in lost)
+        out, off, due = [], [], 0.0
+        while due < seconds * 1000 - 500:
+            p.owner.delay = delay(due)
+            while line and line[0][0] + late(line[0][0]) <= due:
+                at, n = line.popleft()
+                p.frames.append((at, b'\x11\x90', n))
+            got = p.pick(due - p.owner.delay)
+            out.append(got and got[2])
+            if got:
+                off.append(got[0] - (due - p.owner.delay))
+            due += 64 / 3
+        return out, p, off
+
+    def test_voice_has_no_holes_while_the_picture_drifts(self):
+        """Una cámara de 29.97 cuadros corre la hora de la imagen 33 ms de ida y vuelta cada medio minuto. La voz no la persigue."""
+        out, p, off = self.speak(lambda t: 65 + t / 1000 % 33.3, 300)
+        first = next(i for i, n in enumerate(out) if n is not None)
+        self.assertLess(first, 10)
+        self.assertLessEqual(p.slips, 1)
+        self.assertEqual(p.holes, 0)
+        self.assertNotIn(None, out[first:])
+        self.assertLessEqual(max(map(abs, off)), 82)
+
+    def test_voice_follows_a_clock_that_runs_differently(self):
+        for ppm in (-100, 100):
+            out, p, off = self.speak(lambda t: 65, 1200, ppm)
+            # 100 partes por millón en 20 minutos son 120 ms: se salta o se repite un pedazo unas pocas veces y nunca hay silencio.
+            self.assertTrue(2 <= p.slips <= 6, p.slips)
+            self.assertEqual((p.holes, out[10:].count(None)), (0, 0))
+            self.assertLessEqual(max(map(abs, off)), 82)
+
+    def test_voice_after_a_hole(self):
+        out, p, off = self.speak(lambda t: 65, 20, lost=range(200, 260))
+        gone = [i for i, n in enumerate(out) if n is None and i > 10]
+        self.assertTrue(56 <= len(gone) <= 60, len(gone))
+        self.assertEqual(gone, list(range(gone[0], gone[0] + len(gone))))       # un solo hueco, sin tartamudeo
+        self.assertEqual((p.holes, p.slips), (1, 1))
+        after = [n for n in out[gone[-1] + 1:]]
+        self.assertEqual(after, list(range(after[0], after[0] + len(after))))
+        self.assertLess(max(map(abs, off[-50:])), 25)                           # y regresa a tiempo con la imagen
+        # Un solo pedazo que se atora un momento no deja silencio.
+        out, p, off = self.speak(lambda t: 65, 20, late=lambda t: 90 if 9000 < t < 9100 else 0)
+        self.assertEqual((p.holes, out[10:].count(None)), (0, 0))
+
+    def test_voice_covered(self):
+        p = tq.Program.__new__(tq.Program)
+        p.owner, p.frames = SimpleNamespace(covered=True, delay=0), tq.collections.deque([(0, b'', 1), (21, b'', 2)])
+        p.last, p.missed, p.slips, p.holes = (0, b'', 0), 0, 0, 0
+        self.assertIsNone(p.pick(0))
+        p.owner.covered = False
+        self.assertIsNone(p.pick(21))        # lo que se dijo tapado no sale después
+        self.assertEqual((p.slips, p.holes), (0, 0))
 
     def keeper(self):
         if not hasattr(os, 'memfd_create'):
