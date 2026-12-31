@@ -124,7 +124,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.11.0'
+VERSION = '1.11.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -931,11 +931,11 @@ class Server:
         out.sort(key=lambda c: not c['on'])      # si son muchas, se quedan fuera las apagadas
         mine = lambda x: v.saved['lista'].get(x['k'], {})
         wired = [{'f': x['f'], 'n': line(x['n'] or (mine(x).get('n') if mine(x).get('quien') and mine(x).get('on') else None) or '', 30) or None, 'e': x['estado'], 'on': mine(x).get('on') is True, 'i': marks.get(x['k']),
-                  'ig': x['igual'], 'b': x['espera'] if x['espera'] is not None else x['propio'], 'm': x['medido'], 'con': marks.get(x['con']), 'sv': bool(x['sinVoz'])}
+                  'ig': x['igual'], 'b': x['espera'] if x['espera'] is not None else x['propio'], 'm': x['medido'], 'con': marks.get(x['con']), 'sv': bool(x['sinVoz']), 'wf': x.get('junto')}
                  for x in s.get('cables', [])]
         inset, usb, wide = s['recuadro'], s.get('usb') or {}, s['aire']
         small = inset['k'] if inset['k'] != wide else s['elegida'] if s['elegida'] != wide else None
-        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12], 'cb': wired,
+        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12], 'cb': wired, 'ur': s.get('usbCaido'),
                 'vz': Ear.KEY if s['voz'] == Ear.KEY else marks.get(s['voz']), 'mudos': (s.get('sonido') or {}).get('sinMs'),
                 'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
                 'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
@@ -5454,6 +5454,18 @@ def plugged(root='/sys'):
     return {'usb': found, 'hdmi': ('listo', 'Cámara HDMI', video) if video else ('no', None, None)}
 
 
+def aboard(root='/sys'):
+    """Lo que da internet o WiFi por USB: {dónde: 'wifi' o 'red'}. Solo se mira: estos equipos no se abren ni se tocan nunca."""
+    out, base = {}, os.path.join(root, 'class/net')
+    with contextlib.suppress(OSError):
+        for name in os.listdir(base):
+            part = os.path.basename(os.path.realpath(os.path.join(base, name, 'device')))      # 5-1.2:1.0
+            if re.fullmatch(r'\d+-[\d.]+:\d+\.\d+', part):
+                radio = any(os.path.exists(os.path.join(base, name, x)) for x in ('phy80211', 'wireless'))
+                out[part.partition(':')[0]] = 'wifi' if radio else 'red'
+    return out
+
+
 def held(device, root='/sys'):
     """¿Otro programa ya tiene abierta esa cámara USB? Pasa si en BELABOX quedó elegido un modo «libuvch264»."""
     base = os.path.join(root, 'bus/usb/devices', device)
@@ -5728,9 +5740,33 @@ class Seats:
     si conectas otra, sale aparte y apagada. Nunca se prende una que no pediste."""
     def __init__(self, studio):
         self.studio, self.at = studio, {}
+        self.nets, self.gone = {}, {}         # lo que da WiFi o internet por USB, y lo que se cayó: {dónde: (qué es, desde cuándo)}
 
-    def look(self, now=None):
+    def mind(self, nets, now):
+        """Cuida lo demás que va por USB. Una cámara puede dejar sin corriente al adaptador WiFi, y con él se irían las inalámbricas."""
+        if not any(c.wanted() for c in self.studio.cables if c.source != 'hdmi'):
+            self.gone = {}
+        else:
+            for port, kind in self.nets.items():
+                if port not in nets:
+                    self.gone.setdefault(port, (kind, now))
+                    log('Se desconectó de la Box %s, que va por USB' % ('el WiFi' if kind == 'wifi' else 'una red'))
+        back = [kind for port, kind in nets.items() if port not in self.nets]       # volvió, aunque sea en otra entrada
+        self.gone = {p: x for p, x in self.gone.items() if p not in nets and x[0] not in back and now - x[1] < 600000}
+        self.nets = nets
+
+    def lost(self, now):
+        kinds = {kind for kind, since in self.gone.values() if now - since > 3000}
+        return 'wifi' if 'wifi' in kinds else 'red' if kinds else None
+
+    def beside(self, port):
+        """¿Comparte entrada con el WiFi o con una red? En la misma se reparten la velocidad."""
+        kinds = {kind for p, kind in self.nets.items() if port and p.partition('-')[0] == port.partition('-')[0]}
+        return 'wifi' if 'wifi' in kinds else 'red' if kinds else None
+
+    def look(self, now=None, nets=None):
         s, now = self.studio, now or plugged()
+        self.mind(aboard() if nets is None else nets, ms())
         slots, free, taken = [c for c in s.cables if c.source != 'hdmi'], list(now['usb']) if s.token else [], {}
         owner = {c.source: s.owners.get(c.key) if c.wanted() else None for c in slots}
 
@@ -5849,7 +5885,8 @@ class Cable:
         c = self.camera
         return {'f': self.source, 'k': self.key, 'n': self.found[1], 'quien': [self.found[3], self.found[2]] if self.found[3:] and self.found[3] else None, 'estado': self.condition(), 'igual': self.equal, 'propio': self.own,
                 'espera': round(c.wait) if c and c.link else None, 'con': self.mate.key if self.equal and self.mate else None,
-                'medido': self.lags.get(self.mate.key) if self.mate else None, 'sinVoz': self.mute if c and c.link else None}
+                'medido': self.lags.get(self.mate.key) if self.mate else None, 'sinVoz': self.mute if c and c.link else None,
+                'junto': self.studio.seats.beside(self.found[2]) if self.source != 'hdmi' and self.found[0] in ('listo', 'modo') else None}
 
     # --- Traerla ---
 
@@ -6822,7 +6859,7 @@ class Studio:
         return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
-                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables],
+                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables], 'usbCaido': self.seats.lost(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),

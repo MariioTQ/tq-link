@@ -76,6 +76,23 @@ class Plugs(unittest.TestCase):
             self.assertEqual(tq.spot('1-5', root), '/dev/bus/usb/001/005')
             self.assertIsNone(tq.spot('9-9', root))
 
+    def test_leaves_the_rest_alone(self):
+        """El adaptador WiFi, un módem y los micrófonos van por la misma placa: nunca se confunden con una cámara."""
+        with tempfile.TemporaryDirectory() as root:
+            put, usb = board(root)
+            usb('5-1', '0e8d', 'Wireless_Device', ('e0', 'e0', 'ff'), driver='mt7921u')
+            usb('5-2', '0e8d', 'MediaTek CD-ROM', ('08',), driver='usb-storage')        # así aparecen algunos antes de volverse WiFi
+            usb('3-1.2', '2c7c', 'Modem 5G', ('ff', '02', '0a'), driver='cdc_ether')
+            usb('1-1', '2ca3', 'DJI MIC MINI', ('01', '01', '03'), 1)
+            self.assertEqual(tq.plugged(root)['usb'], [])
+            for name, part, radio in (('wlan1', '5-1/5-1:1.0', True), ('usb0', '3-1.2/3-1.2:1.1', False), ('eth0', None, False)):
+                put('class/net/%s/address' % name)
+                if radio:
+                    put('class/net/%s/phy80211/index' % name, '1')
+                if part:
+                    os.symlink(os.path.join(root, 'bus/usb/devices', part), os.path.join(root, 'class/net', name, 'device'))
+            self.assertEqual(tq.aboard(root), {'5-1': 'wifi', '3-1.2': 'red'})
+
     def test_two_never_get_mixed_up(self):
         r = tq.Reader(None)
         p3, a5, mic = '/dev/bus/usb/001/004', '/dev/bus/usb/003/002', '/dev/bus/usb/001/009'
@@ -126,6 +143,31 @@ class Places(unittest.TestCase):
         s, _ = self.studio(on=[USB2], usb2=['a5', '1-2'])
         got = s.seats.look({'usb': [('modo', 'Osmo', '1-2', 'zz')], 'hdmi': ('no', None, None)})
         self.assertEqual((got['usb'][0], got['usb2'][0]), ('no', 'modo'))
+
+    def test_looks_after_the_wifi(self):
+        now = 1000.0
+        self.addCleanup(lambda: (setattr(tq, 'ms', REAL[0]), setattr(tq, 'log', REAL[1])))
+        tq.ms, tq.log = lambda: now, lambda *a: None
+        s, _ = self.studio(on=[USB], usb=['p3', '1-4'])
+        cable = s.cables[0]
+
+        def look(**nets):
+            cable.found = s.seats.look({'usb': [self.P3], 'hdmi': ('no', None, None)}, {k.replace('_', '-'): v for k, v in nets.items()})['usb']
+            return cable.report()['junto'], s.report()['usbCaido']
+        look5 = {'1-1': 'wifi'}
+        cable.found = s.seats.look({'usb': [self.P3], 'hdmi': ('no', None, None)}, look5)['usb']
+        self.assertEqual(cable.report()['junto'], 'wifi')                      # misma entrada
+        s.seats.look({'usb': [self.P3], 'hdmi': ('no', None, None)}, {'5-1': 'wifi'})
+        self.assertEqual((cable.report()['junto'], s.report()['usbCaido']), (None, None))        # lo cambiaste de entrada: no es una caída
+        self.assertEqual(look(), (None, None))                                 # apenas se fue
+        now += 4000
+        self.assertEqual(look(), (None, 'wifi'))
+        self.assertEqual(s.seats.look({'usb': [], 'hdmi': ('no', None, None)}, {'5-1': 'wifi'})['usb'][0], 'no')
+        self.assertIsNone(s.report()['usbCaido'])                              # volvió
+        look()
+        now += 4000
+        s.order({'apagadas': [USB, USB2]})                                     # sin cámara por USB no es asunto de ella
+        self.assertEqual(look(), (None, None))
 
     def test_waits_for_the_list(self):
         s = tq.Studio()                                                        # todavía no sabe cuáles están prendidas
