@@ -2249,6 +2249,37 @@ class Receiver(unittest.TestCase):
             out = self.talk(rig, 6)
             self.assertAlmostEqual(out[-1][0] - out[-1][1], 1000 + much, delta=40)
 
+    def test_every_little_tap_is_heard_in_the_direct_output(self):
+        """Mario, 31 dic: «si lo muevo no veo que se aplique». En la salida directa, 50 ms se perdían en las tolerancias de la voz."""
+        rig = self.rig({A: 2000}, ajuste=500)
+        s, p, heard, due = rig.s, tq.Program.__new__(tq.Program), [], [rig.now]
+        s.inset.virtual = 'memoria'
+
+        def belabox():
+            s.out = tq.Local(s)
+            s.begin(s.out)
+        rig.belabox = belabox
+        p.owner, p.frames, p.muted = types.SimpleNamespace(covered=False, delay=65), collections.deque(maxlen=64), False
+        p.last, p.missed, p.slips, p.holes = None, 2, 0, 0
+
+        def listen():
+            link = s.inset.link
+            if link and not hasattr(link, 'before'):
+                link.before = link.send
+                link.send = lambda kind, slot, at, body: p.receive(at, body, bool(slot)) if kind == b'A' else link.before(kind, slot, at, body)
+            while due[0] <= rig.now:
+                got = p.pick(due[0] - p.owner.delay)
+                if got and got[2][-1:] == b'U':
+                    heard.append(due[0] - struct.unpack('!d', got[2][-9:-1])[0])
+                due[0] += 64 / 3
+        rig.cam(A)
+        self.talk(rig, 8, every=listen)
+        for much in (550, 600, 650, 600, 550, 500, 450, 1000, 950, 0, -50, -500, -450, 300):
+            s.order({'ajuste': much})
+            self.talk(rig, 4, every=listen)
+            self.assertAlmostEqual(heard[-1], 2000 + much + p.owner.delay, delta=25, msg=str(much))
+        self.assertLessEqual(p.holes, 14)
+
     def test_the_voice_can_go_ahead_of_the_picture(self):
         """Mario, 31 dic: «se ve primero la imagen y el audio después, aún así le bajé al máximo»."""
         rig = self.rig({A: 1000})

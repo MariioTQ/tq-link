@@ -202,7 +202,7 @@ class Direct(unittest.TestCase):
         heard = []
 
         def program():
-            k.program = SimpleNamespace(video=SimpleNamespace(push=out.append, trouble=lambda: None), receive=lambda at, body: heard.append(body))
+            k.program = SimpleNamespace(video=SimpleNamespace(push=out.append, trouble=lambda: None), receive=lambda at, body, fresh: heard.append(body + b'!' * fresh))
         k.open = program
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -266,8 +266,9 @@ class Direct(unittest.TestCase):
             first.push(n)
         time.sleep(.03)
         first.receive(5, b'voz')
+        first.receive(6, b'voz', True)      # el pedazo que sigue a un cambio del ajuste
         time.sleep(.05)
-        self.assertEqual(([b for _, b, _ in out], heard), ([1, 2, 3], [b'voz']))
+        self.assertEqual(([b for _, b, _ in out], heard), ([1, 2, 3], [b'voz', b'voz!']))
         first.sock.shutdown(socket.SHUT_RDWR)       # truena
         time.sleep(.45)
         held = [b for _, b, _ in out][3:]

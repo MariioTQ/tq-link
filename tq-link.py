@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.12.1'
+VERSION = '1.12.2'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -855,7 +855,7 @@ class Server:
                 'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
                 'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
                 'usb': {'n': line(usb.get('n'), 30), 'e': usb.get('estado'), 'o': usb.get('oye', False), 'mi': (usb.get('mic') or [None])[0],
-                        'aj': usb.get('ajuste'), 'm': usb.get('medido'), 'cb': bool(usb.get('cable')), 'mn': usb.get('tope')}
+                        'aj': usb.get('ajuste'), 'm': usb.get('medido'), 'cb': bool(usb.get('cable')), 'mn': usb.get('tope'), 'w': usb.get('espera')}
                 if usb.get('n') or s['voz'] == Ear.KEY else None,
                 'pip': {**{x: inset[x] for x in ('on', 'estado', 'mal', *Inset.LOOK)}, 'i': marks.get(small), 'fps': inset.get('fps')},
                 'w': [{'own': n.get('propio', False), 'ghz': n.get('ghz'), 'dbm': n.get('dbm')} for n in (self.cameras or {}).get('redes', [])]}
@@ -3239,6 +3239,7 @@ class Program:
     `owner` es el programa que la sostiene (Keeper)."""
     # Cuánto se puede atrasar o adelantar la voz de la imagen, en ms, antes de acomodarla. Menos de eso no se nota en los labios.
     LATE, EARLY, STALE = 60, 45, 150
+    jump = None      # el pedazo desde el que tú cambiaste el ajuste: ese sí entra a su hora exacta, sin tolerancia
 
     def __init__(self, owner, mode):
         self.owner, self.frames = owner, collections.deque(maxlen=64)
@@ -3286,9 +3287,11 @@ class Program:
                     raise RuntimeError('no se pudo comprobar el lector de ' + name)
         return watch
 
-    def receive(self, at, body):
+    def receive(self, at, body, fresh=False):
         if self.owner.covered:
             return
+        if fresh:
+            self.jump = at
         config, raw = body[:2], body[2:]
         data = adts(config, raw)
         if not data:
@@ -3307,8 +3310,10 @@ class Program:
         row = self.frames
         if self.owner.covered:
             row.clear()
-            self.missed = 2
+            self.missed, self.jump = 2, None
             return None
+        if self.jump is not None and row and row[0][0] >= self.jump:
+            self.missed, self.jump = max(self.missed, 2), None
         if self.missed < 2 and row and -self.STALE <= row[0][0] - target < -self.LATE and len(row) > 1:
             row.popleft()
             self.slips += 1
@@ -3432,7 +3437,7 @@ class Keeper:
                     self.delay = at
                     self.fresh.put((peer, slot, room))
                 elif kind == b'A' and self.program:
-                    self.program.receive(at, body)
+                    self.program.receive(at, body, bool(slot))
                 elif kind == b'T':
                     # Aquí y no en el mezclador: así sigue tapado aunque ese truene o se vuelva a abrir.
                     if self.covered and not slot:
@@ -3597,8 +3602,8 @@ class Relay:
             g.gst_mini_object_unref(b)
         self.say(b'V', slot, m.wait + m.drift)
 
-    def receive(self, at, body):
-        self.say(b'A', at=at, body=body)
+    def receive(self, at, body, fresh=False):
+        self.say(b'A', int(fresh), at, body)
 
     def cover(self, on):
         self.say(b'T', int(on))
@@ -3649,7 +3654,8 @@ class Local:
     def send(self, kind, at, body):
         s = self.studio
         if kind == 8 and body[1] == 1 and s.voiced and s.inset.awake and s.inset.link:
-            s.inset.link.send(b'A', 0, s.epoch + at, s.voiced[2:4] + body[2:])
+            fresh, s.jump = s.jump, False
+            s.inset.link.send(b'A', int(fresh), s.epoch + at, s.voiced[2:4] + body[2:])
 
     def close(self):
         self.on = False
@@ -4491,7 +4497,7 @@ class Mixer:
                     self.arrange(json.loads(body))
                     self.turn.notify_all()
             elif kind == b'A' and self.program:
-                self.program.receive(at, body)
+                self.program.receive(at, body, bool(i))
             elif kind == b'T' and self.program:
                 self.program.cover(i)
             elif kind == b'Z':
@@ -5922,6 +5928,7 @@ class Studio:
         # Lo de la salida, por si llega una orden antes de que BELABOX la acepte por primera vez.
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
+        self.jump = False               # acabas de cambiar el ajuste de la voz: lo que sigue va a su hora exacta
         self.cuts = self.longest = self.fixes = 0      # cuántas veces se cortó la voz al aire, la peor en ms, y pedazos acomodados
         self.beat = None                  # de qué reloj y de qué hora de cámara es el último pedazo de voz que salió
         self.clock = Clock()
@@ -6168,6 +6175,8 @@ class Studio:
         if not much or not camera.there():
             return
         camera.move(much)
+        if camera is self.ear.camera and self.talker is camera:
+            self.beat, self.jump = None, True      # sin esto, un cambio chico se perdía en la tolerancia de abajo
         if much > 0:
             camera.hold = now + much      # no se cayó: la de respaldo no tiene por qué entrar
         else:
