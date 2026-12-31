@@ -277,10 +277,86 @@ class Panel(unittest.TestCase):
         s.video.state['aire'] = None
         self.assertEqual(s.incoming(), {'kbps': 0, 'alto': 0, 'fps': 0})
 
+    def test_stage(self):
+        """Lo que se ve y se oye, contado y pedido desde Kick Feed, con el proceso de video de verdad."""
+        s = tq.Server(self.dir.name, 0)
+        self.assertIsNone(s.report()['escena'])
+        v = s.video = tq.Video(self.dir.name)
+        self.assertIsNone(s.report()['escena'])               # todavía arranca
+        studio, sent, token = tq.Studio(), [], v.saved['token']
+        studio.order(v.setup())
+        me, keys = 'tql-panel-12345678', [token + '-d1a2b3', token + '-d4e5f6', token + '-dron']
+
+        def tell(m):
+            sent.append(m)
+            studio.order(m)
+            v.hear(studio.report())
+        v.tell = tell
+        v.hear(studio.report())
+        s.seen[me] = {'nombre': 'Poco', 'datos': 0, 'info': {'tqCams': [{'i': 'aa11', 'n': 'Pocket 3', 'on': True}, {'i': 'bb22', 'n': 'Pocket 3', 'on': True}]}}
+        v.ask(me, {'lista': [{'k': keys[0], 'n': 'Pocket 3', 't': 'dji'}, {'k': keys[1], 'n': 'Pocket 3', 't': 'dji'},
+                             {'k': keys[2], 'n': 'Dron', 't': 'fly', 'on': False}]})
+
+        def comes(*those):
+            v.state['entradas'] = [{'k': k, 'ok': True, 'con': True, 'kbps': 6000, 'alto': 1080, 'fps': 30, 'mic': [80, 0, 0, 0, 0]} for k in those]
+        go = lambda **d: run_now(s.order(d))
+        x = s.report()['escena']
+        a, b, dron = (c['i'] for c in x['c'])
+        self.assertEqual([(c['n'], c['d'], c['p'], c['on'], c['v']) for c in x['c']],
+                         [('Pocket 3', 'aa11', tq.tag(me), True, False), ('Pocket 3', 'bb22', tq.tag(me), True, False), ('Dron', None, tq.tag(me), False, False)])
+        text = json.dumps(tq.summary(s.report()), allow_nan=False)
+        for secret in (token, me, 'd1a2b3', 'dron'):          # ni la llave de las cámaras ni su dirección salen a internet
+            self.assertNotIn(secret, text)
+        # Al aire: solo la que está mandando
+        self.assertEqual(go(c='aire', i=a), (False, 'Todavía no llega el video de Pocket 3'))
+        self.assertEqual(go(c='aire', i=dron), (False, 'Dron está apagada'))
+        self.assertFalse(go(c='aire', i='0' * 10)[0])
+        comes(keys[0], keys[1])
+        self.assertEqual((s.report()['escena']['c'][0]['mi'], go(c='aire', i=a)), (80, (True, 'Pocket 3 entra al aire')))
+        self.assertEqual((studio.chosen, s.report()['escena']['e']), (keys[0], a))
+        # Recuadro
+        comes(keys[0])
+        self.assertEqual(go(c='pip', on=True), (False, 'Prende otra cámara para ponerla en el recuadro'))
+        comes(keys[0], keys[1])
+        self.assertTrue(go(c='pip', on=True)[0])
+        p = s.report()['escena']['pip']
+        self.assertEqual((p['on'], p['i'], p['tam'], p['esq']), (True, b, 30, 'ad'))
+        comes(keys[0], keys[1])
+        self.assertFalse(go(c='pip', i=a)[0])                 # ya va en grande
+        self.assertTrue(go(c='pip', x=200, y=900, tam=400, forma='circulo', borde=False)[0])
+        p = s.report()['escena']['pip']
+        self.assertEqual([p[k] for k in ('x', 'y', 'esq', 'forma', 'borde')], [200, 900, None, 'circulo', False])
+        comes(keys[0], keys[1])
+        self.assertTrue(go(c='aire', i=b)[0])                 # la chica pasa a grande: se intercambian
+        self.assertEqual([s.report()['escena'][k] for k in ('e',)] + [s.report()['escena']['pip']['i']], [b, a])
+        self.assertFalse(go(c='pip', tam='x')[0])
+        # Voz, ajustes y tapa
+        self.assertEqual(go(c='voz', i=a)[0:2], (True, 'Se oye siempre Pocket 3'))
+        self.assertEqual(s.report()['escena']['vz'], a)
+        self.assertFalse(go(c='voz', i='usb')[0])
+        self.assertTrue(go(c='voz', i='')[0])
+        self.assertEqual((s.report()['escena']['vz'], studio.voice), (None, None))
+        self.assertTrue(go(c='aj', k='respaldo', on=False)[0])
+        self.assertIs(s.report()['escena']['aj']['respaldo'], False)
+        self.assertFalse(go(c='aj', k='token', on=True)[0])
+        self.assertTrue(go(c='tapa', on=True)[0])
+        self.assertIn(s.report()['escena']['tapa'], (1, 2))
+        self.assertTrue(go(c='tapa', on=False)[0])
+        # Si el proceso de video se queda callado no se inventa nada, y un dato raro no tumba el reporte
+        v.state['muestra'] -= 5000
+        self.assertEqual((s.report()['escena'], go(c='aire', i=a)[0]), ({'sal': 'averia', 'c': []}, False))
+        v.state['muestra'] += 5000
+        v.state['recuadro'] = 7
+        self.assertIsNone(s.report()['escena'])
+
     def test_cams(self):
         self.assertIsNone(tq.cams(None))
         self.assertEqual(tq.cams([{'i': 'ab12', 'n': '<b>Pocket\n', 'on': 1, 's': 5, 'l': 'x', 'b': 300}, {'i': 'AA:BB:CC'}, 7]),
                          [{'i': 'ab12', 'n': 'b Pocket', 'on': False, 's': '', 'l': '', 'b': None}])
+
+
+def run_now(work):
+    return asyncio.new_event_loop().run_until_complete(work)
 
 
 class Networks(unittest.TestCase):

@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.8.14'
+VERSION = '1.9.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -624,6 +624,7 @@ class Server:
         self.diary = None     # lo que ha pasado (ver Diary)
         self.upload = None    # hora de lectura y lista de (tipo, Mbps) mientras transmites
         self.video = None     # el proceso que recibe las cámaras (ver Video)
+        self.odd = None
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
 
@@ -767,6 +768,8 @@ class Server:
             self.until = now + PAIRING if on else now
             log('Kick Feed %s los teléfonos nuevos' % ('deja entrar a' if on else 'ya no deja entrar a'))
             return True, 'Abre TQ Link en el teléfono y toca Buscar mi BELABOX' if on else 'Ya no entran teléfonos nuevos'
+        if c in ('aire', 'pip', 'voz', 'tapa', 'aj'):
+            return self.direct(c, d)
         id = next((x for x in self.seen if tag(x) == d.get('p')), None)
         if not id:
             return False, 'Ese teléfono ya no está en tu BELABOX'
@@ -812,6 +815,104 @@ class Server:
             return r.get('ok') is True, line(r.get('t'), 120) or ('Listo' if r.get('ok') is True else 'No se pudo')
         return False, 'Tu BELABOX no conoce esa orden: actualiza TQ Link'
 
+    # --- Lo que sale al aire: qué cámara, el recuadro, la voz y la tapa ---
+
+    def marks(self):
+        """{marca: llave}. Fuera de la Box cada cámara va con una marca: de ahí no se saca su llave ni su dirección."""
+        return {tag('%s|%s' % (c.get('de'), k)): k for k, c in self.video.saved['lista'].items()} if self.video else {}
+
+    def stage(self):
+        """Lo que se ve y se oye, para Kick Feed. None = esta Box no recibe varias cámaras, o todavía arranca."""
+        v = self.video
+        if not v or not v.state and not v.broken:
+            return None
+        s = v.state
+        if not s or 'recuadro' not in s or ms() - s.get('muestra', 0) > 3500:
+            return {'sal': 'averia', 'c': []}
+        marks = {k: m for m, k in self.marks().items()}
+        # Los interruptores de las DJI son del teléfono que las prende: se busca cuál es cuál por su nombre y su orden.
+        theirs = {}
+        for id, seen in self.seen.items():
+            for c in cams(seen['info'].get('tqCams')) or []:
+                theirs.setdefault((id, c['n']), []).append(c['i'])
+        found, out = {e['k']: e for e in s['entradas']}, []
+        for k, c in v.saved['lista'].items():
+            e, name = found.get(k, {}), line(c.get('n'), 30) or ('Cámara DJI' if c['t'] == 'dji' else 'Cámara')
+            own = theirs.get((c.get('de'), name)) if c['t'] == 'dji' else None
+            out.append({'i': marks[k], 'n': name, 't': c['t'], 'on': c['on'], 'p': tag(str(c.get('de'))), 'd': own.pop(0) if own else None,
+                        'v': e.get('ok', False), 'cn': bool(e.get('con') or e.get('iniciando')), 'k': e.get('kbps', 0), 'h': e.get('alto', 0), 'f': e.get('fps', 0),
+                        's': e.get('sonido'), 'mi': (e.get('mic') or [None])[0], 'o': e.get('oye', False), 'b': e.get('espera'), 'l': e.get('tarde', 0),
+                        'w': e.get('dbm'), 'x': e.get('mal')})
+        out.sort(key=lambda c: not c['on'])      # si son muchas, se quedan fuera las apagadas
+        inset, usb, wide = s['recuadro'], s.get('usb') or {}, s['aire']
+        small = inset['k'] if inset['k'] != wide else s['elegida'] if s['elegida'] != wide else None
+        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12],
+                'vz': Ear.KEY if s['voz'] == Ear.KEY else marks.get(s['voz']), 'mudos': (s.get('sonido') or {}).get('sinMs'),
+                'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
+                'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
+                'usb': {'n': line(usb.get('n'), 30), 'e': usb.get('estado'), 'o': usb.get('oye', False), 'mi': (usb.get('mic') or [None])[0]}
+                if usb.get('n') or s['voz'] == Ear.KEY else None,
+                'pip': {**{x: inset[x] for x in ('on', 'estado', 'mal', *Inset.LOOK)}, 'i': marks.get(small), 'fps': inset.get('fps')},
+                'w': [{'own': n.get('propio', False), 'ghz': n.get('ghz'), 'dbm': n.get('dbm')} for n in (self.cameras or {}).get('redes', [])]}
+
+    def direct(self, c, d):
+        v, on = self.video, d.get('on')
+        s = v.state if v else None
+        if not v:
+            return False, 'Tu BELABOX no puede recibir varias cámaras'
+        if not s or 'recuadro' not in s or ms() - s.get('muestra', 0) > 3500:
+            return False, 'Tu BELABOX está volviendo a abrir su entrada de cámaras. Inténtalo en unos segundos'
+        cards, marks, found = v.saved['lista'], self.marks(), {e['k']: e for e in s['entradas']}
+        key = marks.get(d.get('i'))
+        name = lambda k: line(cards.get(k, {}).get('n'), 30) or 'La cámara'
+        comes = lambda k: k in cards and cards[k]['on'] and found.get(k, {}).get('ok', False)
+        if c == 'tapa' and isinstance(on, bool):
+            v.ask(None, {'tapado': on})
+            log('Kick Feed %s el directo' % ('tapó' if on else 'destapó'))
+            return True, 'Tapando el directo' if on else 'Destapando: tarda unos segundos'
+        if c == 'aj' and isinstance(on, bool) and d.get('k') in ('respaldo', 'solo', 'mudo', 'despierto'):
+            v.ask(None, {d['k']: on})
+            return True, 'Listo'
+        if c == 'voz':
+            if d.get('i') and not key and d['i'] != Ear.KEY:
+                return False, 'Esa cámara ya no está en tu BELABOX'
+            if d.get('i') == Ear.KEY and not (s.get('usb') or {}).get('n'):
+                return False, 'El receptor USB no está conectado a tu BELABOX'
+            v.ask(None, {'voz': Ear.KEY if d.get('i') == Ear.KEY else key})
+            return True, 'Se oye la cámara que está al aire' if not d.get('i') else 'Se oye siempre %s' % ('el receptor USB' if d['i'] == Ear.KEY else name(key))
+        if c == 'aire':
+            if not key:
+                return False, 'Esa cámara ya no está en tu BELABOX'
+            if not cards[key]['on']:
+                return False, '%s está apagada' % name(key)
+            if not comes(key):
+                return False, 'Todavía no llega el video de %s' % name(key)
+            v.ask(None, {'aire': key})
+            log('Kick Feed puso otra cámara al aire')
+            return True, '%s %s' % (name(key), 'queda lista, pero sigues tapado' if s['tapado'] else 'entra al aire')
+        if c == 'pip':
+            new, now, wide = Inset.check(d), s['recuadro'], s['aire'] or s['elegida']
+            if ('x' in new or 'y' in new) and 'esq' not in new:
+                new['esq'] = None      # la soltaste en otro lado: ya no va pegada a una esquina
+            if d.get('i') and not key:
+                return False, 'Esa cámara ya no está en tu BELABOX'
+            if key and key == wide:
+                return False, '%s va en grande: elige otra para el recuadro' % name(key)
+            if key:
+                new['k'] = key
+            elif new.get('on') and not (now['k'] != wide and comes(now['k'])):
+                # Al prenderlo: la que ya tenía, u otra que esté mandando.
+                new['k'] = next((k for k in cards if k != wide and comes(k)), None)
+                if not new['k']:
+                    return False, 'Prende otra cámara para ponerla en el recuadro'
+            if not new:
+                return False, 'No entendí qué cambiar del recuadro'
+            v.ask(None, {'recuadro': new})
+            if 'on' in new or 'k' in new:
+                return True, 'Sin recuadro' if new.get('on') is False else 'Recuadro con %s' % name(new.get('k') or now['k'])
+            return True, 'Listo'
+        return False, 'Tu BELABOX no conoce esa orden: actualiza TQ Link'
+
     @staticmethod
     def who(m, expected=None):
         id = m['id']
@@ -843,6 +944,15 @@ class Server:
         shown = next((e for e in state['entradas'] if e['k'] == state['aire']), {}) if 'entradas' in state else state
         return {k: shown.get(k, 0) for k in ('kbps', 'alto', 'fps')}
 
+    def told(self):
+        try:
+            return self.stage()
+        except (KeyError, TypeError, ValueError, AttributeError) as e:     # un dato raro de las cámaras no puede detener a los teléfonos
+            if self.odd != type(e):
+                self.odd = type(e)
+                log('Escena: %s: %s' % (type(e).__name__, e), 'Escena: %s' % type(e).__name__)
+            return None
+
     def report(self):
         """Para otros programas de la Box, como el puente con Kick Feed. Sin claves ni direcciones."""
         now, phones = time.monotonic(), []
@@ -859,7 +969,7 @@ class Server:
         return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones, 'viendo': self.watched(),
                 'vincular': round(min(86400, max(0, self.until - now))), 'video': self.incoming(),
                 'pid': os.getpid(), 'entradaVideo': Studio.PORT if self.video and self.video.state else None,
-                'transmitiendo': any(p.dest() for p in self.paths.values())}
+                'transmitiendo': any(p.dest() for p in self.paths.values()), 'escena': self.told()}
 
     def carried(self):
         """Lo que se manda a los teléfonos por cada dirección de la Box: {dirección: bytes por segundo}."""
@@ -6407,7 +6517,7 @@ def post(url, message, auth=None, timeout=5):
 def summary(report, nets=(), live=False):
     """Lo mismo que el reporte, con nombres cortos: es lo que sale a internet."""
     video = report.get('video')
-    return {'v': report['version'], 'ct': 1, 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
+    return {'v': report['version'], 'ct': 2, 'x': report.get('escena'), 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
             'vi': {'k': video['kbps'], 'h': video['alto'], 'f': video['fps']} if video else None, 'p': [
         {'i': t.get('id'), 'off': t.get('apagado', False), 'cams': t.get('camaras'), 'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
          'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
@@ -6451,7 +6561,9 @@ class KickFeed:
         with self.lock:
             if not self.load() or now < self.wait:
                 return
-            shape = [message['live'], message.get('vin', 0) > 0] + [(r['n'], r['u']) for r in message['r']] + [
+            x = message.get('x') or {}
+            shape = [message['live'], message.get('vin', 0) > 0] + [x.get(k) for k in ('sal', 'a', 'e', 'vz', 'tapa')] + [
+                (c['i'], c['on'], c['v']) for c in x.get('c', ())] + [(r['n'], r['u']) for r in message['r']] + [
                 (p['n'], p['on'], p['s'], p.get('off'), [(c['i'], c['on'], c['s']) for c in p.get('cams') or []]) for p in message['p']]
             if not self.hurry and now - self.last < min(2 if watched else 1800, 3 if shape != self.shape else self.pace(message)):
                 return
@@ -6606,7 +6718,7 @@ async def tell(server, feed):
             log('Redes: %s' % type(e).__name__)
         if not feed.load():
             return
-        feed.step(summary(report, nets.list, nets.live), now, report['viendo'])
+        feed.step({**summary(report, nets.list, nets.live), 'q': heat()}, now, report['viendo'])
     while True:
         try:
             await loop.run_in_executor(None, beat, server.report(), server.carried(), time.monotonic())
