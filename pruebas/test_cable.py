@@ -16,7 +16,7 @@ import unittest.mock
 import test_video
 from test_video import A, REAL, Rig, T, tq
 
-USB, HDMI = T + 'cable-usb', T + 'cable-hdmi'
+USB, USB2, HDMI = T + 'cable-usb', T + 'cable-usb2', T + 'cable-hdmi'
 KINDS = {A: 'dji', USB: 'usb', HDMI: 'hdmi'}
 
 
@@ -28,10 +28,13 @@ def board(root):
         with open(path, 'w') as f:
             f.write(text + '\n')
 
-    def usb(port, vendor, product, kinds, card=None, driver='uvcvideo'):
+    def usb(port, vendor, product, kinds, card=None, driver='uvcvideo', serial=''):
         home = 'bus/usb/devices/' + port
         put(home + '/idVendor', vendor)
         put(home + '/product', product)
+        put(home + '/serial', serial)
+        put(home + '/busnum', port.split('-')[0])
+        put(home + '/devnum', port.split('-')[1])
         for i, kind in enumerate(kinds):
             part = '%s/%s:1.%d' % (home, port, i)
             put(part + '/bInterfaceClass', kind)
@@ -48,27 +51,85 @@ class Plugs(unittest.TestCase):
     def test_what_is_plugged(self):
         with tempfile.TemporaryDirectory() as root:
             put, usb = board(root)
-            look = lambda: {k: v[:2] for k, v in tq.plugged(root).items()}
-            self.assertEqual(look(), {'usb': ('no', None), 'hdmi': ('no', None)})
+            look = lambda: [x[:3] for x in tq.plugged(root)['usb']]
+            self.assertEqual(tq.plugged(root), {'usb': [], 'hdmi': ('no', None, None)})
             usb('1-1', '2ca3', 'DJI MIC 3 RX', ('01', '01', '03'), 1)          # un micrófono no es una cámara
             usb('1-2', '0bda', 'Adaptador WiFi', ('ff',))
-            self.assertEqual(look()['usb'], ('no', None))
+            self.assertEqual(look(), [])
             usb('1-3', '2ca3', 'Osmo Action 4', ('08',))                       # conectada, pero para copiar archivos
-            self.assertEqual(look()['usb'], ('modo', 'Osmo Action 4'))
+            self.assertEqual(look(), [('modo', 'Osmo Action 4', '1-3')])
             usb('1-4', '2ca3', 'OsmoPocket3', ('0e', '0e', '01'), 5)
-            self.assertEqual(tq.plugged(root)['usb'], ('listo', 'OsmoPocket3', '1-4'))
+            self.assertEqual(look(), [('listo', 'OsmoPocket3', '1-4'), ('modo', 'Osmo Action 4', '1-3')])
             put('class/video4linux/video0/name', 'stream_hdmirx')
-            self.assertEqual(look()['hdmi'], ('listo', 'Cámara HDMI'))
+            self.assertEqual(tq.plugged(root)['hdmi'][:2], ('listo', 'Cámara HDMI'))
             os.makedirs(os.path.join(root, 'class/sound/pcmC2D0c'))
             put('class/sound/card2/id', 'rockchiphdmiin')
             sound = os.path.join(root, 'class/sound')
             self.assertEqual(tq.its_sound('usb', '1-4', sound), 'plughw:5,0')
+            self.assertEqual(tq.its_sound('usb2', '1-4', sound), 'plughw:5,0')
             self.assertEqual(tq.its_sound('hdmi', 'video0', sound), 'plughw:2,0')
             self.assertIsNone(tq.its_sound('usb', '1-3', sound))
             self.assertFalse(tq.held('1-4', root))
             usb('1-5', '1234', 'Capturadora', ('0e',), driver='usbfs')
             self.assertTrue(tq.held('1-5', root))
-            self.assertEqual(look()['usb'][0], 'dos')                          # no se sabría cuál abrir
+            self.assertEqual([x[2] for x in look()], ['1-4', '1-5', '1-3'])
+            self.assertEqual(tq.spot('1-5', root), '/dev/bus/usb/001/005')
+            self.assertIsNone(tq.spot('9-9', root))
+
+    def test_two_never_get_mixed_up(self):
+        r = tq.Reader(None)
+        p3, a5, mic = '/dev/bus/usb/001/004', '/dev/bus/usb/003/002', '/dev/bus/usb/001/009'
+        with unittest.mock.patch.object(tq, 'listed', lambda: [mic, a5, p3]):
+            self.assertEqual([r.place([p3, a5]), r.place([a5, p3]), r.place([p3]), r.place([])], [1, 0, 0, 0])
+        with unittest.mock.patch.object(tq, 'listed', lambda: [mic, a5]), self.assertRaises(ValueError):
+            r.place([p3, a5])                                                  # la quitaron justo ahora
+        with unittest.mock.patch.object(tq.os, 'readlink', lambda x: p3):
+            self.assertEqual([r.astray([p3, a5]), r.astray([a5, p3]), r.astray([a5]), r.astray([])], [False, True, False, False])
+        try:
+            self.assertIsInstance(tq.listed(), list)                           # con la libusb de verdad
+        except OSError:
+            pass
+
+
+class Places(unittest.TestCase):
+    """Dos cámaras USB: cada una se queda en su lugar."""
+    P3, A5 = ('listo', 'OsmoPocket3', '1-4', 'p3'), ('listo', 'Action 5', '1-2', 'a5')
+
+    def studio(self, on=(), **owners):
+        s = tq.Studio()
+        s.order({'token': 'k7m2p', 'tipos': {USB: 'usb', USB2: 'usb2'}, 'apagadas': [k for k in (USB, USB2) if k not in on],
+                 'puestos': {T + 'cable-' + k: v for k, v in owners.items()}})
+        return s, lambda *usb: [x and x[1] for x in map(s.seats.look({'usb': list(usb), 'hdmi': ('no', None, None)}).get, ('usb', 'usb2'))]
+
+    def test_first_come_and_they_stay(self):
+        _, look = self.studio()
+        self.assertEqual(look(self.P3), ['OsmoPocket3', None])
+        self.assertEqual(look(self.A5, self.P3), ['OsmoPocket3', 'Action 5'])  # llegó otra a un puerto de antes: nadie se mueve
+        self.assertEqual(look(self.A5), [None, 'Action 5'])
+        self.assertEqual(look(self.A5, self.P3), ['OsmoPocket3', 'Action 5'])
+
+    def test_a_new_one_never_starts_by_itself(self):
+        _, look = self.studio(on=[USB], usb=['p3', '1-4'])                     # tenías prendida la Pocket
+        self.assertEqual(look(self.A5), [None, 'Action 5'])                    # y conectas otra: sale aparte
+        self.assertEqual(look(self.A5, ('listo', 'OsmoPocket3', '3-1', 'p3')), ['OsmoPocket3', 'Action 5'])     # vuelve por otro puerto
+
+    def test_twins(self):
+        one, two = ('listo', 'Action 5', '1-2', 'a5'), ('listo', 'Action 5', '1-4', 'a5')      # mismo modelo y sin número de serie propio
+        s, _ = self.studio(on=[USB, USB2], usb=['a5', '1-4'], usb2=['a5', '1-2'])
+        got = s.seats.look({'usb': [one, two], 'hdmi': ('no', None, None)})
+        self.assertEqual((got['usb'][2], got['usb2'][2]), ('1-4', '1-2'))
+        got = s.seats.look({'usb': [one], 'hdmi': ('no', None, None)})
+        self.assertEqual((got['usb'][0], got['usb2'][2]), ('no', '1-2'))
+
+    def test_asks_for_the_mode_again(self):
+        _, look = self.studio(on=[USB2], usb2=['a5', '1-2'])
+        s, _ = self.studio(on=[USB2], usb2=['a5', '1-2'])
+        got = s.seats.look({'usb': [('modo', 'Osmo', '1-2', 'zz')], 'hdmi': ('no', None, None)})
+        self.assertEqual((got['usb'][0], got['usb2'][0]), ('no', 'modo'))
+
+    def test_waits_for_the_list(self):
+        s = tq.Studio()                                                        # todavía no sabe cuáles están prendidas
+        self.assertEqual(s.seats.look({'usb': [self.P3], 'hdmi': ('no', None, None)})['usb'][0], 'no')
 
 
 class Pair(unittest.TestCase):
@@ -148,6 +209,23 @@ class Pair(unittest.TestCase):
         cable.measure(mine[:50], theirs, A)
         self.assertAlmostEqual(cable.lags[A], 760, delta=45)
 
+    def test_two_by_usb_and_one_wireless(self):
+        rig = Rig(tipos={A: 'dji', USB: 'usb', USB2: 'usb2'}, registrada=True, apagadas=[], buferes={A: 1000, USB: 200, USB2: 200}, iguales=[USB, USB2], aire=A)
+        rig.cam(A), rig.cam(USB), rig.cam(USB2)
+        rig.run(4)
+        self.assertEqual([rig.s.cameras[k].wait for k in (USB, USB2)], [1500, 1500])
+        self.assertEqual([(x['f'], x['estado'], x['con']) for x in rig.s.report()['cables'][:2]], [('usb', 'va', A), ('usb2', 'va', A)])
+        for k in (USB2, USB, A):
+            rig.s.order({'aire': k})
+            rig.run(2)
+            self.assertEqual(rig.s.report()['aire'], k)
+        rig.s.order({'aire': USB2})
+        rig.run(2)
+        rig.cams[USB2].on = False                                              # se zafa una: entra otra
+        rig.cams[USB2].link.connection_lost(None)
+        rig.run(6)
+        self.assertIn(rig.s.report()['aire'], (A, USB))
+
     def test_receiver_does_not_wait_twice(self):
         rig, cable = self.rig(voz='usb', ajuste=600)
         rig.cam(A), rig.cam(USB)
@@ -206,6 +284,23 @@ class Orders(unittest.TestCase):
             self.assertIn(token + '-cable-usb', sent[-1]['apagadas'])
             self.assertEqual(tq.Video(root).setup()['tipos'][token + '-cable-usb'], 'usb')      # se acuerda
 
+    def test_two_by_usb(self):
+        with tempfile.TemporaryDirectory() as root:
+            s, v, sent, token = self.server(root)
+            p3, a5 = ('listo', 'OsmoPocket3', '1-4', 'p3p3p3'), ('listo', 'Action 5', '1-2', 'a5a5a5')
+            s.fresh(usb=p3, usb2=a5)
+            self.assertEqual(s.direct(c='cab', f='usb2', on=True), (True, 'Prendiendo la cámara por USB 2'))
+            self.assertEqual(sent[-1]['puestos'], {token + '-cable-usb2': ['a5a5a5', '1-2']})
+            s.fresh(usb=p3, usb2=a5)
+            self.assertTrue(s.direct(c='cab', f='usb', on=True)[0])
+            s.fresh(usb=p3)                                                    # se zafó la segunda: se sabe cuál falta
+            x = s.stage()
+            self.assertEqual([(r['f'], r['n'], r['e'], r['on']) for r in x['cb'][:2]], [('usb', 'OsmoPocket3', 'abre', True), ('usb2', 'Action 5', 'no', True)])
+            self.assertEqual(len({c['i'] for c in x['c']}), 2)
+            for secret in (token, 'a5a5a5', '1-2'):
+                self.assertNotIn(secret, json.dumps(x))
+            self.assertEqual(tq.Video(root).setup()['puestos'][token + '-cable-usb'], ['p3p3p3', '1-4'])        # se acuerda
+
     def test_cable_first_does_not_lock_phones_out(self):
         with tempfile.TemporaryDirectory() as root:
             s, v, _, token = self.server(root)
@@ -243,8 +338,9 @@ class Whole(unittest.TestCase):
                                                  stdin=sock, env={**os.environ, 'TQ_PC': '1'}))
                     sock.close()
             s = tq.Studio()
-            s.order({'token': 'k7m2p', 'tipos': KINDS, 'registrada': True, 'apagadas': [HDMI], 'buferes': {USB: 200}, 'iguales': [USB]})
-            cable = s.cables[0]
+            s.order({'token': 'k7m2p', 'tipos': {**KINDS, USB2: 'usb2'}, 'registrada': True, 'apagadas': [HDMI], 'buferes': {USB: 200, USB2: 200}, 'iguales': [USB]})
+            cable, other = s.cables[:2]
+            pair = lambda: {'usb': ('listo', 'Prueba', '1-1'), 'usb2': ('listo', 'Otra', '1-2')}
 
             async def until(what, seconds=15):
                 end = time.monotonic() + seconds
@@ -254,21 +350,24 @@ class Whole(unittest.TestCase):
                     s.tick()
                     await asyncio.sleep(0.01)
             with unittest.mock.patch.dict(os.environ, {'TQ_CABLE': path}):
-                jobs = [asyncio.ensure_future(systemd()), asyncio.ensure_future(cable.run(lambda: {'usb': ('listo', 'Prueba', '1-1')}, 0.2))]
+                jobs = [asyncio.ensure_future(systemd()), *(asyncio.ensure_future(x.run(pair, 0.2)) for x in (cable, other))]
                 try:
                     alive = lambda: USB in s.cameras and s.cameras[USB].alive(tq.ms())
                     await until(alive)
                     await until(lambda: s.cameras[USB].fps > 25)
+                    await until(lambda: USB2 in s.cameras and s.cameras[USB2].fps > 25)
                     c = s.cameras[USB]
                     self.assertEqual((c.width, c.height, c.wrong), (640, 360, None))
                     self.assertLess(c.clock(tq.ms(), tq.ms()) - tq.ms(), 1)
                     self.assertTrue(-300 < c.base[0] < 300, c.base)             # trae la hora en que se grabó, no la de llegada
                     self.assertEqual(cable.condition(), 'va')
-                    kids[0].kill()                                              # truena: vuelve sola
-                    await until(lambda: len(kids) > 1 and alive() and c.fps > 25 and cable.condition() == 'va')
-                    s.order({'apagadas': [HDMI, USB]})                          # la apagas: se suelta de verdad
-                    await until(lambda: kids[-1].poll() is not None, 5)
-                    self.assertEqual((cable.condition(), len(kids)), ('listo', 2))
+                    kids[0].kill()                                              # truena una: vuelve sola, y la otra sigue
+                    both = lambda: all(k in s.cameras and s.cameras[k].alive(tq.ms()) and s.cameras[k].fps > 25 for k in (USB, USB2))
+                    await until(lambda: len(kids) > 2 and both() and {cable.condition(), other.condition()} == {'va'})
+                    self.assertIsNone(kids[1].poll())
+                    s.order({'apagadas': [HDMI, USB]})                          # apagas una: se suelta de verdad y la otra se queda
+                    await until(lambda: cable.condition() == 'listo' and sum(k.poll() is None for k in kids) == 1, 5)
+                    self.assertEqual((other.condition(), len(kids)), ('va', 3))
                 finally:
                     for j in jobs:
                         j.cancel()

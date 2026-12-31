@@ -5,7 +5,7 @@ Description=TQ Link: entrada de las cámaras por cable
 ListenStream=/run/tq-cable/entrada
 # Un proceso por cámara: si una truena, la otra sigue.
 Accept=yes
-MaxConnections=4
+MaxConnections=8
 SocketMode=0666
 DirectoryMode=0755
 RemoveOnStop=yes
