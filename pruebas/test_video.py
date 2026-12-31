@@ -2249,6 +2249,23 @@ class Receiver(unittest.TestCase):
             out = self.talk(rig, 6)
             self.assertAlmostEqual(out[-1][0] - out[-1][1], 1000 + much, delta=40)
 
+    def test_the_voice_can_go_ahead_of_the_picture(self):
+        """Mario, 31 dic: «se ve primero la imagen y el audio después, aún así le bajé al máximo»."""
+        rig = self.rig({A: 1000})
+        rig.cam(A)
+        self.talk(rig, 5)
+        for much, waits in ((-300, 700), (-900, 100), (-3000, 60), (200, 1200), (0, 1000)):
+            rig.s.order({'ajuste': much})
+            start = rig.now
+            out = self.talk(rig, 6)
+            self.assertAlmostEqual(out[-1][0] - out[-1][1], waits, delta=40)
+            self.assertEqual(rig.s.report()['usb']['tope'], -940)
+            self.assertEqual(rig.s.cameras[A].wait, 1000)                # la imagen no se toca
+            shown = [now for now, kind, _, _ in rig.out if kind == 9 and now > start]
+            self.assertLess(max(b - a for a, b in zip(shown, shown[1:])), 100)
+            said = [now for now, _ in out[100:]]
+            self.assertLess(max(b - a for a, b in zip(said, said[1:])), 60, 'sin huecos')
+
     def test_unplugged_someone_else_is_heard(self):
         for order, other in (({}, True), ({'solo': True}, False)):
             rig = self.rig({A: 1000}, **order)
@@ -2305,7 +2322,7 @@ class Receiver(unittest.TestCase):
 
     def test_measures_how_late_the_picture_is(self):
         rnd = random.Random(5)
-        for late, noise in ((0, 0), (640, 0), (1240, 6), (2500, 6)):
+        for late, noise in ((0, 0), (-800, 6), (640, 0), (1240, 6), (2500, 6)):
             at, speech = 0, []
             while at < 24000:                 # palabras y pausas
                 size, level = rnd.randint(80, 500), rnd.choice((90, 140, 150, 160))
@@ -2403,7 +2420,7 @@ class Receiver(unittest.TestCase):
             v.ask('tel', {'voz': 'usb', 'ajuste': 720})
             v = tq.Video(folder)
             self.assertEqual((v.setup()['voz'], v.setup()['ajuste']), ('usb', 720))
-            for wrong, kept in ((-5, 0), (99999, 3000), ('5', 3000), (True, 3000), (None, 3000)):
+            for wrong, kept in ((-5, -5), (-99999, -3000), (99999, 3000), ('5', 3000), (True, 3000), (None, 3000)):
                 v.ask('tel', {'ajuste': wrong})
                 self.assertEqual(v.setup()['ajuste'], kept)
             v.ask('tel', {'aire': 'usb'})

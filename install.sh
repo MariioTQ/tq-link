@@ -124,7 +124,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.12.0'
+VERSION = '1.12.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -940,7 +940,7 @@ class Server:
                 'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
                 'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
                 'usb': {'n': line(usb.get('n'), 30), 'e': usb.get('estado'), 'o': usb.get('oye', False), 'mi': (usb.get('mic') or [None])[0],
-                        'aj': usb.get('ajuste'), 'm': usb.get('medido'), 'cb': bool(usb.get('cable'))}
+                        'aj': usb.get('ajuste'), 'm': usb.get('medido'), 'cb': bool(usb.get('cable')), 'mn': usb.get('tope')}
                 if usb.get('n') or s['voz'] == Ear.KEY else None,
                 'pip': {**{x: inset[x] for x in ('on', 'estado', 'mal', *Inset.LOOK)}, 'i': marks.get(small), 'fps': inset.get('fps')},
                 'w': [{'own': n.get('propio', False), 'ghz': n.get('ghz'), 'dbm': n.get('dbm')} for n in (self.cameras or {}).get('redes', [])]}
@@ -5283,7 +5283,7 @@ def lag(mine, other, most=3000):
     a, b = grid(mine, since, 40, n), grid(other, since, 40, n)
     if sum(1 for x in a if abs(x) > 3) < 15:     # casi no hablaste
         return None
-    row = {k: score(a, b, k) for k in range(-5, most // 40 + 1)}
+    row = {k: score(a, b, k) for k in range(-1500 // 40, most // 40 + 1)}
     best = max(row, key=row.get)
     rest = max((v for k, v in row.items() if abs(k - best) > 3), default=0)
     if row[best] < 0.35 or rest > row[best] * 0.7:
@@ -5303,6 +5303,7 @@ class Ear:
     """El receptor de tus micrófonos, conectado por USB a la Box. Para lo demás es una voz más: con su fila, su búfer y su respaldo.
     Solo se abre si lo elegiste."""
     KEY, START, MOST = 'usb', 500, 3000
+    LEAST = 60                           # lo mínimo que espera la voz: un tropiezo del USB no se oye
     PATIENCE = 4                         # segundos sin que llegue nada para darlo por pasmado
 
     def __init__(self, studio):
@@ -5310,6 +5311,7 @@ class Ear:
         self.camera.key = self.KEY
         self.heard = float('-inf')
         self.adjust = self.START         # cuánto tarda la imagen de una DJI en llegar aquí: eso se espera a la voz
+        self.base = 0                    # el búfer de tus cámaras. Con un ajuste negativo la voz sale antes que él: así la imagen es la que se atrasa
         self.cord = 0                    # lo mismo cuando solo hay cámaras por cable, que llegan casi al instante
         self.found, self.child, self.state, self.fault, self.why = None, None, 'no', None, None
         self.mine, self.theirs, self.whose = collections.deque(maxlen=1200), collections.deque(maxlen=1200), None
@@ -5347,8 +5349,9 @@ class Ear:
         s = self.studio
         rows = [(s.waits.get(k, 0), s.cameras.get(k), s.kind(k)) for k in s.kinds if k not in s.off] or [(c.wait, c, c.kind) for c in s.cameras.values()]
         wired = self.wired()
-        goal = (self.cord if wired else self.adjust) + max((wait + (c.extra if c else 0) for wait, c, kind in rows
-                                                            if (kind in Cable.NAMES) == wired and (not wired or c and c.link)), default=0)
+        base = self.base = max((wait + (c.extra if c else 0) for wait, c, kind in rows
+                                if (kind in Cable.NAMES) == wired and (not wired or c and c.link)), default=0)
+        goal = max(base + (self.cord if wired else self.adjust), min(base, self.LEAST))
         if goal >= self.camera.wait:
             self.lower = None            # y si lo acabas de bajar tú, sin esperar
         elif self.lower is None:
@@ -5375,7 +5378,7 @@ class Ear:
             def measure():
                 got = lag(mine, theirs)
                 if got is not None and self.whose is air:
-                    self.measured = max(0, got)
+                    self.measured = got
             threading.Thread(target=measure, daemon=True).start()
 
     def note(self, camera, own):
@@ -5390,6 +5393,7 @@ class Ear:
     def report(self, now, talker):
         c = self.camera
         return {'n': self.found[3] if self.found else None, 'estado': self.condition(now), 'oye': c is talker, 'ajuste': self.cord if self.wired() else self.adjust, 'cable': self.wired(),
+                'tope': -round(self.base - min(self.base, self.LEAST)),
                 'espera': round(c.wait), 'medido': self.measured, 'mic': c.habits.report(now - c.sound < 1500) if self.wanted() else None}
 
     async def run(self, look=microphones, every=1.0):
@@ -7029,7 +7033,7 @@ class Video:
         if type(m.get('ajuste')) is int:
             # Se guarda aparte el de las cámaras por cable: el de las inalámbricas no les queda.
             name = 'ajusteCable' if ((self.state or {}).get('usb') or {}).get('cable') else 'ajuste'
-            self.saved[name] = order[name] = min(max(m['ajuste'], 0), Ear.MOST)
+            self.saved[name] = order[name] = min(max(m['ajuste'], -Ear.MOST), Ear.MOST)
         for name in ('respaldo', 'solo', 'mudo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]

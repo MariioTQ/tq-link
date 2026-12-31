@@ -373,6 +373,10 @@ class Orders(unittest.TestCase):
             v.state['usb']['cable'] = True                                     # solo cámaras por cable: se guarda aparte
             self.assertTrue(s.direct(c='lab', b=99999)[0])
             self.assertEqual((sent[-1], v.saved['ajuste']), ({'ajusteCable': 3000}, 700))
+            s.fresh()
+            v.state['usb']['cable'] = True
+            self.assertTrue(s.direct(c='lab', b=-450)[0])
+            self.assertEqual(sent[-1], {'ajusteCable': -450})
             self.assertFalse(s.direct(c='lab', b='x')[0])
 
     def test_two_by_usb(self):
