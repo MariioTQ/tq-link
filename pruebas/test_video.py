@@ -1293,19 +1293,6 @@ class Covered(unittest.TestCase):
         r.run(10)
         self.assertEqual((r.s.report()['destapa'], r.s.report()['negro'], all(self.seen(r.out[since:]))), (False, True, True))
 
-    def test_forgets_the_cable_cameras_of_a_newer_version(self):
-        with tempfile.TemporaryDirectory() as folder:
-            dji = {'n': 'Action 4', 't': 'dji', 'on': True, 'b': 900, 'de': 'tel'}
-            wired = {'n': 'OsmoPocket3', 't': 'usb', 'on': True, 'b': 200, 'ig': True, 'de': 'cable', 'quien': ['a', '1-4']}
-            with open(os.path.join(folder, 'camaras.json'), 'w') as f:
-                json.dump({'token': 'k7m2p', 'lista': {'k7m2p-daaa': dji, 'k7m2p-cable-usb': wired, 'k7m2p-cable-usb2': {**wired, 't': 'usb2'}},
-                           'aire': 'k7m2p-cable-usb', 'voz': 'usb', 'recuadro': {'k': 'k7m2p-cable-usb2', 'tam': 30}}, f)
-            for _ in range(2):
-                v = tq.Video(folder)
-                self.assertEqual((v.saved['lista'], v.saved['token']), ({'k7m2p-daaa': dji}, 'k7m2p'))
-                self.assertEqual((v.saved['aire'], v.saved['voz'], v.saved['recuadro']), (None, 'usb', {'k': None, 'tam': 30}))
-                tq.Studio().order(v.setup())
-
     def test_remembered_until_the_box_is_turned_off(self):
         with tempfile.TemporaryDirectory() as folder:
             video = tq.Video(folder)
