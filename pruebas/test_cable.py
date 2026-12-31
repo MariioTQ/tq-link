@@ -296,6 +296,19 @@ class Pair(unittest.TestCase):
         rig.run(4)
         self.assertEqual((rig.s.ear.camera.wait, rig.s.report()['usb']['ajuste']), (1600, 600))
 
+    def test_going_ahead_keeps_the_cable_beside_the_wireless(self):
+        rig, cable = self.rig(wifi=500, voz='usb', ajuste=0)
+        rig.cam(A), rig.cam(USB)
+        rig.run(5)
+        before = rig.s.cameras[USB].wait - rig.s.cameras[A].wait
+        rig.s.order({'ajuste': -1500})
+        rig.run(8)
+        self.assertEqual((rig.s.cameras[A].wait, rig.s.cameras[USB].wait - rig.s.cameras[A].wait, rig.s.ear.camera.wait), (1560, before, 60))
+        self.assertEqual(next(x for x in rig.s.report()['cables'] if x['f'] == 'usb')['espera'], 1000)
+        rig.s.order({'ajuste': 0})
+        rig.run(4)
+        self.assertEqual((rig.s.cameras[A].wait, rig.s.cameras[USB].wait), (500, 1000))
+
     def test_lips_when_the_wireless_drops(self):
         rig, _ = self.rig(voz='usb', ajuste=500)
         rig.cam(A), rig.cam(USB)
@@ -378,6 +391,25 @@ class Orders(unittest.TestCase):
             self.assertTrue(s.direct(c='lab', b=-450)[0])
             self.assertEqual(sent[-1], {'ajusteCable': -450})
             self.assertFalse(s.direct(c='lab', b='x')[0])
+
+    def test_lips_of_each_microphone(self):
+        with tempfile.TemporaryDirectory() as root:
+            s, v, sent, token = self.server(root)
+            key = token + '-daaaaaa'
+            v.ask('tel', {'lista': [{'k': key, 'n': 'Action 4', 't': 'dji', 'b': 1000}]})
+            s.fresh()
+            mark = s.stage()['c'][0]['i']
+            self.assertEqual((s.stage()['c'][0]['lb'], s.stage()['c'][0]['mn']), (0, -3000))
+            self.assertTrue(s.direct(c='lab', i=mark, b=-9999)[0])
+            self.assertEqual((sent[-1], v.setup()['labios']), ({'labios': {key: -3000}}, {key: -3000}))
+            s.fresh()
+            self.assertEqual(s.stage()['c'][0]['lb'], -3000)
+            self.assertFalse(s.direct(c='lab', i='abcdef', b=50)[0])
+            self.assertTrue(s.direct(c='lab', i=mark, b=0)[0])
+            self.assertEqual(tq.Video(root).setup()['labios'], {})
+            for wrong in ([key], [key, True], ['x', 5], [key, '5'], 'x', [None, 5], [token + '-otra', 5]):
+                v.ask('tel', {'labio': wrong})
+            self.assertEqual(v.setup()['labios'], {})
 
     def test_two_by_usb(self):
         with tempfile.TemporaryDirectory() as root:

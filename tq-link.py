@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.12.2'
+VERSION = '1.13.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -835,14 +835,15 @@ class Server:
         for id, seen in self.seen.items():
             for c in cams(seen['info'].get('tqCams')) or []:
                 theirs.setdefault((id, c['n']), []).append(c['i'])
-        found, out = {e['k']: e for e in s['entradas']}, []
+        found, out, lips = {e['k']: e for e in s['entradas']}, [], v.saved.get('labios', {})
         for k, c in v.saved['lista'].items():
             e, name = found.get(k, {}), line(c.get('n'), 30) or ('Cámara DJI' if c['t'] == 'dji' else 'Cámara')
             own = theirs.get((c.get('de'), name)) if c['t'] == 'dji' else None
             out.append({'i': marks[k], 'n': name, 't': c['t'], 'on': c['on'], 'p': None if c['t'] in Cable.NAMES else tag(str(c.get('de'))), 'd': own.pop(0) if own else None,
                         'v': e.get('ok', False), 'cn': bool(e.get('con') or e.get('iniciando')), 'k': e.get('kbps', 0), 'h': e.get('alto', 0), 'f': e.get('fps', 0),
                         's': e.get('sonido'), 'mi': (e.get('mic') or [None])[0], 'o': e.get('oye', False), 'b': e.get('espera'), 'l': e.get('tarde', 0),
-                        'w': e.get('dbm'), 'x': e.get('mal')})
+                        'w': e.get('dbm'), 'x': e.get('mal'), 'lb': lips.get(k, 0), 'la': e.get('labio', 0),
+                        'mn': -min(Ear.MOST, max(0, (e.get('espera') or 0) + s.get('libre', 0) - Ear.LEAST))})
         out.sort(key=lambda c: not c['on'])      # si son muchas, se quedan fuera las apagadas
         mine = lambda x: v.saved['lista'].get(x['k'], {})
         wired = [{'f': x['f'], 'n': line(x['n'] or (mine(x).get('n') if mine(x).get('quien') and mine(x).get('on') else None) or '', 30) or None, 'e': x['estado'], 'on': mine(x).get('on') is True, 'i': marks.get(x['k']),
@@ -898,7 +899,12 @@ class Server:
                 log('Kick Feed %s la cámara por %s' % ('prendió' if on else 'apagó', plug))
                 return True, 'Prendiendo la cámara por %s' % plug if on else 'La cámara por %s ya no se usa' % plug
             return True, 'Listo'
-        if c == 'lab' and type(d.get('b')) is int:      # la voz del receptor con tus labios
+        if c == 'lab' and type(d.get('b')) is int:      # la voz con tus labios: la del receptor, o la del micrófono de una cámara
+            if d.get('i') and d['i'] != Ear.KEY:
+                if not key:
+                    return False, 'Esa cámara ya no está en tu BELABOX'
+                v.ask(None, {'labio': [key, d['b']]})
+                return True, 'Listo'
             if s['voz'] != Ear.KEY:
                 return False, 'Primero elige el receptor USB como micrófono'
             v.ask(None, {'ajuste': d['b']})
@@ -2000,6 +2006,8 @@ class Camera:
         self.breaks, self.reason = 0, None
         self.habits = Habits()
         self.wait = 0                # su búfer, en milisegundos
+        self.lip = 0                 # cuánto más que su imagen espera su voz: negativo, sale antes
+        self.quiet = float('-inf')   # hasta cuándo calla porque le acabas de sumar
         self.auto, self.extra = False, 0.0      # búfer automático: lo que ya creció solo, encima de lo que elegiste
         self.busy = float('-inf')    # la última vez que ese extra hizo falta
         self.line = collections.deque()   # lo que ya llegó y espera su hora: (hora, tipo, contenido, su propio reloj)
@@ -2122,11 +2130,45 @@ class Camera:
         self.pace, self.catching = None, False
         self.line = collections.deque((at + much, *rest) for at, *rest in self.line)
 
+    def tune(self, lip, now):
+        """Le cambia la hora solo a la voz. Regresa lo que ya no alcanzó a salir. No reordena cuadros ni cruza una reconexión."""
+        much, self.lip = lip - self.lip, lip
+        if much > 0:
+            self.quiet = now + much
+        line, tracks, skipped = collections.deque(), ([], []), []
+
+        def join():
+            voice, rest = tracks
+            i = j = 0
+            while i < len(voice) or j < len(rest):
+                if j == len(rest) or i < len(voice) and voice[i][0] < rest[j][0]:
+                    line.append(voice[i])
+                    i += 1
+                else:
+                    line.append(rest[j])
+                    j += 1
+            voice.clear(), rest.clear()
+        for item in self.line:
+            at, kind, body, own = item
+            if kind == 0:
+                join()
+                line.append(item)
+            elif kind != 8:
+                tracks[1].append(item)
+            elif own and at + much <= now:
+                self.queued -= len(body)
+                skipped.append(item)
+            else:
+                tracks[0].append((max(at + much, now), kind, body, own))
+        join()
+        self.line, self.pace = line, None
+        return skipped
+
     def recover(self, now):
         """Hora de entrega al mezclador directo al volver de un atasco.
         El reloj RTMP original sigue midiendo el atraso y la reserva. Solo
         se adapta la entrega de las dos pistas, sin mover el video futuro."""
-        at, _, _, own = self.line[0]
+        at, track, _, own = self.line[0]
         if own is None:
             return at
         if now - at >= 500:
@@ -2144,7 +2186,7 @@ class Camera:
                     _, kind, body, _ = self.line.popleft()
                     self.queued -= len(body)
                     self.skipped += kind == 9
-                at, _, _, own = self.line[0]
+                at, track, _, own = self.line[0]
                 self.resume, self.pace, self.played = own, None, None
         # Recuperar el resto un poco más rápido (hasta 1,18x). Si la red
         # vuelve lenta, reanudar con el primer cuadro disponible. Conservamos
@@ -2152,7 +2194,7 @@ class Camera:
         # Al arrancar o reconectar, los primeros cuadros pueden llegar juntos.
         # Mientras se estima el reloj de la cámara tienen la misma hora local.
         # Usar la distancia entre sus DTS para que también salgan espaciados.
-        due, stamp = at, own[0]
+        due, stamp = at, own[0] + (self.lip if track == 8 else 0)
         if self.pace and self.pace[2] is own[1]:
             prev, sent, _ = self.pace
             stamp = max(prev, stamp)
@@ -5264,15 +5306,21 @@ class Ear:
         kinds = [c.kind for c in s.cameras.values() if c.link] or [s.kind(k) for k in s.kinds if k not in s.off]
         return bool(kinds) and all(kind in Cable.NAMES for kind in kinds)
 
+    def asked(self):
+        return self.cord if self.wired() else self.adjust
+
+    def reach(self, grown=True):
+        """El mayor búfer de las cámaras que cuentan. `grown`: con lo que hayan crecido solas."""
+        s, wired = self.studio, self.wired()
+        rows = [(s.waits.get(k, 0), s.cameras.get(k), s.kind(k)) for k in s.kinds if k not in s.off] or [(c.wait - s.lead, c, c.kind) for c in s.cameras.values()]
+        return max((wait + (c.extra if c and grown else 0) for wait, c, kind in rows if (kind in Cable.NAMES) == wired and (not wired or c and c.link)), default=0)
+
     def tick(self, now):
         """El búfer que le toca: el mayor de tus cámaras prendidas más tu ajuste. Así la voz no brinca al cambiar de cámara.
         Con una inalámbrica mandan las inalámbricas: las de cable ya van a la par de ellas. Tu ajuste siempre se suma, sea cual sea."""
         s = self.studio
-        rows = [(s.waits.get(k, 0), s.cameras.get(k), s.kind(k)) for k in s.kinds if k not in s.off] or [(c.wait, c, c.kind) for c in s.cameras.values()]
-        wired = self.wired()
-        base = self.base = max((wait + (c.extra if c else 0) for wait, c, kind in rows
-                                if (kind in Cable.NAMES) == wired and (not wired or c and c.link)), default=0)
-        goal = max(base + (self.cord if wired else self.adjust), min(base, self.LEAST))
+        base = self.base = self.reach() + s.lead
+        goal = max(base + self.asked(), min(base, self.LEAST))
         if goal >= self.camera.wait:
             self.lower = None            # y si lo acabas de bajar tú, sin esperar
         elif self.lower is None:
@@ -5313,8 +5361,8 @@ class Ear:
 
     def report(self, now, talker):
         c = self.camera
-        return {'n': self.found[3] if self.found else None, 'estado': self.condition(now), 'oye': c is talker, 'ajuste': self.cord if self.wired() else self.adjust, 'cable': self.wired(),
-                'tope': -round(self.base - min(self.base, self.LEAST)),
+        return {'n': self.found[3] if self.found else None, 'estado': self.condition(now), 'oye': c is talker, 'ajuste': self.asked(), 'cable': self.wired(),
+                'tope': -min(self.MOST, max(0, round(self.base + self.studio.spareroom() - self.studio.lead - self.LEAST))),
                 'espera': round(c.wait), 'medido': self.measured, 'mic': c.habits.report(now - c.sound < 1500) if self.wanted() else None}
 
     async def run(self, look=microphones, every=1.0):
@@ -5796,13 +5844,13 @@ class Cable:
                     return               # se fue la inalámbrica: no se da un brinco al aire por eso
                 goal = self.own
             else:
-                goal = min(max(mate.wait + mate.extra + self.lags.get(mate.key, self.GUESS), 0), Studio.WAIT)
+                goal = min(max(mate.wait - self.studio.lead + mate.extra + self.lags.get(mate.key, self.GUESS), 0), Studio.WAIT)
                 if now - self.checked > 8000:
                     self.checked = now
                     threading.Thread(target=self.measure, args=(list(self.mine), list(self.theirs), mate.key), daemon=True).start()
         if self.goal is None or abs(goal - self.goal) > (self.CLOSE if self.equal and self.mate else 0):
             self.goal = self.studio.waits[self.key] = round(goal)
-            self.studio.stretch(c, self.goal)
+            self.studio.stretch(c, self.goal + self.studio.lead)
 
     def measure(self, mine, theirs, key):
         """Se comparan los dos micrófonos. Una medida suelta puede ser casualidad: vale cuando sale igual dos veces seguidas."""
@@ -5824,7 +5872,7 @@ class Cable:
     def report(self):
         c = self.camera
         return {'f': self.source, 'k': self.key, 'n': self.found[1], 'quien': [self.found[3], self.found[2]] if self.found[3:] and self.found[3] else None, 'estado': self.condition(), 'igual': self.equal, 'propio': self.own,
-                'espera': round(c.wait) if c and c.link else None, 'con': self.mate.key if self.equal and self.mate else None,
+                'espera': round(c.wait - self.studio.lead) if c and c.link else None, 'con': self.mate.key if self.equal and self.mate else None,
                 'medido': self.lags.get(self.mate.key) if self.mate else None, 'sinVoz': self.mute if c and c.link else None,
                 'junto': self.studio.seats.beside(self.found[2]) if self.source != 'hdmi' and self.found[0] in ('listo', 'modo') else None}
 
@@ -5928,6 +5976,7 @@ class Studio:
         # Lo de la salida, por si llega una orden antes de que BELABOX la acepte por primera vez.
         self.cut, self.frozen, self.header, self.voiced, self.dimensions = True, None, None, None, None
         self.epoch = self.shown = self.heard = 0.0
+        self.lips, self.lead = {}, 0    # {cámara: cuánto se le suma a su voz}, y cuánto se atrasó la imagen de todas para poder adelantarla
         self.jump = False               # acabas de cambiar el ajuste de la voz: lo que sigue va a su hora exacta
         self.cuts = self.longest = self.fixes = 0      # cuántas veces se cortó la voz al aire, la peor en ms, y pedazos acomodados
         self.beat = None                  # de qué reloj y de qué hora de cámara es el último pedazo de voz que salió
@@ -6013,7 +6062,7 @@ class Studio:
         # La misma llave otra vez: la cámara se reconectó y la conexión anterior se quedó colgada. Vale la nueva.
         old, still = camera.link, camera.still
         camera.reconnect()
-        camera.kind, camera.link, link.camera, camera.wait = self.kind(key), link, camera, self.waits.get(key, 0)
+        camera.kind, camera.link, link.camera, camera.wait = self.kind(key), link, camera, self.waits.get(key, 0) + self.lead
         camera.auto = key in self.autos
         if old:
             camera.breaks += 1
@@ -6063,11 +6112,13 @@ class Studio:
             at = camera.clock(ts, now, kind) + camera.wait + camera.extra
             if camera.auto and now - at > self.JITTER:
                 at += self.grow(camera, now - at, now)
+            if kind == 8:
+                at += camera.lip
         else:
             at = next((due for due, track, _, _ in reversed(camera.line) if track in (0, kind)), now)
         own = (ts, camera.base, now) if timed else None
         if (own and kind == 8 and camera.resume and camera.resume[1] is camera.base
-                and ts < camera.resume[0]):
+                and ts + camera.lip < camera.resume[0]):
             return  # la voz llegó por separado, antes del punto al que se saltó
         direct = self.inset.virtual and camera is not self.ear.camera
         if not camera.line and at - now < 1 and not (direct and timed):
@@ -6161,6 +6212,37 @@ class Studio:
             camera.busy = now
             camera.extra -= much
             self.shift(camera, -much)
+
+    # --- La voz con los labios ---
+
+    def ahead(self):
+        """Cuánto se atrasan todas las imágenes para que la voz pueda salir antes. Solo si sus búferes no alcanzan para lo que pediste."""
+        ear, cams = self.ear, [c for c in self.cameras.values() if c.kind != 'fly']
+        asked = [self.waits.get(c.key, 0) + self.lips[c.key] for c in cams if self.lips.get(c.key, 0) < 0 and (self.voice in (None, c.key) or c is self.talker)]
+        if self.voice == Ear.KEY and ear.asked() < 0:
+            asked.append(ear.reach(False) + ear.asked())
+        return round(min(max([Ear.LEAST - x for x in asked] + [0]), self.spareroom()))
+
+    def spareroom(self):
+        return max(self.WAIT - max([self.waits.get(k, 0) for k in self.kinds if k not in self.off] + [self.waits.get(k, 0) for k in self.cameras] + [0]), 0)
+
+    def lips_tick(self, now):
+        lead = self.ahead()
+        if lead != self.lead:
+            self.lead = lead
+            for c in self.cameras.values():
+                self.stretch(c, self.waits.get(c.key, 0) + lead)
+        for c in self.cameras.values():
+            room = c.wait + c.extra
+            lip = round(max(self.lips.get(c.key, 0), min(room, Ear.LEAST) - room))
+            if lip == c.lip:
+                continue
+            for _ in c.tune(lip, now):
+                pass                      # lo que ya no alcanzó a salir se salta: es el tanto que se adelantó
+            if self.talker is c:
+                self.beat, self.jump = None, True
+            if c.line:
+                self.alarm(c.line[0][0])
 
     def stretch(self, camera, wait):
         """Le cambia el búfer sin desconectarla. Más largo: se detiene ese tanto. Más corto: se salta ese tanto."""
@@ -6530,7 +6612,7 @@ class Studio:
         if not self.swaps or not who or self.voice and self.only or not self.dumb(who, now):
             return who
         row = [self.talker, self.air, *self.cameras.values()]
-        return next((c for c in row if c and c.kind != 'fly' and c.there() and c.aac and not c.blank and now - max(c.sound, c.hold) < 1000 and c.key not in self.off), who)
+        return next((c for c in row if c and c.kind != 'fly' and c.there() and c.aac and not c.blank and now - max(c.sound, c.hold, c.quiet) < 1000 and c.key not in self.off), who)
 
     def dumb(self, camera, now):
         """Su micrófono no sirve en este momento. Al volver se le pide sonar un rato seguido, para no ir y venir."""
@@ -6539,7 +6621,7 @@ class Studio:
     def speaker(self, now):
         """La que fijaste; si no, la del aire. El dron no trae tu voz, así que se queda la que ya hablaba."""
         def can(c):
-            return c and c.there() and c.aac and now - max(c.sound, c.hold) < 1000 and c.key not in self.off
+            return c and c.there() and c.aac and now - max(c.sound, c.hold, c.quiet) < 1000 and c.key not in self.off
         fixed = self.ear.camera if self.voice == Ear.KEY else self.cameras.get(self.voice)
         if can(fixed):
             return fixed
@@ -6597,6 +6679,7 @@ class Studio:
         """Diez veces por segundo: sostiene la imagen y el audio, y revisa a las cámaras."""
         now = ms()
         self.health(now)
+        self.lips_tick(now)
         self.ear.tick(now)
         for cable in self.cables:
             cable.tick(now)
@@ -6731,7 +6814,9 @@ class Studio:
                 if cable.equal and cable.goal is not None and cable.key in self.waits:
                     self.waits[cable.key] = cable.goal       # va a la par de la inalámbrica: eso manda
             for c in self.cameras.values():
-                self.stretch(c, self.waits.get(c.key, 0))
+                self.stretch(c, self.waits.get(c.key, 0) + self.lead)
+        if 'labios' in m:
+            self.lips = dict(m['labios'])
         if 'respaldo' in m:
             self.spare = bool(m['respaldo'])
         if 'voz' in m:
@@ -6803,7 +6888,7 @@ class Studio:
                  **({'salida': self.inset.state.get('sonido')} if self.inset.virtual else {})}
         return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
-                'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
+                'salida': how, 'libre': self.spareroom() - self.lead, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
                 'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables], 'usbCaido': self.seats.lost(now),
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
@@ -6812,7 +6897,7 @@ class Studio:
                               'pausaEntradaMs': c.arrivals.peak(now) if c.link else None,
                               'pausaBuferMs': c.playback.peak(now) if c.there() else None,
                               'omitidos': c.skipped,
-                              'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong} for c in recent][:12]
+                              'oye': c is talker, 'tarde': c.tardy(), 'espera': round(c.wait + c.extra), 'mal': c.wrong, **({'labio': c.lip} if c.lip else {})} for c in recent][:12]
                              + past[:max(0, 12 - len(recent))]}
 
 
@@ -6924,6 +7009,7 @@ class Video:
                 'autos': [k for k, c in cards.items() if c.get('a')], 'iguales': [k for k, c in cards.items() if c.get('ig')],
                 'puestos': {k: c['quien'] for k, c in cards.items() if c.get('quien')},
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'ajuste': self.saved.get('ajuste', Ear.START), 'ajusteCable': self.saved.get('ajusteCable', 0),
+                'labios': {k: v for k, v in self.saved.get('labios', {}).items() if k in cards},
                 'solo': self.saved.get('solo', False), 'mudo': self.saved.get('mudo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
                 # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
                 'tapado': self.saved.get('tapado') == self.boot,
@@ -6958,6 +7044,10 @@ class Video:
             # Se guarda aparte el de las cámaras por cable: el de las inalámbricas no les queda.
             name = 'ajusteCable' if ((self.state or {}).get('usb') or {}).get('cable') else 'ajuste'
             self.saved[name] = order[name] = min(max(m['ajuste'], -Ear.MOST), Ear.MOST)
+        if isinstance(m.get('labio'), list) and len(m['labio']) == 2 and type(m['labio'][1]) is int and self.mine(m['labio'][0]) in self.saved['lista']:
+            key, much = m['labio']
+            lips = {**self.setup()['labios'], key: min(max(much, -Ear.MOST), Ear.MOST)}
+            order['labios'] = self.saved['labios'] = {k: v for k, v in lips.items() if v}
         for name in ('respaldo', 'solo', 'mudo', 'despierto'):
             if isinstance(m.get(name), bool):
                 self.saved[name] = order[name] = m[name]

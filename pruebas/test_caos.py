@@ -156,6 +156,8 @@ class Session:
                     break
             if c.link.camera:
                 self.connect(key)
+        if d.random() < 0.15:
+            order = {**(order or {}), 'labios': {k: d.choice((-3000, -500, 50, 400, 2000)) for k in KEYS if d.random() < 0.5}}
         if order:
             self.note(order)
             if 'tapado' in order:
@@ -170,7 +172,7 @@ class Session:
         r = self.rig
         self.note('calma')
         r.kind = {}
-        r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'solo': False, 'buferes': {k: 500 for k in KEYS},
+        r.s.order({'apagadas': [], 'respaldo': True, 'aire': A, 'voz': None, 'labios': {}, 'solo': False, 'buferes': {k: 500 for k in KEYS},
                    'autos': [k for k in KEYS if self.dice.random() < 0.5], 'recuadro': {'on': True, 'k': B}})
         if len(self.covers) % 2:
             self.covers.append(len(r.out))

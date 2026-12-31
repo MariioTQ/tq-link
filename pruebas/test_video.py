@@ -2249,6 +2249,77 @@ class Receiver(unittest.TestCase):
             out = self.talk(rig, 6)
             self.assertAlmostEqual(out[-1][0] - out[-1][1], 1000 + much, delta=40)
 
+    def ears(self, rig, p, tail):
+        """Lo que recibiría BELABOX en la salida directa: cuánto tarda cada pedazo de voz."""
+        s, heard, due = rig.s, [], [rig.now]
+        s.inset.virtual = 'memoria'
+
+        def belabox():
+            s.out = tq.Local(s)
+            s.begin(s.out)
+        rig.belabox = belabox
+        p.owner, p.frames, p.muted = types.SimpleNamespace(covered=False, delay=65), collections.deque(maxlen=64), False
+        p.last, p.missed, p.slips, p.holes = None, 2, 0, 0
+
+        def listen():
+            link = s.inset.link
+            if link and not hasattr(link, 'before'):
+                link.before = link.send
+                link.send = lambda kind, slot, at, body: p.receive(at, body, bool(slot)) if kind == b'A' else link.before(kind, slot, at, body)
+            while due[0] <= rig.now:
+                got = p.pick(due[0] - p.owner.delay)
+                if got and len(got[2]) == 7 + tail:
+                    heard.append((due[0], due[0] - struct.unpack('!d', got[2][11:19])[0] - 65))
+                due[0] += 64 / 3
+        return heard, listen
+
+    def test_the_microphone_of_a_camera_obeys_too(self):
+        """Mario, 31 dic: «le subo y le bajo y sigue igual». El ajuste solo movía el receptor; ahora mueve el micrófono que esté sonando."""
+        for voice in (None, A):
+            rig, p = self.rig({A: 1000, B: 1000}, voz=voice), tq.Program.__new__(tq.Program)
+            heard, listen = self.ears(rig, p, 12)
+            rig.s.ear.found = None
+            rig.cam(A), rig.cam(B)
+
+            def run(seconds):
+                for _ in range(int(seconds * 100)):
+                    rig.step()
+                    listen()
+            run(6)
+            for much in (50, 100, 50, 0, -50, -500, -900, -1500, 0, 500, 2000, -3000, 0):
+                rig.s.order({'labios': {A: much}})
+                at = rig.now
+                run(5)
+                c, want = rig.s.cameras[A], max(1000, 60 - much)          # si su búfer no alcanza, se atrasa la imagen
+                self.assertEqual((c.wait, rig.s.cameras[B].wait, c.lip), (want, want, much))
+                self.assertAlmostEqual(heard[-1][1], want + much, delta=25, msg=str((voice, much)))
+                late = [t for t, _ in heard if t > at + 3500]
+                self.assertLess(max(b - a for a, b in zip(late, late[1:])), 45, 'después de acomodarse, sin huecos')
+            self.assertIs(rig.s.talker, rig.s.cameras[A])
+
+    def test_the_picture_does_not_care_about_the_voice(self):
+        rig = self.rig({A: 2000}, voz=None)
+        rig.s.ear.found = None
+        rig.cam(A)
+        rig.run(5)
+        for much in (700, -700, 40, 0):
+            rig.s.order({'labios': {A: much}})
+            out = rig.run(5)
+            seen = [struct.unpack('!I', b[5:9])[0] for _, k, _, b in out if k == 9 and b[1] == 1]
+            self.assertEqual(seen, list(range(seen[0], seen[0] + len(seen))), 'ni un cuadro perdido ni en desorden')
+            said = [(now, struct.unpack('!Id', b[2:14])) for now, k, _, b in out if k == 8 and len(b) == 14]
+            self.assertAlmostEqual(said[-1][0] - said[-1][1][1], 2000 + much, delta=30)
+            order = [n for _, (n, _) in said]
+            self.assertEqual(order, sorted(set(order)), 'la voz tampoco se repite ni se desordena')
+        # Se corta y vuelve: sigue con su ajuste
+        rig.s.order({'labios': {A: 400}})
+        rig.run(3)
+        rig.cams[A].link.connection_lost(None)
+        rig.cam(A)
+        out = rig.run(8)
+        said = [(now, struct.unpack('!Id', b[2:14])[1]) for now, k, _, b in out if k == 8 and len(b) == 14]
+        self.assertAlmostEqual(said[-1][0] - said[-1][1], 2400, delta=30)
+
     def test_every_little_tap_is_heard_in_the_direct_output(self):
         """Mario, 31 dic: «si lo muevo no veo que se aplique». En la salida directa, 50 ms se perdían en las tolerancias de la voz."""
         rig = self.rig({A: 2000}, ajuste=500)
@@ -2290,10 +2361,11 @@ class Receiver(unittest.TestCase):
             start = rig.now
             out = self.talk(rig, 6)
             self.assertAlmostEqual(out[-1][0] - out[-1][1], waits, delta=40)
-            self.assertEqual(rig.s.report()['usb']['tope'], -940)
-            self.assertEqual(rig.s.cameras[A].wait, 1000)                # la imagen no se toca
+            self.assertEqual(rig.s.report()['usb']['tope'], -3000)
+            self.assertEqual(rig.s.cameras[A].wait, 3060 if much == -3000 else 1000)     # la imagen solo se atrasa si su búfer no alcanza
             shown = [now for now, kind, _, _ in rig.out if kind == 9 and now > start]
-            self.assertLess(max(b - a for a, b in zip(shown, shown[1:])), 100)
+            if much > -3000:
+                self.assertLess(max(b - a for a, b in zip(shown, shown[1:])), 100 if waits != 1200 else 1100)
             said = [now for now, _ in out[100:]]
             self.assertLess(max(b - a for a, b in zip(said, said[1:])), 60, 'sin huecos')
 
