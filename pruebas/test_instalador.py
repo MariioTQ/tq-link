@@ -73,8 +73,11 @@ class Installer(unittest.TestCase):
         units = [os.path.join(self.dir, 'etc/systemd/system', x) for x in ('tq-cable.socket', 'tq-cable@.service')]
         for f in units:
             open(f, 'w').close()
+        with open(self.files()[0], 'w') as f:
+            f.write("VERSION = '1.11.1'\n")
         code, out = self.sh()
         self.assertEqual(code, 0, out)
+        self.assertNotIn(b"VERSION = '1.11.1'", read(self.files()[0]))
         self.assertEqual([os.path.exists(f) for f in units], [False, False])
         self.assertIn(b'disable --now tq-cable.socket\n', read(self.dir, 'log'))
         self.assertTrue(all(map(os.path.exists, self.files())))

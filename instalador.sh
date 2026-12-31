@@ -107,7 +107,8 @@ def version(path):
             if line.startswith("VERSION = "):
                 return tuple(map(int, re.findall(r"[0-9]+", line)))
     return ()
-if version(sys.argv[1]) > version(sys.argv[2]):
+# La 1.10 y la 1.11 (cámaras por cable) sí se cambian por esta: es un regreso pedido.
+if version(sys.argv[1]) > version(sys.argv[2]) and version(sys.argv[1])[:2] not in ((1, 10), (1, 11)):
     sys.exit("Ya tienes una versión más reciente. No se cambió nada.")
 ' "$bin" "$tmp/bin"
 fi
