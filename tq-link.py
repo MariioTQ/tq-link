@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.9.0'
+VERSION = '1.10.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -768,7 +768,7 @@ class Server:
             self.until = now + PAIRING if on else now
             log('Kick Feed %s los teléfonos nuevos' % ('deja entrar a' if on else 'ya no deja entrar a'))
             return True, 'Abre TQ Link en el teléfono y toca Buscar mi BELABOX' if on else 'Ya no entran teléfonos nuevos'
-        if c in ('aire', 'pip', 'voz', 'tapa', 'aj'):
+        if c in ('aire', 'pip', 'voz', 'tapa', 'aj', 'cab'):
             return self.direct(c, d)
         id = next((x for x in self.seen if tag(x) == d.get('p')), None)
         if not id:
@@ -839,14 +839,17 @@ class Server:
         for k, c in v.saved['lista'].items():
             e, name = found.get(k, {}), line(c.get('n'), 30) or ('Cámara DJI' if c['t'] == 'dji' else 'Cámara')
             own = theirs.get((c.get('de'), name)) if c['t'] == 'dji' else None
-            out.append({'i': marks[k], 'n': name, 't': c['t'], 'on': c['on'], 'p': tag(str(c.get('de'))), 'd': own.pop(0) if own else None,
+            out.append({'i': marks[k], 'n': name, 't': c['t'], 'on': c['on'], 'p': None if c['t'] in Cable.NAMES else tag(str(c.get('de'))), 'd': own.pop(0) if own else None,
                         'v': e.get('ok', False), 'cn': bool(e.get('con') or e.get('iniciando')), 'k': e.get('kbps', 0), 'h': e.get('alto', 0), 'f': e.get('fps', 0),
                         's': e.get('sonido'), 'mi': (e.get('mic') or [None])[0], 'o': e.get('oye', False), 'b': e.get('espera'), 'l': e.get('tarde', 0),
                         'w': e.get('dbm'), 'x': e.get('mal')})
         out.sort(key=lambda c: not c['on'])      # si son muchas, se quedan fuera las apagadas
+        wired = [{'f': x['f'], 'n': line(x['n'], 30) if x['n'] else None, 'e': x['estado'], 'on': v.saved['lista'].get(x['k'], {}).get('on') is True, 'i': marks.get(x['k']),
+                  'ig': x['igual'], 'b': x['espera'] if x['espera'] is not None else x['propio'], 'm': x['medido'], 'con': marks.get(x['con']), 'sv': bool(x['sinVoz'])}
+                 for x in s.get('cables', [])]
         inset, usb, wide = s['recuadro'], s.get('usb') or {}, s['aire']
         small = inset['k'] if inset['k'] != wide else s['elegida'] if s['elegida'] != wide else None
-        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12],
+        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12], 'cb': wired,
                 'vz': Ear.KEY if s['voz'] == Ear.KEY else marks.get(s['voz']), 'mudos': (s.get('sonido') or {}).get('sinMs'),
                 'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
                 'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
@@ -872,6 +875,28 @@ class Server:
             return True, 'Tapando el directo' if on else 'Destapando: tarda unos segundos'
         if c == 'aj' and isinstance(on, bool) and d.get('k') in ('respaldo', 'solo', 'mudo', 'despierto'):
             v.ask(None, {d['k']: on})
+            return True, 'Listo'
+        if c == 'cab' and d.get('f') in Cable.NAMES:
+            f, row = d['f'], next((x for x in s.get('cables', []) if x['f'] == d['f']), {})
+            new = {'ig': d['ig']} if isinstance(d.get('ig'), bool) else {}
+            if new.get('ig') is False and type(row.get('espera')) is int:
+                new['b'] = row['espera']      # se queda como iba: sin brinco
+            if type(d.get('b')) is int:
+                new.update(b=min(max(d['b'], 0), Studio.WAIT), ig=False)      # la pusiste tú: ya no se acomoda sola
+            if isinstance(on, bool):
+                if on and row.get('estado') == 'no':
+                    return False, 'No hay ninguna cámara conectada por %s' % f.upper()
+                if on and row.get('estado') == 'modo':
+                    return False, 'En la pantalla de la cámara elige Webcam'
+                if on and row.get('estado') == 'dos':
+                    return False, 'Hay dos cámaras por USB: deja conectada solo una'
+                new.update(on=on, **({'n': line(row['n'], 30)} if on and row.get('n') else {}))
+            if not new:
+                return False, 'No entendí qué cambiar de la cámara por cable'
+            v.cable(f, new)
+            if isinstance(on, bool):
+                log('Kick Feed %s la cámara por %s' % ('prendió' if on else 'apagó', f.upper()))
+                return True, 'Prendiendo la cámara por %s' % f.upper() if on else 'La cámara por %s ya no se usa' % f.upper()
             return True, 'Listo'
         if c == 'voz':
             if d.get('i') and not key and d['i'] != Ear.KEY:
@@ -2847,7 +2872,7 @@ class Gst:
                 (self.g, 'gst_caps_from_string', P, S), (self.g, 'gst_caps_to_string', P, P), (self.g, 'gst_mini_object_unref', None, P),
                 (self.g, 'gst_sample_get_buffer', P, P), (self.g, 'gst_sample_get_caps', P, P), (self.g, 'gst_sample_get_segment', P, P),
                 (self.g, 'gst_segment_to_running_time', U64, P, I, U64), (self.g, 'gst_structure_from_string', P, S, P),
-                (self.g, 'gst_element_get_bus', P, P), (self.g, 'gst_bus_timed_pop_filtered', P, P, U64, I),
+                (self.g, 'gst_element_get_bus', P, P), (self.g, 'gst_element_get_base_time', U64, P), (self.g, 'gst_bus_timed_pop_filtered', P, P, U64, I),
                 (self.g, 'gst_message_parse_error', None, P, P, P), (self.g, 'g_free', None, P),
                 (self.app, 'gst_app_src_set_caps', None, P, P), (self.app, 'gst_app_src_push_buffer', I, P, P),
                 (self.app, 'gst_app_sink_try_pull_sample', P, P, U64), (self.o, 'g_object_class_find_property', P, P, S),
@@ -5222,8 +5247,9 @@ class Ear:
     def tick(self, now):
         """El búfer que le toca: el mayor de tus cámaras prendidas más tu ajuste. Así la voz no brinca al cambiar de cámara."""
         s = self.studio
-        rows = [(s.waits.get(k, 0), s.cameras.get(k)) for k in s.kinds if k not in s.off] or [(c.wait, c) for c in s.cameras.values()]
-        goal = max((wait + (c.extra if c else 0) for wait, c in rows), default=0) + self.adjust
+        rows = [(s.waits.get(k, 0), s.cameras.get(k), s.kind(k)) for k in s.kinds if k not in s.off] or [(c.wait, c, c.kind) for c in s.cameras.values()]
+        # Una por cable llega casi al instante: su espera ya es toda la que lleva, sin el ajuste de las inalámbricas.
+        goal = max((wait + (c.extra if c else 0) + (0 if kind in Cable.NAMES else self.adjust) for wait, c, kind in rows), default=self.adjust)
         if goal >= self.camera.wait:
             self.lower = None            # y si lo acabas de bajar tú, sin esperar
         elif self.lower is None:
@@ -5310,6 +5336,412 @@ class Ear:
 LISTENS = b'\x11\x90'                 # AAC-LC, 48000, dos canales
 
 
+FEED = struct.Struct('>cdI')         # lo mismo para una cámara por cable: sus cuadros son más grandes
+
+
+def plugged(root='/sys'):
+    """Lo que hay conectado por cable: {'usb': (cómo está, nombre, dónde), 'hdmi': …}. Se lee sin abrir nada.
+    En USB: listo · dos (no se sabría cuál abrir) · modo (es una DJI, pero no está en «Webcam») · no."""
+    def read(*path):
+        try:
+            with open(os.path.join(root, *path), encoding='utf-8', errors='replace') as f:
+                return f.read().strip()
+        except OSError:
+            return ''
+
+    def names(*path):
+        try:
+            return sorted(os.listdir(os.path.join(root, *path)))
+        except OSError:
+            return []
+    base, found, idle = 'bus/usb/devices', [], None
+    for d in names(base):
+        if ':' in d or not read(base, d, 'idVendor'):
+            continue
+        kinds = {read(base, d, x, 'bInterfaceClass') for x in names(base, d) if ':' in x}
+        title = re.sub(r'[^\w .,()+-]', ' ', read(base, d, 'product')).strip()[:30]
+        if '0e' in kinds:
+            found.append((title or 'Cámara USB', d))
+        elif read(base, d, 'idVendor') == '2ca3' and '01' not in kinds:
+            idle = title or 'Cámara DJI', d
+    usb = ('dos', 'Dos cámaras USB', None) if len(found) > 1 else ('listo', *found[0]) if found else ('modo', *idle) if idle else ('no', None, None)
+    video = next((v for v in names('class/video4linux') if 'hdmirx' in read('class/video4linux', v, 'name')), None)
+    return {'usb': usb, 'hdmi': ('listo', 'Cámara HDMI', video) if video else ('no', None, None)}
+
+
+def held(device, root='/sys'):
+    """¿Otro programa ya tiene abierta esa cámara USB? Pasa si en BELABOX quedó elegido un modo «libuvch264»."""
+    base = os.path.join(root, 'bus/usb/devices', device)
+    try:
+        return any(os.path.basename(os.path.realpath(os.path.join(base, x, 'driver'))) == 'usbfs' for x in os.listdir(base) if ':' in x)
+    except OSError:
+        return False
+
+
+def its_sound(source, device, root='/sys/class/sound'):
+    """Por dónde suena esa cámara, como lo pide ALSA."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    for name in names:
+        m = re.fullmatch(r'pcmC(\d+)D(\d+)c', name)
+        if not m:
+            continue
+        card = os.path.join(root, 'card' + m[1])
+        if source == 'usb' and os.path.basename(os.path.dirname(os.path.realpath(os.path.join(card, 'device')))) == device:
+            return 'plughw:%s,%s' % m.groups()
+        if source == 'hdmi':
+            with contextlib.suppress(OSError), open(os.path.join(card, 'id'), encoding='ascii', errors='replace') as f:
+                if 'hdmiin' in f.read():
+                    return 'plughw:%s,%s' % m.groups()
+    return None
+
+
+class Reader:
+    """`tq-link cable`: abre UNA cámara por cable y le pasa a TQ Link su video y su voz. Va en su propio proceso, que systemd abre cuando
+    TQ Link lo pide (tq-cable.socket): si la cámara o su controlador truenan, el directo no se entera.
+    Las DJI ya mandan H.264 por USB y así se queda. Lo del HDMI llega sin comprimir y lo comprime el chip."""
+    FIRST, QUIET = 8, 4                  # segundos que se le esperan al primer cuadro, y a los demás
+
+    def __init__(self, sock):
+        self.sock, self.lock, self.line, self.child = sock, threading.Lock(), None, None
+
+    def say(self, kind, at=0, body=b''):
+        with self.lock:
+            self.sock.sendall(FEED.pack(kind, at, len(body)) + body)
+
+    def leave(self, why=None):
+        """Suelta la cámara y se va. Si no se deja soltar, se va igual."""
+        if why:
+            with contextlib.suppress(OSError):
+                self.say(b'E', 0, why.encode()[:300])
+        if self.child:
+            with contextlib.suppress(OSError):
+                self.child.kill()
+        if self.line:
+            t = threading.Thread(target=self.line._stop, daemon=True)
+            t.start()
+            t.join(2)
+        os._exit(0)
+
+    def watch(self):
+        with contextlib.suppress(OSError):
+            while self.sock.recv(64):
+                pass
+        self.leave()                     # TQ Link colgó
+
+    def ways(self, g, source):
+        """Las filas que se intentan, de la mejor a la que sea. La salida va a 30 cuadros: más solo calienta la cámara."""
+        end = ' ! h264parse config-interval=0 ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sale sync=false max-buffers=90 enable-last-sample=false'
+        if os.environ.get('TQ_PC'):
+            return ['videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max=30' + end]
+        if source == 'hdmi':
+            return ['v4l2src device=/dev/hdmirx ! videorate ! video/x-raw,framerate=30/1 ! queue max-size-buffers=4 ! '
+                    + g.knobs('mpph264enc', zero_copy_pkt=0, qp_max=40, gop=30, bps=10000000, width=1920, height=1080) + end]
+        name = next((x for x in ('libuvch264src', 'libuvch26xsrc') if g.has(x)), None)
+        size = 'video/x-h264,width=%d,height=%d'
+        return [name + ' index=0 ! ' + caps + ' ! queue' + end for caps in (
+            size % (1920, 1080) + ',framerate=[1/1,30/1]', size % (1920, 1080), size % (1280, 720) + ',framerate=[1/1,30/1]', 'video/x-h264')] if name else []
+
+    def sound(self, source, device):
+        """La voz la oye el mismo proceso aparte del receptor USB. Si falla, la imagen sigue y se vuelve a intentar."""
+        told = None
+        while True:
+            where, why = its_sound(source, device), 'no trae sonido'
+            if where:
+                p = self.child = subprocess.Popen([sys.executable, '-I', '-B', os.path.abspath(__file__), 'oido', where],
+                                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                while True:
+                    head = p.stdout.read(SOUND.size)
+                    if len(head) < SOUND.size:
+                        why = why if why != 'no trae sonido' else 'se cerró'
+                        break
+                    kind, at, size = SOUND.unpack(head)
+                    body = p.stdout.read(size)
+                    if kind == b'E':
+                        why = body.decode('utf-8', 'replace')
+                        break
+                    try:
+                        self.say(b'A', at, body)
+                    except OSError:
+                        self.leave()
+                p.kill()
+                p.wait()
+            if why != told:
+                told = why
+                with contextlib.suppress(OSError):
+                    self.say(b'N', 0, why.encode()[:200])
+            time.sleep(5)
+
+    def config(self, g, shot):
+        text = g.g.gst_caps_to_string(g.g.gst_sample_get_caps(shot.sample))
+        found = re.search(r'codec_data=\(buffer\)([0-9a-f]+)', g.c.string_at(text).decode())
+        g.g.g_free(text)
+        return bytes.fromhex(found[1]) if found else None
+
+    def run(self):
+        source = self.sock.recv(16).decode('ascii', 'replace').strip()
+        if source not in Cable.NAMES:
+            return self.leave()
+        threading.Thread(target=self.watch, daemon=True).start()
+        with contextlib.suppress(OSError), open('/proc/self/oom_score_adj', 'w', encoding='ascii') as f:
+            f.write('800')               # si falta memoria, que se vaya esta cámara y no el directo
+        pc = os.environ.get('TQ_PC')
+        state, _, device = plugged()[source] if not pc else ('listo', '', '')
+        if state != 'listo':
+            return self.leave('fuera' if state == 'no' else state)
+        if source == 'usb' and not pc and held(device):
+            return self.leave('ocupado')
+        try:
+            g = Gst()
+            lost = [x for x in ('h264parse', 'appsink', *(() if pc or source == 'usb' else ('v4l2src', 'videorate', 'mpph264enc'))) if not g.has(x)]
+            ways = [] if lost else self.ways(g, source)
+        except (OSError, AttributeError) as e:
+            return self.leave('piezas %s' % e)
+        if not ways:
+            return self.leave('piezas %s' % ', '.join(lost or ['libuvch264src']))
+        why, shot = '', None
+        for text in ways:
+            try:
+                self.line = Line(g, text)
+            except RuntimeError as e:
+                why = why or str(e)
+                continue
+            shot, why = self.wait(self.FIRST)
+            if shot or not why:          # arrancó y no llegó nada: con otro tamaño sería igual
+                break
+            self.line._stop()
+            self.line = None
+        if not shot:
+            busy = 'busy' in why.lower()
+            return self.leave(('ocupado ' if busy else 'senal ' if source == 'hdmi' or not why else 'falla ') + why)
+        threading.Thread(target=self.sound, args=(source, device), daemon=True).start()
+        # La hora de cada cuadro es la de cuando se grabó, en el mismo reloj que la voz: van juntas sin adivinar.
+        start, told = g.g.gst_element_get_base_time(self.line.line) / 1e6, None
+        while shot:
+            data = g.read(shot.buffer)
+            key = whole(data)
+            if key:
+                now = self.config(g, shot)
+                if now and now != told:
+                    told = now
+                    self.say(b'C', 0, now)
+            if told:
+                self.say(b'K' if key else b'V', start + shot.at, data)
+            shot, why = self.wait(self.QUIET)
+        self.leave(('falla ' if why and source == 'usb' else 'senal ') + why)
+
+    def wait(self, seconds):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            shot = self.line.pull(0.25)
+            if shot:
+                return shot, ''
+            why = self.line.trouble()
+            if why:
+                return None, why
+        return None, ''
+
+
+def reader():
+    sock = socket.socket(fileno=os.dup(0))
+    sock.settimeout(None)
+    # Solo el servicio de TQ Link puede ver tus cámaras.
+    who = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    allowed = {0}
+    with contextlib.suppress(OSError):
+        allowed.add(os.stat('/run/tq-link').st_uid)
+    if who not in allowed:
+        sys.exit('No es TQ Link')
+    r = Reader(sock)
+    try:
+        r.run()
+    except OSError:
+        r.leave()
+    except Exception as e:
+        r.leave('falla %s: %s' % (type(e).__name__, e))
+
+
+class Cord:
+    """La conexión de una cámara por cable, con lo mismo que tiene la de una por WiFi."""
+    def __init__(self, cable):
+        self.camera, self.transport, self.reason, self.abort = None, self, 'cable', cable.abort
+
+    def get_extra_info(self, name):
+        return None
+
+
+class Cable:
+    """Una cámara conectada por USB o HDMI. Para lo demás es una cámara más: al aire, recuadro, voz, respaldo y su búfer.
+    Llega casi al instante y la inalámbrica no: si lo pides, espera lo mismo que ella para que vayan juntas."""
+    NAMES = {'usb': 'Cámara USB', 'hdmi': 'Cámara HDMI'}
+    PATH = '/run/tq-cable/entrada'
+    FIRST, PATIENCE = 40, 6              # segundos: la primera vez GStreamer revisa todas sus piezas
+    BUFFER, GUESS, CLOSE = 200, 500, 80  # búfer de fábrica, lo que suele tardar una DJI por WiFi, y qué diferencia ya no se nota
+
+    def __init__(self, studio, source):
+        self.studio, self.source = studio, source
+        self.found, self.fault, self.why, self.mute = ('no', None, None), None, None, None
+        self.writer, self.state = None, None
+        self.equal, self.own, self.goal = True, self.BUFFER, None
+        self.mate, self.mine, self.theirs = None, collections.deque(maxlen=1200), collections.deque(maxlen=1200)
+        self.lags, self.last, self.checked = {}, None, 0.0        # {inalámbrica: cuánto después llega}, y la última medida sin confirmar
+
+    @property
+    def key(self):
+        return '%s-cable-%s' % (self.studio.token, self.source)
+
+    @property
+    def camera(self):
+        return self.studio.cameras.get(self.key)
+
+    def wanted(self):
+        return self.key in self.studio.kinds and self.key not in self.studio.off
+
+    def abort(self):
+        if self.writer:
+            self.writer.transport.abort()
+
+    def condition(self):
+        c = self.camera
+        if self.wanted() and c and c.link:
+            return 'va'
+        if self.found[0] != 'listo':
+            return self.found[0]
+        return 'listo' if not self.wanted() else self.fault or 'abre'
+
+    # --- Ir a la par de la inalámbrica ---
+
+    def pick(self, now):
+        """Con cuál se compara: la inalámbrica que se ve, o la del recuadro, o la que haya."""
+        s = self.studio
+        ready = [c for c in s.cameras.values() if c.kind not in self.NAMES and c.link and c.alive(now)]
+        return s.air if s.air in ready else self.mate if self.mate in ready else next((c for c in ready if c.key == s.inset.conf['k']), ready[0] if ready else None)
+
+    def tick(self, now):
+        c, state = self.camera, self.condition()
+        if state != self.state:
+            before, self.state = self.state, state
+            text = {'no': 'desconectada', 'listo': 'conectada, sin usar', 'va': 'ya se ve', 'modo': 'falta elegir Webcam en la cámara', 'dos': 'hay más de una',
+                    'ocupado': 'la está usando otro programa', 'senal': 'no manda imagen', 'piezas': 'falta una pieza de video', 'viejo': 'falta instalar su servicio',
+                    'falla': 'falló'}.get(state)
+            if text and not (before is None and state in ('no', 'listo')):
+                log('%s: %s%s' % (self.NAMES[self.source], text, ' (%s)' % self.why if self.why and state == self.fault else ''))
+        if not c or not c.link:
+            self.mate = None
+            return
+        if not self.equal:
+            goal = self.own
+        else:
+            mate = self.pick(now)
+            if mate is not self.mate:
+                self.mate, self.last = mate, None
+                self.theirs.clear()
+            if not mate:
+                if self.goal is not None:
+                    return               # se fue la inalámbrica: no se da un brinco al aire por eso
+                goal = self.own
+            else:
+                goal = min(max(mate.wait + mate.extra + self.lags.get(mate.key, self.GUESS), 0), Studio.WAIT)
+                if now - self.checked > 8000:
+                    self.checked = now
+                    threading.Thread(target=self.measure, args=(list(self.mine), list(self.theirs), mate.key), daemon=True).start()
+        if self.goal is None or abs(goal - self.goal) > (self.CLOSE if self.equal and self.mate else 0):
+            self.goal = self.studio.waits[self.key] = round(goal)
+            self.studio.stretch(c, self.goal)
+
+    def measure(self, mine, theirs, key):
+        """Se comparan los dos micrófonos. Una medida suelta puede ser casualidad: vale cuando sale igual dos veces seguidas."""
+        got = lag(mine, theirs)
+        if got is None:
+            return
+        if self.last and self.last[0] == key and abs(self.last[1] - got) <= self.CLOSE:
+            self.lags[key] = max(0, (got + self.last[1]) // 2)
+        self.last = key, got
+
+    def note(self, camera, own):
+        level = camera.habits.gains[-1] if camera.habits.gains else None
+        if own and level is not None and self.equal and self.mate:
+            if camera is self.camera:
+                self.mine.append((own[0] + own[1][0], level))
+            elif camera is self.mate:
+                self.theirs.append((own[0] + own[1][0], level))
+
+    def report(self):
+        c = self.camera
+        return {'f': self.source, 'k': self.key, 'n': self.found[1], 'estado': self.condition(), 'igual': self.equal, 'propio': self.own,
+                'espera': round(c.wait) if c and c.link else None, 'con': self.mate.key if self.equal and self.mate else None,
+                'medido': self.lags.get(self.mate.key) if self.mate else None, 'sinVoz': self.mute if c and c.link else None}
+
+    # --- Traerla ---
+
+    async def run(self, look=plugged, every=1.5):
+        while True:
+            try:
+                self.found = look()[self.source]
+                if self.wanted() and self.found[0] == 'listo':
+                    await self.listen()
+                elif not self.wanted():
+                    self.fault = self.why = None
+            except Exception as e:       # pase lo que pase con esta cámara, las demás siguen
+                self.fault, self.why = 'falla', '%s: %s' % (type(e).__name__, e)
+            await asyncio.sleep(every)
+
+    async def listen(self):
+        s, link, config, voiced = self.studio, Cord(self), None, False
+        try:
+            reader, self.writer = await asyncio.open_unix_connection(os.environ.get('TQ_CABLE') or self.PATH)
+        except OSError as e:
+            self.fault, self.why = 'viejo', type(e).__name__
+            return
+        try:
+            self.writer.write(self.source.encode() + b'\n')
+            while self.wanted():
+                head = await asyncio.wait_for(reader.readexactly(FEED.size), self.PATIENCE if link.camera else self.FIRST)
+                kind, at, size = FEED.unpack(head)
+                if size > 8 << 20:
+                    raise ValueError('mandó algo raro')
+                body = await asyncio.wait_for(reader.readexactly(size), self.PATIENCE)
+                if kind == b'E':
+                    self.fault, _, self.why = body.decode('utf-8', 'replace').partition(' ')
+                    if self.fault == 'fuera':
+                        self.fault = None
+                    return
+                if kind == b'N':
+                    self.mute = body.decode('utf-8', 'replace')
+                    log('%s, sonido: %s' % (self.NAMES[self.source], self.mute))
+                elif kind == b'C':
+                    config = b'\x17\0\0\0\0' + body
+                    if link.camera:
+                        s.take(link.camera, 9, 0, config)
+                elif kind in (b'K', b'V'):
+                    if not link.camera:
+                        if kind == b'V' or not config or not self.wanted():
+                            continue
+                        self.goal = self.mute = None
+                        s.waits[self.key] = self.own
+                        self.mine.clear()
+                        s.publish(link, self.key)
+                        self.fault = self.why = None
+                        s.take(link.camera, 9, 0, config)
+                    s.take(link.camera, 9, int(at), (b'\x17' if kind == b'K' else b'\x27') + b'\1\0\0\0' + body)
+                elif kind == b'A' and link.camera:
+                    if not voiced:
+                        voiced, self.mute = True, None
+                        s.take(link.camera, 8, 0, b'\xaf\0' + LISTENS)
+                    s.take(link.camera, 8, int(at), b'\xaf\x01' + body)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            if self.wanted():
+                self.fault, self.why = 'falla', 'se cerró'
+        except asyncio.TimeoutError:
+            self.fault, self.why = 'falla', 'dejó de contestar'
+        finally:
+            s.silent(link, ordered=not self.wanted())
+            self.abort()
+            self.writer = None
+
+
 class Studio:
     """Recibe a todas y saca una sola señal continua.
     · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
@@ -5354,6 +5786,7 @@ class Studio:
         self.detours.links = self.sending
         self.stops = Stops(self.searches, self.detours.during)
         self.ear = Ear(self)
+        self.cables = [Cable(self, x) for x in Cable.NAMES]
 
     # --- Entradas ---
 
@@ -5827,6 +6260,8 @@ class Studio:
             camera.woke, camera.blank = now if now - camera.blank > self.DUMB else camera.woke, None
         said = own and camera.habits.sound(own[0], body[2:])
         self.ear.note(camera, own)
+        for cable in self.cables:
+            cable.note(camera, own)
         if said:
             log('%s: %s' % (camera.key.split('-', 1)[-1], said))
         if not (self.out and self.out.on) or self.hidden or camera.taken < self.clean or camera is not self.talks(now):
@@ -6005,6 +6440,8 @@ class Studio:
         now = ms()
         self.health(now)
         self.ear.tick(now)
+        for cable in self.cables:
+            cable.tick(now)
         if not self.out:
             if self.leaving is not None and now - self.leaving > 5000:
                 self.uncover()            # no hay señal que destapar
@@ -6097,7 +6534,7 @@ class Studio:
                 self.past.clear()
             self.token = m['token']
         if 'tipos' in m:
-            self.kinds = m['tipos']
+            self.kinds = dict(m['tipos'])
             self.past = {k: v for k, v in self.past.items() if k in self.kinds}
             self.registered = m.get('registrada', True)
         if 'apagadas' in m:
@@ -6123,8 +6560,16 @@ class Studio:
             self.autos = set(m['autos'])
             for c in self.cameras.values():
                 c.auto = c.key in self.autos
+        if 'iguales' in m:
+            for cable in self.cables:
+                if cable.equal != (cable.key in m['iguales'] or cable.key not in self.kinds):
+                    cable.equal, cable.goal = not cable.equal, None
         if 'buferes' in m:
-            self.waits = m['buferes']
+            self.waits = dict(m['buferes'])
+            for cable in self.cables:
+                cable.own = self.waits.get(cable.key, cable.own)
+                if cable.equal and cable.goal is not None and cable.key in self.waits:
+                    self.waits[cable.key] = cable.goal       # va a la par de la inalámbrica: eso manda
             for c in self.cameras.values():
                 self.stretch(c, self.waits.get(c.key, 0))
         if 'respaldo' in m:
@@ -6197,7 +6642,7 @@ class Studio:
         return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
-                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker),
+                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables],
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
@@ -6229,7 +6674,7 @@ async def studio(port=Studio.PORT):
         bell[:] = None, float('inf')
         alarm(s.flow())
     s.alarm = alarm
-    listening = asyncio.ensure_future(s.ear.run())
+    listening = [asyncio.ensure_future(x.run()) for x in (s.ear, *s.cables)]
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
     threading.Thread(target=s.searches.listen, daemon=True).start()
     threading.Thread(target=s.detours.run, daemon=True).start()
@@ -6271,8 +6716,10 @@ async def studio(port=Studio.PORT):
             log('Orden: %s: %s' % (type(e).__name__, e), 'Orden: %s' % type(e).__name__)
         print(json.dumps({**s.report(), 'orden': True}), flush=True)
     listener.close()
-    listening.cancel()
-    s.ear.abort()
+    for x in listening:
+        x.cancel()
+    for x in (s.ear, *s.cables):
+        x.abort()
     if ticking.done():
         ticking.result()
 
@@ -6309,10 +6756,10 @@ class Video:
 
     def setup(self):
         cards = self.saved['lista']
-        return {'token': self.saved['token'], 'registrada': self.saved.get('registrada', bool(cards)),
+        return {'token': self.saved['token'], 'registrada': self.saved.get('registrada', any(c['t'] not in Cable.NAMES for c in cards.values())),
                 'tipos': {k: c['t'] for k, c in cards.items()},
                 'apagadas': [k for k, c in cards.items() if not c['on']], 'buferes': {k: c.get('b', 0) for k, c in cards.items()},
-                'autos': [k for k, c in cards.items() if c.get('a')],
+                'autos': [k for k, c in cards.items() if c.get('a')], 'iguales': [k for k, c in cards.items() if c.get('ig')],
                 'aire': self.saved.get('aire'), 'voz': self.saved.get('voz'), 'ajuste': self.saved.get('ajuste', Ear.START),
                 'solo': self.saved.get('solo', False), 'mudo': self.saved.get('mudo', False), 'respaldo': self.saved.get('respaldo', True), 'despierto': self.awake(),
                 # Si algo se reinicia sigue tapado. Al apagar la Belabox se olvida: no hay que buscar por qué amaneció en negro.
@@ -6338,7 +6785,8 @@ class Video:
                                   'on': c.get('on') is not False, 'b': wait if type(wait) is int and 0 <= wait <= Studio.WAIT else 0,
                                   'a': c.get('ba') is True, 'de': phone}
             self.saved['registrada'] = True
-            self.saved['lista'] = dict(list(cards.items())[-24:])
+            wired = {k: c for k, c in cards.items() if c['t'] in Cable.NAMES}
+            self.saved['lista'] = {**wired, **dict([x for x in cards.items() if x[0] not in wired][-24:])}
             order = {k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'autos', 'registrada')}
         for name in ('aire', 'voz'):
             if name in m:
@@ -6363,6 +6811,14 @@ class Video:
         if order:
             self.tell(order)
             self.keep()
+
+    def cable(self, source, new):
+        """Prender, apagar o ajustar una cámara por cable. Es de la Box, no de un teléfono: ninguna app la borra de la lista."""
+        key = '%s-cable-%s' % (self.saved['token'], source)
+        card = self.saved['lista'].setdefault(key, {'n': Cable.NAMES[source], 't': source, 'on': False, 'b': Cable.BUFFER, 'ig': True, 'de': 'cable'})
+        card.update(new)
+        self.tell({k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'iguales', 'registrada')})
+        self.keep()
 
     def awake(self):
         """Pediste que el WiFi de la Box no ahorre energía."""
@@ -7070,7 +7526,7 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual', 'oido'],
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual', 'oido', 'cable'],
                    help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; medir: probar el recuadro sin transmitir; '
                         'chip: achicar con el chip; chip no: dejar de hacerlo; las demás opciones son de uso interno')
     p.add_argument('token', nargs='?')
@@ -7085,6 +7541,8 @@ if __name__ == '__main__':
         sys.exit(mixer())
     if args.orden == 'salida':
         sys.exit(keeper())
+    if args.orden == 'cable':
+        sys.exit(reader())
     if args.orden == 'oido':
         try:
             sys.exit(hearing(args.token or ''))
