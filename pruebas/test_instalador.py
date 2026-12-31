@@ -68,6 +68,17 @@ class Installer(unittest.TestCase):
                 ('usr/local/bin/tq-link', 'etc/systemd/system/tq-link.service', 'etc/avahi/services/tq-link.service',
                  'etc/systemd/system/tq-recuadro.service', 'etc/systemd/system/tq-recuadro.socket')]
 
+    def test_comes_back_from_the_cable_cameras(self):
+        """De una 1.10 o 1.11 a esta: no queda nada escuchando de las cámaras por cable."""
+        units = [os.path.join(self.dir, 'etc/systemd/system', x) for x in ('tq-cable.socket', 'tq-cable@.service')]
+        for f in units:
+            open(f, 'w').close()
+        code, out = self.sh()
+        self.assertEqual(code, 0, out)
+        self.assertEqual([os.path.exists(f) for f in units], [False, False])
+        self.assertIn(b'disable --now tq-cable.socket\n', read(self.dir, 'log'))
+        self.assertTrue(all(map(os.path.exists, self.files())))
+
     def test_install_update_remove(self):
         for _ in range(2):
             code, out = self.sh()
@@ -82,31 +93,6 @@ class Installer(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(any(map(os.path.exists, self.files())))
         self.assertFalse(os.path.exists(os.path.join(self.dir, 'var/lib/private/tq-link')))
-
-    def test_wired_cameras_come_and_go(self):
-        units = [os.path.join(self.dir, 'etc/systemd/system', x) for x in ('tq-cable@.service', 'tq-cable.socket')]
-        saved = os.path.join(self.dir, 'usr/local/lib/tq-link')
-        self.assertEqual(self.sh()[0], 0)
-        for f, name in zip(units, ('tq-cable@.service', 'tq-cable.socket')):
-            self.assertEqual(read(f), read(ROOT, name).replace(b'\r\n', b'\n'))
-        self.assertIn(b'restart tq-cable.socket\n', read(self.dir, 'log'))
-        # La que tenías antes no las conocía: al regresar se quitan, y al volver a instalar vuelven.
-        for f in units:
-            os.remove(f)
-        with open(self.files()[0], 'ab') as dest:
-            dest.write(b'# anterior\n')
-        self.assertEqual(self.sh()[0], 0)
-        self.assertTrue(all(map(os.path.exists, units)))
-        self.assertFalse(os.path.exists(os.path.join(saved, 'plug')))
-        code, out = self.sh('regresar')
-        self.assertEqual(code, 0, out)
-        self.assertTrue(read(self.files()[0]).endswith(b'# anterior\n'))
-        self.assertFalse(any(map(os.path.exists, units)))
-        code, out = self.sh('regresar')                 # y de regreso a la que sí las tiene
-        self.assertEqual(self.sh()[0], 0)
-        self.assertTrue(all(map(os.path.exists, units)))
-        self.assertEqual(self.sh('quitar')[0], 0)
-        self.assertFalse(any(map(os.path.exists, units)))
 
     def test_virtual_preflight_and_restore(self):
         main = self.files()[1] + '.d/70-tq-virtual.conf'

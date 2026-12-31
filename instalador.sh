@@ -12,11 +12,10 @@ unit=/etc/systemd/system/tq-link.service
 mdns=/etc/avahi/services/tq-link.service
 inset=/etc/systemd/system/tq-recuadro.service
 door=/etc/systemd/system/tq-recuadro.socket
+cable=/etc/systemd/system/tq-cable   # lo que dejó una 1.10 o 1.11
 saved=/usr/local/lib/tq-link   # la versión anterior completa, para poder regresar sin internet
 mainconf=$unit.d/70-tq-virtual.conf
 mixconf=$inset.d/70-tq-virtual.conf
-cable=/etc/systemd/system/tq-cable@.service   # cámaras por USB o HDMI
-plug=/etc/systemd/system/tq-cable.socket
 keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
@@ -47,10 +46,9 @@ if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-link 2>/dev/null || true
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
-  systemctl disable --now tq-cable.socket 2>/dev/null || true
   retirar_perfil
-  rm -f "$bin" "$unit" "$mdns" "$inset" "$door" "$cable" "$plug"
-  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro /var/cache/tq-cable /run/tq-cable "$saved"
+  rm -f "$bin" "$unit" "$mdns" "$inset" "$door"
+  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro "$saved"
   systemctl daemon-reload
   echo "TQ Link se quitó."
   exit 0
@@ -92,19 +90,11 @@ cat > "$tmp/inset" <<'FIN_DEL_RECUADRO'
 @@RECUADRO@@FIN_DEL_RECUADRO
 cat > "$tmp/door" <<'FIN_DE_LA_ENTRADA'
 @@ENTRADA@@FIN_DE_LA_ENTRADA
-cat > "$tmp/cable" <<'FIN_DEL_CABLE'
-@@CABLE@@FIN_DEL_CABLE
-cat > "$tmp/plug" <<'FIN_DEL_ENCHUFE'
-@@ENCHUFE@@FIN_DEL_ENCHUFE
 cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
 @@SALIDA@@FIN_DE_LA_SALIDA
 # Un grupo que no existe impediría abrir TQ Link.
 getent group audio > /dev/null || sed -i '/^SupplementaryGroups=audio$/d' "$tmp/unit"
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
-if [ -n "$back" ]; then   # antes de la 1.10.0 no había cámaras por cable
-  rm -f "$tmp/cable" "$tmp/plug"
-  if [ -s "$saved/cable" ] && [ -s "$saved/plug" ]; then cp "$saved/cable" "$saved/plug" "$tmp/"; fi
-fi
 python3 -I -B "$tmp/bin" --version > /dev/null
 
 # No pisar una versión más reciente con un instalador guardado en el teléfono.
@@ -143,8 +133,7 @@ fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
   mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
-    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" "$saved/cable" "$saved/plug" &&
-    { [ ! -f "$cable" ] || [ ! -f "$plug" ] || { cp "$cable" "$saved/cable" && cp "$plug" "$saved/plug"; }; } &&
+    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" &&
     cp "$tmp/old/unit" "$tmp/old/mdns" "$tmp/old/inset" "$tmp/old/door" "$saved/" && cp "$tmp/old/bin" "$saved/bin"
 }
 salida() {
@@ -170,19 +159,11 @@ install -m 644 "$tmp/unit" "$unit"
 install -D -m 644 "$tmp/mdns" "$mdns"
 install -m 644 "$tmp/inset" "$inset"
 install -m 644 "$tmp/door" "$door"
-if [ -s "$tmp/plug" ]; then
-  install -m 644 "$tmp/cable" "$cable"
-  install -m 644 "$tmp/plug" "$plug"
-elif [ -f "$plug" ]; then
-  systemctl disable --now tq-cable.socket 2>/dev/null || true
-  rm -f "$cable" "$plug"
-fi
+# 1.9.1: quita la entrada de las cámaras por cable, si la dejó una 1.10 o 1.11.
+systemctl disable --now tq-cable.socket 2>/dev/null || true
+rm -f "$cable.socket" "$cable@.service"
+rm -rf /var/cache/tq-cable /run/tq-cable
 systemctl daemon-reload
-# Las cámaras por cable van aparte: si no se puede, las inalámbricas funcionan igual.
-if [ -f "$plug" ]; then
-  systemctl enable tq-cable.socket 2>/dev/null || true
-  systemctl restart tq-cable.socket || echo "OJO: las cámaras por cable no quedaron disponibles. Las demás funcionan igual."
-fi
 systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
 systemctl stop tq-recuadro.service 2>/dev/null || true
