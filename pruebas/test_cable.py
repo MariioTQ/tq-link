@@ -174,6 +174,147 @@ class Places(unittest.TestCase):
         self.assertEqual(s.seats.look({'usb': [self.P3], 'hdmi': ('no', None, None)})['usb'][0], 'no')
 
 
+def spoken(*formats):
+    """Los descriptores de una cámara que anuncia esos formatos, con el mismo acomodo que guarda Linux."""
+    face = lambda n, kind, sub: bytes([9, 4, n, 0, 1, kind, sub, 0, 0])
+    guid = b'\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71'
+    rows = {'h264': bytes([28, 0x24, 0x10, 1, 1]) + b'H264' + guid + bytes(7), 'h265': bytes([28, 0x24, 0x10, 1, 1]) + b'H265' + guid + bytes(7),
+            'mjpeg': bytes([11, 0x24, 6, 1, 1]) + bytes(6), 'yuy2': bytes([27, 0x24, 4, 1, 1]) + b'YUY2' + guid + bytes(6), 'uvc15': bytes([52, 0x24, 0x13]) + bytes(49)}
+    return (bytes([18, 1]) + bytes(16) + bytes([9, 2]) + bytes(7) + face(0, 0x0e, 1) + bytes([13, 0x24, 1]) + bytes(10)
+            + face(1, 0x0e, 2) + b''.join(rows[x] for x in formats) + face(2, 1, 1) + bytes([9, 0x24, 6]) + bytes(6))
+
+
+class Advice(unittest.TestCase):
+    """Por qué no sirve una cámara USB: solo lo que se midió, nunca a ojo."""
+    def setUp(self):
+        self.now = 1000.0
+        self.addCleanup(lambda: (setattr(tq, 'ms', REAL[0]), setattr(tq, 'log', REAL[1])))
+        tq.ms, tq.log = lambda: self.now, lambda *a: None
+
+    def studio(self):
+        s = tq.Studio()
+        s.order({'token': 'k7m2p', 'tipos': {USB: 'usb', USB2: 'usb2'}, 'apagadas': [], 'puestos': {USB: ['p3', '1-4']}})
+        return s
+
+    def see(self, s, *usb, power=None):
+        self.now += 1000
+        s.seats.saw({'usb': list(usb), 'hdmi': ('no', None, None)}, {}, [], power)
+        for c in s.cables:
+            c.found = s.seats.now[c.source]
+        rows = {x['f']: x for x in s.report()['cables']}
+        return rows['usb']['aviso'], rows['usb2']['aviso']
+
+    @staticmethod
+    def one(port='1-4', who='p3', n='4', mb=480, h264=True, state='listo'):
+        return state, 'OsmoPocket3', port, who, {'mb': mb, 'h264': h264, 'n': n}
+
+    def test_what_the_camera_says(self):
+        self.assertEqual([tq.speaks(spoken(*x)) for x in (('mjpeg', 'h264'), ('h264',), ('mjpeg', 'yuy2'), ('mjpeg',), ('h265',), ('uvc15',), ())],
+                         [True, True, False, False, False, True, None])
+        for bad in (b'', b'\0' * 50, b'\x09', spoken('h264')[:40], os.urandom(500)):
+            self.assertIn(tq.speaks(bad), (None, True, False))
+
+    def test_reads_speed_format_and_power(self):
+        with tempfile.TemporaryDirectory() as root:
+            put, usb = board(root)
+            usb('1-1.2', '046d', 'Webcam', ('0e', '0e'))
+            self.assertEqual(tq.plugged(root)['usb'][0][4], {'mb': None, 'h264': None, 'n': '1.2'})      # lo que no se sabe no se inventa
+            put('bus/usb/devices/1-1.2/speed', '12')
+            with open(os.path.join(root, 'bus/usb/devices/1-1.2/descriptors'), 'wb') as f:
+                f.write(spoken('mjpeg'))
+            self.assertEqual(tq.plugged(root)['usb'][0][4], {'mb': 12, 'h264': False, 'n': '1.2'})
+            put('bus/usb/devices/1-1:1.0/1-1-port2/over_current_count', '3')
+            put('bus/usb/devices/5-0:1.0/usb5-port1/over_current_count', '1')
+            self.assertEqual([tq.surges(x, root) for x in ('1-1.2', '5-1', '1-4')], [3, 1, None])
+
+    def test_says_why(self):
+        for wrong, text in (({}, None), ({'mb': 5000}, None), ({'mb': None, 'h264': None}, None), ({'mb': 12}, 'lenta'), ({'h264': False}, 'formato'), ({'mb': 12, 'h264': False}, 'lenta')):
+            self.assertEqual(self.see(self.studio(), self.one(**wrong))[0], text)
+
+    def test_loose_cable(self):
+        s = self.studio()
+        for n in range(3):
+            self.assertIsNone(self.see(s, self.one(n=str(n)))[0])
+            self.see(s)
+        self.assertEqual(self.see(s)[0], 'floja')                                # también mientras está desconectada
+        self.assertEqual(self.see(s, self.one(n='9'))[0], 'floja')
+        self.now += tq.Seats.WHILE
+        self.assertIsNone(self.see(s, self.one(n='9'))[0])                       # ya se quedó quieta
+        for n in range(4):
+            got = self.see(s, self.one(n='2%d' % n))[0]                          # tan rápido que nunca se vio faltar
+        self.assertEqual(got, 'floja')
+
+    def test_power(self):
+        s = self.studio()
+        self.assertIsNone(self.see(s, self.one(), power={'1-4': 7})[0])          # cortes de antes no cuentan
+        self.assertEqual(self.see(s, power={'1-4': 8})[0], 'corriente')
+        self.assertEqual(self.see(s, self.one(n='5'), power={'1-4': 8})[0], 'corriente')
+        self.now += tq.Seats.WHILE
+        self.assertIsNone(self.see(s, self.one(n='5'), power={'1-4': 8})[0])
+
+    def test_twins_sharing_and_too_many(self):
+        s = self.studio()
+        self.assertEqual(self.see(s, self.one(), self.one('1-2')), ('gemela', 'gemela'))
+        self.assertEqual(self.see(s, self.one(), self.one('1-2', 'a5')), (None, None))
+        s.cables[1].fault = 'senal'
+        self.assertEqual(self.see(s, self.one(), self.one('1-2', 'a5')), (None, 'juntas'))       # solo si no dio imagen
+        self.assertEqual(self.see(s, self.one(), self.one('3-1', 'a5')), (None, None))
+        self.assertEqual(s.report()['usbDeMas'], 0)
+        self.see(s, self.one(), self.one('3-1', 'a5'), self.one('5-1', 'b6'))
+        self.assertEqual(s.report()['usbDeMas'], 1)
+
+    def test_a_stuck_port_does_not_stop_the_video(self):
+        """El sistema se queda esperando a un USB enfermo: el video sigue a su paso y queda dicho."""
+        tq.ms, held, freed = REAL[0], __import__('threading').Event(), []
+        s, told = self.studio(), []
+
+        def scan():
+            freed.append(1)
+            if len(freed) > 1:
+                held.wait(20)
+            return {'usb': [self.one()], 'hdmi': ('no', None, None)}, {}, [], {}
+
+        async def go():
+            loop, worst, before = asyncio.get_running_loop(), 0, time.monotonic()
+            __import__('threading').Thread(target=s.seats.keep, args=(scan, lambda *a: loop.call_soon_threadsafe(s.seats.saw, *a), 0.05), daemon=True).start()
+            for _ in range(60):
+                await asyncio.sleep(0.02)
+                worst, before = max(worst, time.monotonic() - before), time.monotonic()
+                told.append(s.seats.news(tq.ms()))
+            self.assertLess(worst, 0.4)
+            self.assertEqual(s.seats.now['usb'][1], 'OsmoPocket3')               # se queda con lo último que supo
+            told.append(s.seats.news(tq.ms() + 11000))
+            told.append(s.seats.news(tq.ms() + 12000))
+        try:
+            asyncio.run(go())
+        finally:
+            held.set()
+        self.assertEqual([x for x in told if x], ['Algo conectado por USB no contesta. Lo demás sigue igual'])
+
+    def test_does_not_insist_forever(self):
+        s, tries, at = self.studio(), [], [self.one()]
+        cable = s.cables[0]
+
+        async def listen():
+            tries.append(self.now)
+            cable.fault = 'senal'
+
+        async def rest(seconds):
+            self.now += seconds * 1000
+            if self.now > 62000:
+                raise KeyboardInterrupt
+            if self.now > 45000:
+                at[0] = self.one(n='77')                                         # la volviste a conectar
+        cable.listen = listen
+        with unittest.mock.patch.object(tq.asyncio, 'sleep', rest), self.assertRaises(KeyboardInterrupt):
+            asyncio.run(cable.run(lambda: {'usb': at[0]}))
+        calm = [x for x in tries if x < 45000]
+        self.assertEqual([b - a for a, b in zip(calm, calm[1:])][:2], [1500, 1500])
+        self.assertTrue(all(b - a >= tq.Cable.REST for a, b in zip(calm[2:], calm[3:])))
+        again = [x for x in tries if x >= 45000]
+        self.assertLessEqual(again[1] - again[0], 1500)
+
+
 class Pair(unittest.TestCase):
     """Con reloj simulado: que la de cable vaya a la par de la inalámbrica."""
     def setUp(self):
@@ -370,6 +511,44 @@ class Orders(unittest.TestCase):
             self.assertTrue(s.direct(c='cab', f='usb', on=False)[0])
             self.assertIn(token + '-cable-usb', sent[-1]['apagadas'])
             self.assertEqual(tq.Video(root).setup()['tipos'][token + '-cable-usb'], 'usb')      # se acuerda
+
+    def test_from_the_phone_too(self):
+        """Lo mismo que Kick Feed, desde TQ Link en el teléfono."""
+        with tempfile.TemporaryDirectory() as root:
+            s, v, sent, token = self.server(root)
+            p3 = ('listo', 'OsmoPocket3', '1-4', 'p3p3p3', {'mb': 480, 'h264': False, 'n': '4'})
+            s.fresh(usb=p3)
+            row = lambda: next(x for x in v.message()['cables'] if x['f'] == 'usb')
+            self.assertEqual((row()['n'], row()['estado'], row()['on'], row()['aviso']), ('OsmoPocket3', 'listo', False, 'formato'))
+            v.ask('tel', {'cable': {'f': 'usb', 'on': True}})
+            s.fresh(usb=p3)
+            self.assertEqual((row()['on'], s.stage()['cb'][0]['on'], s.stage()['cb'][0]['av']), (True, True, 'formato'))
+            self.assertEqual(sent[-1]['puestos'], {token + '-cable-usb': ['p3p3p3', '1-4']})
+            v.ask('tel', {'cable': {'f': 'usb', 'b': 700}})
+            self.assertEqual(sent[-1]['buferes'][token + '-cable-usb'], 700)
+            v.ask('tel', {'cable': {'f': 'usb', 'on': False}})
+            self.assertIn(token + '-cable-usb', sent[-1]['apagadas'])
+            count = len(sent)
+            for bad in ('usb', {'f': 'otro', 'on': True}, {'f': ['usb'], 'on': True}, {'on': True}, {'f': 'hdmi', 'on': True}, {'f': 'usb', 'on': 1}):
+                v.ask('tel', {'cable': bad})
+            self.assertEqual(len(sent), count)                                 # lo que no se entiende, o no está conectado, no cambia nada
+            self.assertNotIn('p3p3p3', json.dumps(v.message()))
+
+    def test_the_report_fits_with_everything_connected(self):
+        """Tres por cable, varias inalámbricas y todo encendido: el informe al teléfono sigue cabiendo y no pierde las de cable."""
+        with tempfile.TemporaryDirectory() as root:
+            s, v, sent, token = self.server(root)
+            v.ask('tel', {'lista': [{'k': '%s-d%06x' % (token, i), 'n': 'Cámara con nombre largo %d' % i, 't': 'dji'} for i in range(6)]})
+            rows = {'usb': ('listo', 'Osmo Pocket 3 con nombre largo', '1-4', 'p3', {'h264': False}), 'usb2': ('listo', 'Osmo Action 5 con nombre largo', '3-1', 'a5', {'mb': 12}),
+                    'hdmi': ('listo', 'Cámara HDMI', 'video0')}
+            s.fresh(**rows)
+            for f in rows:
+                self.assertTrue(v.wire({'f': f, 'on': True})[0])
+            s.fresh(**rows)
+            phone = types.SimpleNamespace(ROOM=tq.Phone.ROOM, size=tq.Phone.size)
+            m = tq.Phone.fit(phone, {'redes': [{'dispositivo': 'wlan0', 'ssid': 'x' * 32, 'ghz': 5, 'dbm': -50, 'ip': '192.168.100.100'}] * 4, **v.message(), 'version': tq.VERSION})
+            self.assertLessEqual(tq.Phone.size(m), tq.Phone.ROOM)
+            self.assertEqual([x['f'] for x in m['cables']], ['usb', 'usb2', 'hdmi'])
 
     def test_lips_from_kick_feed(self):
         with tempfile.TemporaryDirectory() as root:

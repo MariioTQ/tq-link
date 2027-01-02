@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.13.0'
+VERSION = '1.14.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -885,11 +885,11 @@ class Server:
         out.sort(key=lambda c: not c['on'])      # si son muchas, se quedan fuera las apagadas
         mine = lambda x: v.saved['lista'].get(x['k'], {})
         wired = [{'f': x['f'], 'n': line(x['n'] or (mine(x).get('n') if mine(x).get('quien') and mine(x).get('on') else None) or '', 30) or None, 'e': x['estado'], 'on': mine(x).get('on') is True, 'i': marks.get(x['k']),
-                  'ig': x['igual'], 'b': x['espera'] if x['espera'] is not None else x['propio'], 'm': x['medido'], 'con': marks.get(x['con']), 'sv': bool(x['sinVoz']), 'wf': x.get('junto')}
+                  'ig': x['igual'], 'b': x['espera'] if x['espera'] is not None else x['propio'], 'm': x['medido'], 'con': marks.get(x['con']), 'sv': bool(x['sinVoz']), 'wf': x.get('junto'), 'av': x.get('aviso')}
                  for x in s.get('cables', [])]
         inset, usb, wide = s['recuadro'], s.get('usb') or {}, s['aire']
         small = inset['k'] if inset['k'] != wide else s['elegida'] if s['elegida'] != wide else None
-        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12], 'cb': wired, 'ur': s.get('usbCaido'),
+        return {'sal': s['salida'], 'a': marks.get(wide), 'e': marks.get(s['elegida']), 'c': out[:12], 'cb': wired, 'ur': s.get('usbCaido'), 'ux': s.get('usbDeMas') or 0,
                 'vz': Ear.KEY if s['voz'] == Ear.KEY else marks.get(s['voz']), 'mudos': (s.get('sonido') or {}).get('sinMs'),
                 'aj': {'respaldo': s['respaldo'], 'solo': s['solo'], 'mudo': s['mudo'], 'despierto': v.awake()},
                 'tapa': 0 if not s['tapado'] else 3 if s['destapa'] else 2 if s['negro'] else 1,
@@ -918,25 +918,7 @@ class Server:
             v.ask(None, {d['k']: on})
             return True, 'Listo'
         if c == 'cab' and d.get('f') in Cable.NAMES:
-            f, plug, row = d['f'], {'usb2': 'USB 2'}.get(d['f'], d['f'].upper()), next((x for x in s.get('cables', []) if x['f'] == d['f']), {})
-            new = {'ig': d['ig']} if isinstance(d.get('ig'), bool) else {}
-            if new.get('ig') is False and type(row.get('espera')) is int:
-                new['b'] = row['espera']      # se queda como iba: sin brinco
-            if type(d.get('b')) is int:
-                new.update(b=min(max(d['b'], 0), Studio.WAIT), ig=False)      # la pusiste tú: ya no se acomoda sola
-            if isinstance(on, bool):
-                if on and row.get('estado') == 'no':
-                    return False, 'No hay ninguna cámara conectada por %s' % plug
-                if on and row.get('estado') == 'modo':
-                    return False, 'En la pantalla de la cámara elige Webcam'
-                new.update(on=on, **({'n': line(row['n'], 30), 'quien': row.get('quien')} if on and row.get('n') else {}))
-            if not new:
-                return False, 'No entendí qué cambiar de la cámara por cable'
-            v.cable(f, new)
-            if isinstance(on, bool):
-                log('Kick Feed %s la cámara por %s' % ('prendió' if on else 'apagó', plug))
-                return True, 'Prendiendo la cámara por %s' % plug if on else 'La cámara por %s ya no se usa' % plug
-            return True, 'Listo'
+            return v.wire(d)
         if c == 'lab' and type(d.get('b')) is int:      # la voz con tus labios: la del receptor, o la del micrófono de una cámara
             if d.get('i') and d['i'] != Ear.KEY:
                 if not key:
@@ -5403,7 +5385,8 @@ class Ear:
                 'tope': -min(self.MOST, max(0, round(self.base + self.studio.spareroom() - self.studio.lead - self.LEAST))),
                 'espera': round(c.wait), 'medido': self.measured, 'mic': c.habits.report(now - c.sound < 1500) if self.wanted() else None}
 
-    async def run(self, look=microphones, every=1.0):
+    async def run(self, look=None, every=1.0):
+        look = look or (lambda: self.studio.seats.mics)
         while True:
             try:
                 row = look()
@@ -5449,9 +5432,39 @@ LISTENS = b'\x11\x90'                 # AAC-LC, 48000, dos canales
 FEED = struct.Struct('>cdI')         # lo mismo para una cámara por cable: sus cuadros son más grandes
 
 
+def speaks(data):
+    """¿La cámara anuncia que manda H.264 por USB? True, False, o None si no se pudo saber. [data] son sus descriptores, tal como los guarda Linux."""
+    at, video, shapes = 0, False, []
+    while at + 2 <= len(data) and data[at] >= 2:
+        row = data[at:at + data[at]]
+        if row[1] == 4 and len(row) >= 9:                    # empieza una interfaz: ¿es de video, de las que mandan imagen?
+            video = row[5] == 0x0e and row[6] == 2
+        elif video and row[1] == 0x24 and len(row) > 3:
+            if row[2] == 0x10 and len(row) >= 21:            # formato por cuadros, con su nombre
+                shapes.append(row[5:9] == b'H264')
+            elif row[2] in (0x13, 0x14):                     # el H.264 de UVC 1.5
+                shapes.append(True)
+            elif row[2] in (4, 6):                           # sin comprimir, o MJPEG
+                shapes.append(False)
+        at += data[at]
+    return any(shapes) if shapes else None
+
+
+def surges(device, root='/sys'):
+    """Cuántas veces cortó la corriente esa entrada por pedirle de más, si la placa lo mide. Se puede leer aunque ya no haya nada conectado."""
+    bus, _, path = device.partition('-')
+    hub, _, port = device.rpartition('.')
+    part, name = ('%s:1.0' % hub, '%s-port%s' % (hub, port)) if hub else ('%s-0:1.0' % bus, 'usb%s-port%s' % (bus, path))
+    try:
+        with open(os.path.join(root, 'bus/usb/devices', part, name, 'over_current_count'), encoding='ascii') as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
 def plugged(root='/sys'):
-    """Lo que hay conectado por cable: {'usb': [(cómo está, nombre, dónde, quién es)…], 'hdmi': …}. Se lee sin abrir nada.
-    En USB: listo · modo (es una DJI, pero no está en «Webcam»)."""
+    """Lo que hay conectado por cable: {'usb': [(cómo está, nombre, dónde, quién es, más)…], 'hdmi': …}. Se lee sin abrir nada.
+    En USB: listo · modo (es una DJI, pero no está en «Webcam»). En «más»: a qué velocidad quedó, si anuncia H.264 y qué conexión es."""
     def read(*path):
         try:
             with open(os.path.join(root, *path), encoding='utf-8', errors='replace') as f:
@@ -5472,9 +5485,12 @@ def plugged(root='/sys'):
         title = re.sub(r'[^\w .,()+-]', ' ', read(base, d, 'product')).strip()[:30]
         who = hashlib.sha256('|'.join(read(base, d, x) for x in ('idVendor', 'idProduct', 'product', 'serial')).encode()).hexdigest()[:10]
         if '0e' in kinds:
-            found.append(('listo', title or 'Cámara USB', d, who))
+            speed, told = read(base, d, 'speed').partition('.')[0], None
+            with contextlib.suppress(OSError), open(os.path.join(root, base, d, 'descriptors'), 'rb') as f:
+                told = speaks(f.read(65536))
+            found.append(('listo', title or 'Cámara USB', d, who, {'mb': int(speed) if speed.isdigit() else None, 'h264': told, 'n': read(base, d, 'devnum')}))
         elif read(base, d, 'idVendor') == '2ca3' and '01' not in kinds:
-            found.append(('modo', title or 'Cámara DJI', d, who))
+            found.append(('modo', title or 'Cámara DJI', d, who, {'n': read(base, d, 'devnum')}))
     found.sort(key=lambda x: x[0])       # primero las que ya se pueden usar
     video = next((v for v in names('class/video4linux') if 'hdmirx' in read('class/video4linux', v, 'name')), None)
     return {'usb': found, 'hdmi': ('listo', 'Cámara HDMI', video) if video else ('no', None, None)}
@@ -5664,7 +5680,7 @@ class Reader:
         if pc:
             state, device = 'listo', ''
         elif wired:
-            state, _, device, who = next((x for x in found['usb'] if x[2] == port), ('no', '', '', ''))
+            state, _, device, who = next((x[:4] for x in found['usb'] if x[2] == port), ('no', '', '', ''))
             spots = [spot(x[2]) for x in sorted(found['usb'], key=lambda x: x[2] != device) if x[0] == 'listo']
         else:
             state, _, device = found['hdmi']
@@ -5764,9 +5780,88 @@ class Cord:
 class Seats:
     """Cuál cámara USB va en cuál lugar. La que está prendida es dueña del suyo aunque se desconecte o cambie de puerto:
     si conectas otra, sale aparte y apagada. Nunca se prende una que no pediste."""
+    SHAKY, WHILE = 3, 300000                  # tantas desconexiones en tanto rato ya no son casualidad
+
     def __init__(self, studio):
         self.studio, self.at = studio, {}
         self.nets, self.gone = {}, {}         # lo que da WiFi o internet por USB, y lo que se cayó: {dónde: (qué es, desde cuándo)}
+        # Lo último que se vio conectado. Lo mira un hilo aparte: con un cable flojo esa lectura puede tardar segundos y el video no la espera.
+        self.now, self.mics, self.extra = None, [], 0
+        self.here, self.drops, self.power = {}, {}, {}   # {quién: qué conexión}, {quién: cuándo se ha caído}, {entrada: cortes de corriente contados}
+        self.surged, self.twins, self.shared = {}, set(), set()
+        self.seen, self.stuck = None, False
+
+    def keep(self, scan, tell, every=1.0):
+        """El hilo que mira. [tell] lleva lo que encontró al hilo del video."""
+        while True:
+            try:
+                got = scan()
+            except Exception as e:               # una lectura rara no deja a la Box sin volver a mirar
+                log('Cables: %s: %s' % (type(e).__name__, e), 'Cables: %s' % type(e).__name__)
+                got = None
+            try:
+                if got:
+                    tell(*got)
+            except RuntimeError:                 # el programa ya se está cerrando
+                return
+            time.sleep(every)
+
+    def scan(self):
+        now = plugged()
+        # También las entradas de las que ya se fue: al cortar la corriente la cámara desaparece.
+        return now, aboard(), microphones(), {port: surges(port) for port in {x[2] for x in now['usb']} | set(list(self.power))}
+
+    def saw(self, now, nets, mics, power=None):
+        """Ya en el hilo del video."""
+        self.mics, self.now, self.seen = mics, self.look(now, nets), ms()
+        self.trace(now['usb'], power or {}, self.seen)
+
+    def news(self, now):
+        """Si algo conectado por USB tiene pasmado al sistema. Lo demás sigue, pero conviene que quede dicho."""
+        stuck, before = self.seen is not None and now - self.seen > 10000, self.stuck
+        self.stuck = stuck
+        return 'Algo conectado por USB no contesta. Lo demás sigue igual' if stuck and not before else None
+
+    def trace(self, usb, power, at):
+        """Lo que solo se nota con el tiempo: desconexiones seguidas y entradas que cortan la corriente."""
+        here = {(x[3], x[2]): x[4].get('n') for x in usb if len(x) > 4}
+        for spot, n in self.here.items():
+            if here.get(spot) != n:              # ya no está, o se volvió a conectar entre una mirada y otra
+                self.drops.setdefault(spot[0], collections.deque(maxlen=20)).append(at)
+        self.here = here
+        for who in list(self.drops):
+            while self.drops[who] and at - self.drops[who][0] > self.WHILE:
+                self.drops[who].popleft()
+            if not self.drops[who]:
+                del self.drops[who]
+        for port, n in power.items():
+            if n is not None:
+                if n > self.power.get(port, n):
+                    self.surged[port] = at
+                self.power[port] = n
+        self.surged = {port: when for port, when in self.surged.items() if at - when < self.WHILE}
+        names = collections.Counter(x[3] for x in usb)
+        self.twins = {who for who, n in names.items() if n > 1}
+        buses = collections.Counter(x[2].partition('-')[0] for x in usb if x[0] == 'listo')
+        self.shared = {bus for bus, n in buses.items() if n > 1}
+
+    def advice(self, found, fault=None):
+        """Lo que conviene decir de esa cámara, solo si se midió. Lo más grave primero."""
+        if len(found) < 4 or not found[3]:
+            return None
+        state, _, port, who = found[:4]
+        more = found[4] if len(found) > 4 else {}
+        if port in self.surged:
+            return 'corriente'
+        if state == 'listo' and (more.get('mb') or 480) < 480:
+            return 'lenta'
+        if state == 'listo' and more.get('h264') is False:
+            return 'formato'
+        if len(self.drops.get(who, ())) >= self.SHAKY:
+            return 'floja'
+        if fault in ('senal', 'falla') and port.partition('-')[0] in self.shared:
+            return 'juntas'                      # dos cámaras en la misma entrada se reparten la velocidad
+        return 'gemela' if who in self.twins else None
 
     def mind(self, nets, now):
         """Cuida lo demás que va por USB. Una cámara puede dejar sin corriente al adaptador WiFi, y con él se irían las inalámbricas."""
@@ -5807,7 +5902,7 @@ class Seats:
         sit(lambda f, x: owner[f] and owner[f][0] == x[3])
         sit(lambda f, x: owner[f] and owner[f][1] == x[2] and x[0] == 'modo')       # es la misma, que volvió a preguntar el modo
         sit(lambda f, x: not owner[f])
-        self.at = {f: (x[3], x[2]) for f, x in taken.items()}
+        self.at, self.extra = {f: (x[3], x[2]) for f, x in taken.items()}, len(free)
         return {'hdmi': now['hdmi'], **{c.source: taken.get(c.source, ('no', None, None, None)) for c in slots}}
 
 
@@ -5817,6 +5912,7 @@ class Cable:
     NAMES = {'usb': 'Cámara USB', 'usb2': 'Cámara USB 2', 'hdmi': 'Cámara HDMI'}
     PATH = '/run/tq-cable/entrada'
     FIRST, PATIENCE = 40, 6              # segundos: la primera vez GStreamer revisa todas sus piezas
+    REST = 10000                         # si tres veces seguidas no dio imagen, se intenta cada tanto: abrirla sin parar solo calienta la Box
     BUFFER, GUESS, CLOSE = 200, 500, 80  # búfer de fábrica, lo que suele tardar una DJI por WiFi, y qué diferencia ya no se nota
 
     def __init__(self, studio, source):
@@ -5826,6 +5922,7 @@ class Cable:
         self.equal, self.own, self.goal = True, self.BUFFER, None
         self.mate, self.mine, self.theirs = None, collections.deque(maxlen=1200), collections.deque(maxlen=1200)
         self.lags, self.last, self.checked = {}, None, 0.0        # {inalámbrica: cuánto después llega}, y la última medida sin confirmar
+        self.tried, self.fails, self.again = None, 0, 0.0         # la que no abrió, cuántas veces seguidas y cuándo se le vuelve a intentar
 
     @property
     def key(self):
@@ -5912,19 +6009,34 @@ class Cable:
         return {'f': self.source, 'k': self.key, 'n': self.found[1], 'quien': [self.found[3], self.found[2]] if self.found[3:] and self.found[3] else None, 'estado': self.condition(), 'igual': self.equal, 'propio': self.own,
                 'espera': round(c.wait - self.studio.lead) if c and c.link else None, 'con': self.mate.key if self.equal and self.mate else None,
                 'medido': self.lags.get(self.mate.key) if self.mate else None, 'sinVoz': self.mute if c and c.link else None,
-                'junto': self.studio.seats.beside(self.found[2]) if self.source != 'hdmi' and self.found[0] in ('listo', 'modo') else None}
+                'junto': self.studio.seats.beside(self.found[2]) if self.source != 'hdmi' and self.found[0] in ('listo', 'modo') else None,
+                'aviso': self.advice()}
+
+    def advice(self):
+        if self.source == 'hdmi':
+            return None
+        found = self.found
+        if not found[3:] or not found[3]:        # se fue: lo que se sabe de la que estaba aquí
+            who, port = self.studio.owners.get(self.key) or (None, None) if self.wanted() else (None, None)
+            found = ('no', None, port, who)
+        return self.studio.seats.advice(found, self.fault)
 
     # --- Traerla ---
 
     async def run(self, look=None, every=1.5):
-        look = look or self.studio.seats.look
+        look = look or (lambda: self.studio.seats.now or {})
         while True:
             try:
-                self.found = look()[self.source]
+                self.found = look().get(self.source, self.found)
+                if self.found != self.tried:
+                    self.tried, self.fails = self.found, 0       # es otra, o la volviste a conectar: sin esperar
                 if self.wanted() and self.found[0] == 'listo':
-                    await self.listen()
+                    if self.fails < 3 or ms() >= self.again:
+                        self.fails += 1                          # listen() lo regresa a cero en cuanto da imagen
+                        await self.listen()
+                        self.again = ms() + self.REST
                 elif not self.wanted():
-                    self.fault = self.why = None
+                    self.fault, self.why, self.fails = None, None, 0
             except Exception as e:       # pase lo que pase con esta cámara, las demás siguen
                 self.fault, self.why = 'falla', '%s: %s' % (type(e).__name__, e)
             await asyncio.sleep(every)
@@ -5964,7 +6076,7 @@ class Cable:
                         s.waits[self.key] = self.own
                         self.mine.clear()
                         s.publish(link, self.key)
-                        self.fault = self.why = None
+                        self.fault, self.why, self.fails = None, None, 0
                         s.take(link.camera, 9, 0, config)
                     s.take(link.camera, 9, int(at), (b'\x17' if kind == b'K' else b'\x27') + b'\1\0\0\0' + body)
                 elif kind == b'A' and link.camera:
@@ -6804,7 +6916,7 @@ class Studio:
     def notes(self, now):
         """Cada vez que falla el WiFi, lo que haga falta para saber por qué."""
         text = self.stops.look(now, sum(1 for c in self.cameras.values() if c.link and now - c.received < self.stops.LEAST))
-        for line in ([text] if text else []) + self.searches.news(now) + list(self.detours.news()):
+        for line in [x for x in (text, self.seats.news(now)) if x] + self.searches.news(now) + list(self.detours.news()):
             log(line)
 
     def order(self, m):
@@ -6927,7 +7039,7 @@ class Studio:
         return {'muestra': int(now), 'sonido': voice, 'aire': shown, 'elegida': self.chosen, 'voz': self.voice, 'solo': self.only, 'mudo': self.swaps, 'respaldo': self.spare,
                 'tapado': bool(self.hidden), 'negro': self.covered(), 'destapa': self.leaving is not None,
                 'salida': how, 'libre': self.spareroom() - self.lead, 'rechazo': now - self.refused < 15000, 'bufer': True, 'autos': True, 'recuadro': self.inset.report(now),
-                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables], 'usbCaido': self.seats.lost(now),
+                'busquedas': self.searches.total, 'relevos': self.detours.total, 'usb': self.ear.report(now, talker), 'cables': [c.report() for c in self.cables], 'usbCaido': self.seats.lost(now), 'usbDeMas': self.seats.extra,
                 'entradas': [{'k': c.key, 't': c.kind, 'con': bool(c.link), 'ok': c.alive(now), 'kbps': round(c.kbps) if c.link else 0,
                               'ancho': c.width, 'alto': c.height, 'fps': round(c.fps) if c.link else 0, 'audio': now - c.sound < 1500, 'sonido': c.voice(now, self.DUMB if self.swaps else 10000), 'mic': c.habits.report(now - c.sound < 1500),
                               'iniciando': c.starting(now), 'cortes': c.breaks, 'corte': c.reason, **self.level(c),
@@ -6963,6 +7075,7 @@ async def studio(port=Studio.PORT):
     listener = await loop.create_server(lambda: Incoming(s), '0.0.0.0', port)
     threading.Thread(target=s.searches.listen, daemon=True).start()
     threading.Thread(target=s.detours.run, daemon=True).start()
+    threading.Thread(target=s.seats.keep, args=(s.seats.scan, functools.partial(loop.call_soon_threadsafe, s.seats.saw)), daemon=True).start()
     for height in (1080, 720):
         loop.run_in_executor(None, Cover, height)       # que ya esté hecha cuando la pidas
 
@@ -7116,6 +7229,8 @@ class Video:
             self.saved['recuadro'] = {**self.saved.get('recuadro', {}), **order['recuadro']}
         if self.mine(m.get('soltar')):
             order['soltar'] = m['soltar']
+        if isinstance(m.get('cable'), dict) and m['cable'].get('f') in list(Cable.NAMES):
+            self.wire(m['cable'], 'El teléfono')
         if order:
             self.tell(order)
             self.keep()
@@ -7127,6 +7242,29 @@ class Video:
         card.update(new)
         self.tell({k: v for k, v in self.setup().items() if k in ('tipos', 'apagadas', 'buferes', 'iguales', 'puestos', 'registrada')})
         self.keep()
+
+    def wire(self, d, who='Kick Feed'):
+        """Una orden para una cámara por cable: f cuál, on prenderla, b su búfer, ig a la par de la inalámbrica. (bien, qué decir)"""
+        f, on = d['f'], d.get('on')
+        plug, row = {'usb2': 'USB 2'}.get(f, f.upper()), next((x for x in (self.state or {}).get('cables', []) if x['f'] == f), {})
+        new = {'ig': d['ig']} if isinstance(d.get('ig'), bool) else {}
+        if new.get('ig') is False and type(row.get('espera')) is int:
+            new['b'] = row['espera']      # se queda como iba: sin brinco
+        if type(d.get('b')) is int:
+            new.update(b=min(max(d['b'], 0), Studio.WAIT), ig=False)      # la pusiste tú: ya no se acomoda sola
+        if isinstance(on, bool):
+            if on and row.get('estado') == 'no':
+                return False, 'No hay ninguna cámara conectada por %s' % plug
+            if on and row.get('estado') == 'modo':
+                return False, 'En la pantalla de la cámara elige Webcam'
+            new.update(on=on, **({'n': line(row['n'], 30), 'quien': row.get('quien')} if on and row.get('n') else {}))
+        if not new:
+            return False, 'No entendí qué cambiar de la cámara por cable'
+        self.cable(f, new)
+        if isinstance(on, bool):
+            log('%s %s la cámara por %s' % (who, 'prendió' if on else 'apagó', plug))
+            return True, 'Prendiendo la cámara por %s' % plug if on else 'La cámara por %s ya no se usa' % plug
+        return True, 'Listo'
 
     def awake(self):
         """Pediste que el WiFi de la Box no ahorre energía."""
@@ -7169,6 +7307,9 @@ class Video:
         names = self.saved['lista']
         return {**self.state, 'llave': self.saved['token'], 'puerto': Studio.PORT, 'ruta': 'live/' + old,
                 **{k: mine.get(k, 0) for k in ('kbps', 'ancho', 'alto', 'fps')}, 'despierto': self.awake(), **({'pais': self.country()} if self.country() else {}),
+                # De quién es cada una no le sirve al teléfono, y lo vacío solo ocupa lugar.
+                'cables': [{**{a: b for a, b in x.items() if b is not None and a != 'quien'}, 'on': names.get(x['k'], {}).get('on') is True}
+                           for x in self.state.get('cables', [])],
                 'entradas': [{**e, 'n': names.get(e['k'], {}).get('n')} for e in self.state['entradas']]}
 
     HEARTBEAT = 8  # el hijo habla cada segundo, incluso sin cámaras
