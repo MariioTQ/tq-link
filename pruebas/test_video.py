@@ -72,6 +72,7 @@ class FakeMixer:
         self.drawn = {'main': (0, -1), 'inset': (0, -1)}         # lo que está dibujado en cada lugar: su generación y esa hora
         self.baking = collections.deque(maxlen=3)       # lo que dibuja sale codificado un poco después
         self.ready, self.said, self.mute = [], None, False
+        self.cover = self.covered = None
         self.began = self.told = rig.now
         self.boot, self.awake, self.early = rig.now + boot, False, 0       # cuánto tarda en cargar, y lo que le mandaron antes
 
@@ -89,9 +90,12 @@ class FakeMixer:
                 self.gens[slot][1] = self.rig.now + 60
             self.fed[slot] = at
             self.taken[slot] = struct.unpack('!d', body[10:18])[0]
+        elif kind == b'T':
+            self.cover = bool(slot)             # el relevo de la salida directa: lo confirma en su siguiente vuelta
         else:
             m = json.loads(body)
             if 'lienzo' in m:
+                self.cover = m.get('tapado', False) if m.get('virtual') else None
                 self.size, self.D, self.way = m['lienzo'], m['latencia'], m['modo']
             else:
                 self.laid = m
@@ -106,6 +110,9 @@ class FakeMixer:
         if not self.awake:
             self.awake, self.began, self.told = True, now, now
             inset.hear(b'J', 0, json.dumps({'listo': True, 'virtual': inset.virtual}).encode())
+        if self.cover != self.covered:
+            self.covered = self.cover
+            inset.hear(b'J', 0, json.dumps({'tapado': self.cover}).encode())
         ready = [g for g, t in self.gens.values() if t <= now]
         if ready != self.ready:
             self.ready = ready

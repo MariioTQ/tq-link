@@ -222,6 +222,7 @@ Si TQ Link se queda pasmado un minuto entero, systemd lo vuelve a abrir solo y e
 - `install.sh`: lo único que va a la Box. Se genera con `python3 armar.py`; no se edita a mano.
 - `tq-link.py`, `tq-link.service`, `tq-link.avahi`, `tq-recuadro.service`, `tq-recuadro.socket`, `tq-salida.service` (solo se instala con la salida directa), `instalador.sh`: las partes.
 - `python3 -B -m unittest discover -s pruebas` ejecuta las pruebas automáticas.
+- `python3 -B pruebas/horas.py 6` simula directos de seis horas con una a seis cámaras y dice cuánta memoria y procesador usan y si se atrasa la voz.
 - `python3 -B pruebas/test_caos.py 200` simula doscientos directos con cortes, atorones, datos corruptos y órdenes al azar. Falla si hay más de 3 segundos sin imagen nueva habiendo una cámara sana, si la hora retrocede o si al final no queda todo como se pidió. Conviene correrlo después de cualquier cambio al video.
 - `python3 -B pruebas/recuadro_pc.py` mezcla dos fuentes H.264 y comprueba los colores después de intercambiarlas y de reconectar una con la misma configuración. Simula que el decodificador de la pequeña se atasca al entregar o recibir cuadros. Requiere FFmpeg y GStreamer en Linux. Los dos modos se prueban con códecs de PC. El rendimiento del RK3588 se debe medir en la Box.
 
