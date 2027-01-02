@@ -83,6 +83,47 @@ def this_boot():
         return ''
 
 
+def recall(file, good):
+    """Lo que se guardó en un archivo de ajustes, revisado por [good]. Si se echó a perder (se fue la luz a media escritura, falló la
+    tarjeta) se usa su copia. Nunca truena: con ajustes dañados la Belabox también tiene que abrir."""
+    for path in (file, file + '.bak'):
+        try:
+            with open(path, encoding='utf-8') as f:
+                found = good(json.load(f))
+            if found is None:
+                raise ValueError('incompleto')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
+            log('No se pudo leer %s: %s' % (os.path.basename(path), type(e).__name__), 'Un archivo de ajustes estaba dañado')
+            with contextlib.suppress(OSError):
+                os.replace(path, path + '.malo')      # no se tira: a lo mejor se puede rescatar a mano
+            continue
+        if path != file:
+            log('Se usó la copia de %s' % os.path.basename(file), 'Se recuperaron tus ajustes de su copia')
+        if not (os.path.exists(file) and os.path.exists(file + '.bak')):
+            with contextlib.suppress(OSError):
+                store(file, found, sure=True)         # que siempre haya dos
+        return found
+    return None
+
+
+def store(file, data, sure=False, **how):
+    """Guarda los ajustes y su copia, cada uno completo o como estaba. [sure]: espera a que de verdad queden en la tarjeta."""
+    for path in (file, file + '.bak'):
+        temp = path + '.tmp'
+        try:
+            with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, **how)
+                if sure:
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.replace(temp, path)
+        except OSError:
+            if path == file:
+                raise
+
+
 class Diary:
     """Lo último que pasó en la Box, aunque ningún teléfono estuviera viendo y aunque se haya reiniciado.
     Es lo que se comparte cuando algo falla: sin nombres de teléfonos, direcciones ni llaves."""
@@ -387,11 +428,13 @@ class Book:
     """Teléfonos vinculados, cada uno con su clave."""
     def __init__(self, folder):
         self.file = os.path.join(folder, 'telefonos.json')
-        try:
-            with open(self.file, encoding='utf-8') as f:
-                self.phones = json.load(f)
-        except FileNotFoundError:
-            self.phones = {}
+        self.phones = recall(self.file, self.good) or {}
+
+    @staticmethod
+    def good(saved):
+        """Los que se entienden. Un renglón dañado no se lleva a los demás."""
+        phones = {id: {**p, 'nombre': str(p.get('nombre') or 'Teléfono')} for id, p in saved.items() if isinstance(p, dict) and isinstance(p.get('clave'), str) and p['clave']}
+        return phones if phones or not saved else None
 
     def key(self, id):
         return self.phones.get(id, {}).get('clave')
@@ -408,12 +451,7 @@ class Book:
             self.save()
 
     def save(self):
-        temp = self.file + '.tmp'
-        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
-            json.dump(self.phones, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp, self.file)
+        store(self.file, self.phones, sure=True, indent=2)
 
 
 # ---------- Conexión de control ----------
@@ -6975,24 +7013,39 @@ class Video:
     """El proceso de video visto desde el programa principal, y lo que decidiste desde el teléfono sobre tus cámaras."""
     def __init__(self, folder):
         self.file = os.path.join(folder, 'camaras.json')
-        try:
-            with open(self.file, encoding='utf-8') as f:
-                self.saved = json.load(f)
-        except (OSError, ValueError):
-            self.saved = {}
-        if not re.fullmatch('[a-z2-9]{5}', str(self.saved.get('token'))):
-            # Sin este principio en la llave no entra nadie: así otro equipo de tu WiFi no puede meterse a tu directo.
+        # Sin este principio en la llave no entra nadie: así otro equipo de tu WiFi no puede meterse a tu directo.
+        self.saved = recall(self.file, self.good)
+        if not self.saved:
             self.saved = {'token': ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(5)), 'lista': {}}
-            self.save()
+            self.keep()
         self.state, self.input, self.boot = None, None, this_boot()
         self.broken, self.told, self.heard = False, lambda: None, lambda text: None
         self.stale = False
 
+    @staticmethod
+    def good(saved):
+        """Lo que se entiende de lo guardado. Sin la llave no sirve nada; lo demás que venga raro se quita y vuelve a como sale de fábrica."""
+        if not isinstance(saved, dict) or not re.fullmatch('[a-z2-9]{5}', str(saved.get('token'))):
+            return None
+        cards = saved.get('lista')
+        out = {**saved, 'lista': {k: {**c, 'n': str(c.get('n') or 'Cámara'), 'on': c.get('on') is not False, 'b': c['b'] if type(c.get('b')) is int else 0}
+                                  for k, c in (cards.items() if isinstance(cards, dict) else ()) if isinstance(c, dict) and isinstance(c.get('t'), str)}}
+        kinds = {'aire': str, 'voz': str, 'ajuste': int, 'ajusteCable': int, 'recuadro': dict, 'labios': dict}
+        for name, kind in kinds.items():
+            if out.get(name) is not None and (not isinstance(out[name], kind) or isinstance(out[name], bool)):
+                del out[name]
+        if 'labios' in out:
+            out['labios'] = {k: v for k, v in (out['labios'] or {}).items() if type(v) is int}
+        for name in ('ajuste', 'ajusteCable', 'recuadro'):
+            if name in out and out[name] is None:
+                del out[name]
+        if 'recuadro' in out:
+            k = out['recuadro'].get('k')
+            out['recuadro'] = {**Inset.check(out['recuadro']), **({'k': k if isinstance(k, str) else None} if 'k' in out['recuadro'] else {})}
+        return out
+
     def save(self):
-        temp = self.file + '.tmp'
-        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
-            json.dump(self.saved, f, ensure_ascii=False)
-        os.replace(temp, self.file)
+        store(self.file, self.saved)
 
     def keep(self):
         """Guarda, y si no se puede (memoria llena o dañada) sigue con lo que ya sabe: un ajuste sin guardar no vale un corte."""
