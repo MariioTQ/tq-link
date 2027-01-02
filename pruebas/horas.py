@@ -22,13 +22,17 @@ CASES = (('una cámara', [A], False, False), ('dos cámaras', [A, B], False, Fal
          ('tres, dos por USB, HDMI, recuadro y receptor', [A, B, DRON, USB, USB2, HDMI], True, True))
 
 
+# Lo que manda cada una de verdad, en Mbps. Por USB una DJI manda unos 40: el registro de Mario del 2 de enero de 2027.
+RATES = {A: 6, B: 6, DRON: 6, USB: 42, USB2: 42, HDMI: 10}
+
+
 class Long:
-    def __init__(self, keys, inset, receiver):
+    def __init__(self, keys, inset, receiver, buffer=500, rates=None):
         self.keys, self.dice = keys, random.Random(7)
-        self.rig = r = Rig(aire=A, tipos={k: KINDS[k] for k in keys}, registrada=True, buferes={k: 500 for k in keys}, autos=[k for k in keys if k in (A, B)],
+        self.rig = r = Rig(aire=A, tipos={k: KINDS[k] for k in keys}, registrada=True, buferes={k: buffer for k in keys}, autos=[k for k in keys if k in (A, B)],
                            iguales=[k for k in keys if k in (USB, USB2, HDMI)], voz='usb' if receiver else None, ajuste=500, recuadro={'on': inset, 'k': B})
         for k in keys:
-            r.cam(k, speed=1 + self.dice.choice((-3e-5, 2e-5, 5e-5)))      # los relojes de verdad nunca van iguales
+            r.cam(k, speed=1 + self.dice.choice((-3e-5, 2e-5, 5e-5)), mbps=(rates or {}).get(k, 0))      # los relojes de verdad nunca van iguales
         if receiver:
             ear = r.s.ear
             ear.found = (1, 0, 'x', 'DJI MIC')

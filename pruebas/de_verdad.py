@@ -2,7 +2,7 @@
 botón, una versión que no abre, regresar, quedarse sin luz a la mitad y quitar. No toca esta computadora: todo pasa en una copia que se borra.
 
     sudo python3 -B pruebas/de_verdad.py                     (Linux con systemd-nspawn y openssl)
-    sudo TQ_ANTES=install.sh python3 -B pruebas/de_verdad.py  también desde una versión que no traía el botón
+    sudo TQ_ANTES=install.sh python3 -B pruebas/de_verdad.py  también desde una que ya se entregó, con botón o sin él
 
 Las versiones de prueba van firmadas con una llave que se inventa aquí mismo, nunca con la buena. No hay cámaras, chip de video ni BELABOX:
 lo que sale de aquí no dice nada de eso."""
@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_actualizar import N, ROOT, sign, tq                      # noqa: E402
 
-OLD = os.environ.get('TQ_ANTES')        # un install.sh de una versión sin botón
+OLD = os.environ.get('TQ_ANTES')        # el install.sh de una versión que ya se entregó
 NOW = tuple(map(int, tq.VERSION.split('.')))
 NEXT = ['%d.%d.%d' % (NOW[0], NOW[1], NOW[2] + n) for n in range(5)]
 
@@ -286,7 +286,29 @@ def older(s):
     s.good('y otra vez a la nueva', code == 0 and s.box.phone()[0]['boton'], out)
 
 
-SCENES = {'botón': button, 'rota': broken, 'luz': dark, **({'antes': older} if OLD else {})}
+def published(s):
+    """La que ya se entregó con botón se actualiza sola a esta, las dos tal cual salen, con la firma buena. Y se puede regresar."""
+    box, good = s.box, s.good
+    code, out = box('sh /root/antes.sh')
+    good('se instala la entregada', code == 0, out)
+    s.pair()
+    before, old = s.token(), box.phone()[0]
+    good('es la %s y trae el botón' % old['version'], old['boton'] and old['version'] != tq.VERSION, old)
+    with open(os.path.join(ROOT, 'install.sh'), 'rb') as f:
+        k = box.publish(1, f.read())
+    m, steps = s.press(tq.VERSION, k)
+    good('el botón la pasa a la %s (%s)' % (tq.VERSION, ', '.join(dict.fromkeys(steps))), (m['version'], m['va']['e'], m['antes']) == (tq.VERSION, 'bien', old['version']), m)
+    good('conserva los ajustes y los teléfonos', s.token() == before)
+    m, _ = s.press(old['version'])
+    good('y regresa con el botón', (m['version'], m['va']['e'], m['boton']) == (old['version'], 'bien', True) and s.token() == before, m)
+
+
+def signed():
+    with open(OLD, 'rb') as f:
+        return b'\n# TQ-FIRMA:' in f.read()
+
+
+SCENES = {'botón': button, 'rota': broken, 'luz': dark, **({'entregada' if signed() else 'antes': published if signed() else older} if OLD else {})}
 
 
 def main(name=None):

@@ -4,15 +4,15 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from horas import HDMI, USB, USB2, Long                            # noqa: E402
+from horas import HDMI, RATES, USB, USB2, Long                            # noqa: E402
 from test_video import A, B, DRON                                  # noqa: E402
 
 ALL = [A, B, DRON, USB, USB2, HDMI]
 
 
 class Everything(unittest.TestCase):
-    def go(self, direct):
-        work = Long(ALL, True, True)
+    def go(self, direct, buffer=500, rates=None):
+        work = Long(ALL, True, True, buffer, rates)
         r, s = work.rig, work.rig.s
         s.inset.virtual = direct
         r.run(20)
@@ -36,7 +36,7 @@ class Everything(unittest.TestCase):
         gone.on = False
         s.leave(gone.link)
         fine('se zafa el cable de la chica', A)
-        r.cam(USB2)
+        r.cam(USB2, mbps=(rates or {}).get(USB2, 0))
         fine('vuelve', A)
         # Se desconecta la que va al aire: entra otra, y al volver regresa.
         s.order({'aire': HDMI})
@@ -47,7 +47,7 @@ class Everything(unittest.TestCase):
         r.run(6)
         self.assertNotIn(s.report()['aire'], (None, HDMI))
         self.assertEqual(r.closed, 0)
-        r.cam(HDMI)
+        r.cam(HDMI, mbps=(rates or {}).get(HDMI, 0))
         fine('vuelve HDMI', HDMI, seconds=12)
         s.order({'tapado': True})
         fine('tapado', HDMI, covered=True, seconds=3)
@@ -71,12 +71,17 @@ class Everything(unittest.TestCase):
         for k in (A, B, DRON):
             r.cam(k)
         fine('vuelve el hotspot', B, seconds=14)
+        self.assertEqual({k: s.cameras[k].breaks for k in (USB, USB2, HDMI)}, {USB: 0, USB2: 1, HDMI: 1}, 'solo las que se desconectaron a propósito')
 
     def test_usual_output(self):
         self.go(None)
 
     def test_direct_output(self):
         self.go('memoria')
+
+    def test_with_what_they_really_send(self):
+        """Cuatro segundos de búfer y los Mbps de verdad: nada se corta solo."""
+        self.go('memoria', 4000, RATES)
 
 
 if __name__ == '__main__':

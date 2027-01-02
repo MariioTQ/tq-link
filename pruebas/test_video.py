@@ -160,11 +160,11 @@ class Rig:
         self.s.order({'token': 'k7m2p', **order})
         self.mixers, self.kind = [], {}    # los mezcladores que se han abierto, y cómo sale el siguiente
 
-    def cam(self, key, audio=True, gop=30, speed=1.0, lag=0, avc=AVC):
+    def cam(self, key, audio=True, gop=30, speed=1.0, lag=0, avc=AVC, mbps=0):
         link = tq.Incoming(self.s)
         link.connection_made(Pipe())
         self.s.publish(link, key)
-        c = self.cams[key] = types.SimpleNamespace(link=link, t0=self.now, n=0, a=0, audio=audio, gop=gop, speed=speed, lag=lag, on=True, held=False, wait=[], id=len(self.cams))
+        c = self.cams[key] = types.SimpleNamespace(link=link, t0=self.now, n=0, a=0, audio=audio, gop=gop, speed=speed, lag=lag, mbps=mbps, on=True, held=False, wait=[], id=len(self.cams))
         self.put(c, 9, 0, avc)
         if audio:
             self.put(c, 8, 0, AAC)
@@ -187,7 +187,7 @@ class Rig:
             t = (self.now - c.t0) * c.speed - c.lag
             while c.n * 100 / 3 <= t:
                 key = c.n % c.gop == 0
-                self.put(c, 9, int(c.n * 100 / 3), (b'\x17' if key else b'\x27') + b'\1\0\0\0' + struct.pack('!IBd', c.n, c.id, self.now) + bytes(9000 if key else 400))
+                self.put(c, 9, int(c.n * 100 / 3), (b'\x17' if key else b'\x27') + b'\1\0\0\0' + struct.pack('!IBd', c.n, c.id, self.now) + bytes((3 if key else 1) * int(c.mbps * 1e6 / 240 / (1 + 2 / c.gop)) if c.mbps else 9000 if key else 400))
                 c.n += 1
             while c.audio and c.a * 64 / 3 <= t:
                 self.put(c, 8, int(c.a * 64 / 3), b'\xaf\x01' + struct.pack('!Id', c.a, self.now))

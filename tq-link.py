@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.15.0'
+VERSION = '1.15.1'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -5513,12 +5513,16 @@ def plugged(root='/sys'):
 
 
 def aboard(root='/sys'):
-    """Lo que da internet o WiFi por USB: {dónde: 'wifi' o 'red'}. Solo se mira: estos equipos no se abren ni se tocan nunca."""
+    """Lo que da internet o WiFi por USB: {dónde: 'wifi' o 'red'}. Solo se mira: estos equipos no se abren ni se tocan nunca.
+    Una DJI que no está en «Webcam» también se anuncia como red, y se quita al elegirlo: esa no le da internet a nadie."""
     out, base = {}, os.path.join(root, 'class/net')
     with contextlib.suppress(OSError):
         for name in os.listdir(base):
             part = os.path.basename(os.path.realpath(os.path.join(base, name, 'device')))      # 5-1.2:1.0
             if re.fullmatch(r'\d+-[\d.]+:\d+\.\d+', part):
+                with contextlib.suppress(OSError), open(os.path.join(root, 'bus/usb/devices', part.partition(':')[0], 'idVendor'), encoding='ascii') as f:
+                    if f.read().strip() == '2ca3':
+                        continue
                 radio = any(os.path.exists(os.path.join(base, name, x)) for x in ('phy80211', 'wireless'))
                 out[part.partition(':')[0]] = 'wifi' if radio else 'red'
     return out
@@ -5936,6 +5940,7 @@ class Cable:
         self.found, self.fault, self.why, self.mute = ('no', None, None), None, None, None
         self.writer, self.state = None, None
         self.equal, self.own, self.goal = True, self.BUFFER, None
+        self.most = Studio.WAIT                                   # lo más que puede esperar: menos si manda más video del que cabe
         self.mate, self.mine, self.theirs = None, collections.deque(maxlen=1200), collections.deque(maxlen=1200)
         self.lags, self.last, self.checked = {}, None, 0.0        # {inalámbrica: cuánto después llega}, y la última medida sin confirmar
         self.tried, self.fails, self.again = None, 0, 0.0         # la que no abrió, cuántas veces seguidas y cuándo se le vuelve a intentar
@@ -5999,6 +6004,7 @@ class Cable:
                 if now - self.checked > 8000:
                     self.checked = now
                     threading.Thread(target=self.measure, args=(list(self.mine), list(self.theirs), mate.key), daemon=True).start()
+        goal = min(goal, self.most)
         if self.goal is None or abs(goal - self.goal) > (self.CLOSE if self.equal and self.mate else 0):
             self.goal = self.studio.waits[self.key] = round(goal)
             self.studio.stretch(c, self.goal + self.studio.lead)
@@ -6045,7 +6051,7 @@ class Cable:
             try:
                 self.found = look().get(self.source, self.found)
                 if self.found != self.tried:
-                    self.tried, self.fails = self.found, 0       # es otra, o la volviste a conectar: sin esperar
+                    self.tried, self.fails, self.most = self.found, 0, Studio.WAIT       # es otra, o la volviste a conectar: sin esperar
                 if self.wanted() and self.found[0] == 'listo':
                     if self.fails < 3 or ms() >= self.again:
                         self.fails += 1                          # listen() lo regresa a cero en cuanto da imagen
@@ -6116,8 +6122,9 @@ class Studio:
     · Cambia de cámara justo en un cuadro completo, así que no se ve ningún brinco.
     · Si la del aire se corta, deja fija su última imagen y, si hay otra, la pone. BELABOX no llega a notarlo.
     · Si después de HOLD segundos no volvió ninguna, suelta la señal para que en OBS entre tu pantalla de espera."""
-    # Dejar espacio para ambos procesos, RTMP y la salida bajo MemoryMax=320M.
-    QUEUE_LIMIT, TOTAL_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 2048
+    # Cuánto video comprimido puede estar en espera: cada inalámbrica, todas ellas juntas, y cada una por cable. Por USB una DJI manda unos
+    # 40 Mbps y va a la par de la inalámbrica: con cinco segundos, lo más que se espera, son 25 MB. Aquí caben hasta 80 Mbps, y dentro de MemoryMax=320M.
+    QUEUE_LIMIT, TOTAL_LIMIT, CABLE_LIMIT, FRAME_LIMIT = 20 << 20, 64 << 20, 48 << 20, 2048
     PORT, HOLD, FREEZE, MUTE, HUSH, BACK, WAIT = 1937, 20000, 1500, 1000, 300, 5000, 5000
     LOOSE = 45     # cuánto puede bailar la voz contra la imagen antes de acomodarla, en ms: menos de eso no se nota en los labios
     DUMB, WAKES = 3000, 2000       # cuánto silencio total se le aguanta a un micrófono si pediste cambiarlo, y cuánto debe sonar para volver
@@ -6291,8 +6298,9 @@ class Studio:
         direct = self.inset.virtual and camera is not self.ear.camera
         if not camera.line and at - now < 1 and not (direct and timed):
             return self.play(camera, kind, at, body, own)
-        if (len(camera.line) >= self.FRAME_LIMIT or camera.queued + len(body) > self.QUEUE_LIMIT
-                or sum(c.queued for c in self.cameras.values()) + len(body) > self.TOTAL_LIMIT):
+        if self.full(camera, len(body)):
+            at -= self.squeeze(camera)
+        if self.full(camera, len(body)):
             log('Búfer lleno: se reconecta solo la entrada afectada')
             if camera.link:
                 link = camera.link
@@ -6302,6 +6310,26 @@ class Studio:
             return
         if camera.enqueue(at, kind, body, own):
             self.alarm(at)
+
+    def full(self, camera, more):
+        """¿Ya no cabe? Lo que esperan las de cable no le quita lugar a las inalámbricas."""
+        if len(camera.line) >= self.FRAME_LIMIT:
+            return True
+        if camera.kind in Cable.NAMES:
+            return camera.queued + more > self.CABLE_LIMIT
+        return camera.queued + more > self.QUEUE_LIMIT or sum(c.queued for c in self.cameras.values() if c.kind not in Cable.NAMES) + more > self.TOTAL_LIMIT
+
+    def squeeze(self, camera):
+        """Una por cable que manda más de lo que cabe: espera menos y se adelanta a la inalámbrica, pero no se corta. Regresa cuánto se adelantó."""
+        cable = next((x for x in self.cables if x.camera is camera), None)
+        if not cable or camera.wait <= self.lead or not camera.line:
+            return 0
+        held = camera.wait - max(camera.line[0][0] - ms(), 0)       # cuánto tiempo de video es lo que ya no cabe
+        before, cable.most = camera.wait, max(0, round(held * .9 - self.lead))
+        cable.goal = self.waits[camera.key] = cable.most
+        self.stretch(camera, cable.most + self.lead)
+        log('%s manda más video del que cabe: espera %.1f s' % (cable.NAMES[cable.source], cable.most / 1000))
+        return before - camera.wait
 
     def play(self, camera, kind, at, body, own=None):
         if kind == 0:   # aquí termina la parte guardada de la conexión anterior

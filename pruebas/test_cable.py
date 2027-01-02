@@ -92,6 +92,10 @@ class Plugs(unittest.TestCase):
                 if part:
                     os.symlink(os.path.join(root, 'bus/usb/devices', part), os.path.join(root, 'class/net', name, 'device'))
             self.assertEqual(tq.aboard(root), {'5-1': 'wifi', '3-1.2': 'red'})
+            usb('2-1', '2ca3', 'OsmoAction4', ('08', '02', '0a'), driver='cdc_ncm')     # una DJI sin «Webcam» se anuncia como red
+            os.makedirs(os.path.join(root, 'class/net/usb1'))
+            os.symlink(os.path.join(root, 'bus/usb/devices/2-1/2-1:1.1'), os.path.join(root, 'class/net/usb1/device'))
+            self.assertEqual(tq.aboard(root), {'5-1': 'wifi', '3-1.2': 'red'})
 
     def test_two_never_get_mixed_up(self):
         r = tq.Reader(None)
@@ -348,6 +352,37 @@ class Pair(unittest.TestCase):
         rig.cam(A), rig.cam(USB)
         rig.run(8)
         self.assertEqual(rig.s.cameras[USB].wait, tq.Studio.WAIT)
+
+    def test_waits_with_what_a_real_camera_sends(self):
+        """Por USB una DJI manda unos 40 Mbps, diez veces más que por WiFi. Yendo a la par de una con cuatro segundos de búfer, no cabía:
+        se cortaba y volvía cada tres segundos."""
+        rig, cable = self.rig(wifi=4000)
+        rig.cam(A, mbps=4.5), rig.cam(USB, mbps=42)
+        rig.run(20)
+        usb = rig.s.cameras[USB]
+        self.assertEqual((usb.breaks, usb.wait), (0, 4500))
+        self.assertGreater(usb.queued, 20 << 20)
+        self.assertEqual(rig.s.cameras[A].breaks, 0)
+
+    def test_two_cables_do_not_push_the_wireless_out(self):
+        rig = Rig(tipos={A: 'dji', USB: 'usb', USB2: 'usb2', HDMI: 'hdmi'}, registrada=True, buferes={A: 5000, USB: 200, USB2: 200, HDMI: 200}, iguales=[USB, USB2, HDMI], aire=A)
+        rig.cam(A, mbps=20), rig.cam(USB, mbps=45), rig.cam(USB2, mbps=45, gop=60), rig.cam(HDMI, mbps=10)
+        rig.run(20)
+        self.assertGreater(sum(c.queued for c in rig.s.cameras.values()), 64 << 20)
+        self.assertEqual({k: (c.breaks, c.wait, bool(c.link)) for k, c in rig.s.cameras.items()}, {k: (0, 5000, True) for k in (A, USB, USB2, HDMI)})
+
+    def test_too_much_video_waits_less_instead_of_cutting(self):
+        rig, cable = self.rig(wifi=4500)
+        rig.cam(A), rig.cam(USB, mbps=150)
+        rig.run(25)
+        usb = rig.s.cameras[USB]
+        self.assertEqual((usb.breaks, rig.s.cameras[A].breaks, cable.condition()), (0, 0, 'va'))
+        self.assertTrue(1500 < usb.wait < 2700, usb.wait)                      # lo que cabe, sin achicarse de más
+        self.assertLessEqual(usb.queued, tq.Studio.CABLE_LIMIT)
+        wait = usb.wait
+        rig.run(20)
+        self.assertEqual((usb.breaks, usb.wait), (0, wait))                    # y ahí se queda: no sube y baja
+        self.assertGreater(usb.fps, 25)
 
     def test_by_hand_and_alone(self):
         rig, cable = self.rig(equal=False)
