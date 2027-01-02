@@ -17,6 +17,8 @@ mainconf=$unit.d/70-tq-virtual.conf
 mixconf=$inset.d/70-tq-virtual.conf
 cable=/etc/systemd/system/tq-cable@.service   # cámaras por USB o HDMI
 plug=/etc/systemd/system/tq-cable.socket
+shop=/etc/systemd/system/tq-actualizar@.service   # actualizar con un botón
+bell=/etc/systemd/system/tq-actualizar.socket
 keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
@@ -53,9 +55,10 @@ if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
   systemctl disable --now tq-cable.socket 2>/dev/null || true
+  systemctl disable --now tq-actualizar.socket 2>/dev/null || true
   retirar_perfil
-  rm -f "$bin" "$unit" "$mdns" "$inset" "$door" "$cable" "$plug"
-  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro /var/cache/tq-cable /run/tq-cable "$saved"
+  rm -f "$bin" "$unit" "$mdns" "$inset" "$door" "$cable" "$plug" "$shop" "$bell"
+  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro /var/cache/tq-cable /run/tq-cable /run/tq-actualizar "$saved"
   systemctl daemon-reload
   echo "TQ Link se quitó."
   exit 0
@@ -101,14 +104,19 @@ cat > "$tmp/cable" <<'FIN_DEL_CABLE'
 @@CABLE@@FIN_DEL_CABLE
 cat > "$tmp/plug" <<'FIN_DEL_ENCHUFE'
 @@ENCHUFE@@FIN_DEL_ENCHUFE
+cat > "$tmp/shop" <<'FIN_DEL_TALLER'
+@@TALLER@@FIN_DEL_TALLER
+cat > "$tmp/bell" <<'FIN_DEL_BOTON'
+@@BOTON@@FIN_DEL_BOTON
 cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
 @@SALIDA@@FIN_DE_LA_SALIDA
 # Un grupo que no existe impediría abrir TQ Link.
 getent group audio > /dev/null || sed -i '/^SupplementaryGroups=audio$/d' "$tmp/unit"
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
-if [ -n "$back" ]; then   # antes de la 1.10.0 no había cámaras por cable
-  rm -f "$tmp/cable" "$tmp/plug"
+if [ -n "$back" ]; then   # antes de la 1.10.0 no había cámaras por cable, y antes de la 1.15.0 no había botón
+  rm -f "$tmp/cable" "$tmp/plug" "$tmp/shop" "$tmp/bell"
   if [ -s "$saved/cable" ] && [ -s "$saved/plug" ]; then cp "$saved/cable" "$saved/plug" "$tmp/"; fi
+  if [ -s "$saved/shop" ] && [ -s "$saved/bell" ]; then cp "$saved/shop" "$saved/bell" "$tmp/"; fi
 fi
 python3 -I -B "$tmp/bin" --version > /dev/null
 
@@ -148,8 +156,9 @@ fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
   mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
-    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" "$saved/cable" "$saved/plug" &&
+    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" "$saved/cable" "$saved/plug" "$saved/shop" "$saved/bell" &&
     { [ ! -f "$cable" ] || [ ! -f "$plug" ] || { cp "$cable" "$saved/cable" && cp "$plug" "$saved/plug"; }; } &&
+    { [ ! -f "$shop" ] || [ ! -f "$bell" ] || { cp "$shop" "$saved/shop" && cp "$bell" "$saved/bell"; }; } &&
     cp "$tmp/old/unit" "$tmp/old/mdns" "$tmp/old/inset" "$tmp/old/door" "$saved/" && cp "$tmp/old/bin" "$saved/bin"
 }
 salida() {
@@ -170,6 +179,12 @@ poner_todo() {
   elif [ -f "$plug" ]; then
     systemctl disable --now tq-cable.socket 2>/dev/null || true
     rm -f "$cable" "$plug"
+  fi
+  if [ -s "$1/bell" ]; then
+    poner 644 "$1/shop" "$shop" && poner 644 "$1/bell" "$bell" || return 1
+  elif [ -f "$bell" ]; then
+    systemctl disable --now tq-actualizar.socket 2>/dev/null || true
+    rm -f "$shop" "$bell"
   fi
   sync 2>/dev/null || true
   systemctl daemon-reload
@@ -194,6 +209,13 @@ poner_todo "$tmp"
 if [ -f "$plug" ]; then
   systemctl enable tq-cable.socket 2>/dev/null || true
   systemctl restart tq-cable.socket || echo "OJO: las cámaras por cable no quedaron disponibles. Las demás funcionan igual."
+fi
+# Lo mismo con el botón: sin él se sigue pudiendo actualizar como siempre.
+if [ -f "$bell" ]; then
+  # Regresar con el botón usa este mismo archivo, sin internet.
+  [ -n "$back" ] || [ ! -f "$0" ] || ! grep -q '^# TQ-FIRMA:' "$0" || { mkdir -p "$saved" && poner 644 "$0" "$saved/instalador"; } 2>/dev/null || echo "OJO: no se pudo guardar este instalador en la Belabox."
+  systemctl enable tq-actualizar.socket 2>/dev/null || true
+  systemctl restart tq-actualizar.socket || echo "OJO: el botón para actualizar no quedó disponible. Lo demás funciona igual."
 fi
 systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
@@ -229,6 +251,7 @@ rescatar() {
   echo "Se vuelve a poner la versión que tenías..."
   poner_todo "$saved" || { echo "No se pudo. Inténtalo con: sudo sh $me regresar"; return 0; }
   [ ! -f "$plug" ] || systemctl restart tq-cable.socket 2>/dev/null || true
+  [ ! -f "$bell" ] || systemctl restart tq-actualizar.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
   systemctl restart tq-recuadro.socket 2>/dev/null || true
   systemctl restart tq-link || true

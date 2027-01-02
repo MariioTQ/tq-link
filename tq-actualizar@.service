@@ -1,0 +1,18 @@
+[Unit]
+Description=TQ Link: actualizar
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+# Solo existe mientras se actualiza: systemd lo abre cuando tocas el botón, y se cierra solo.
+# Instalar pide ser root. Por eso va aparte, solo le contesta a TQ Link y solo corre instaladores firmados (ver official en el programa).
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link actualizar
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Environment=HOME=/tmp GST_REGISTRY=/tmp/piezas PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=400M
+TasksMax=100

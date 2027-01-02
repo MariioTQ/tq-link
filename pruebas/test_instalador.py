@@ -108,6 +108,48 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.sh('quitar')[0], 0)
         self.assertFalse(any(map(os.path.exists, units)))
 
+    def test_the_button_comes_and_goes(self):
+        units = [os.path.join(self.dir, 'etc/systemd/system', x) for x in ('tq-actualizar@.service', 'tq-actualizar.socket')]
+        saved = os.path.join(self.dir, 'usr/local/lib/tq-link')
+        file = os.path.join(self.dir, 'install.sh')
+
+        def real(*args):        # con el archivo guardado, como se instala por SSH
+            env = {**os.environ, 'PATH': os.pathsep.join([os.path.join(self.dir, 'bin'), os.path.dirname(SH), os.environ['PATH']])}
+            r = subprocess.run([SH, file, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(r.returncode, 0, r.stdout.decode('utf-8', 'replace'))
+            return r.stdout.decode('utf-8', 'replace')
+        self.assertEqual(self.sh()[0], 0)               # por la entrada estándar no hay archivo que guardar, y no pasa nada
+        self.assertFalse(os.path.exists(os.path.join(saved, 'instalador')))
+        self.assertNotIn('OJO', real())
+        self.assertEqual(read(saved, 'instalador'), read(file))
+        for f, name in zip(units, ('tq-actualizar@.service', 'tq-actualizar.socket')):
+            self.assertEqual(read(f), read(ROOT, name).replace(b'\r\n', b'\n'))
+        self.assertIn(b'enable tq-actualizar.socket\nrestart tq-actualizar.socket\n', read(self.dir, 'log'))
+        # La que tenías antes no traía el botón: al regresar se quita, y al volver a instalar vuelve.
+        for f in units:
+            os.remove(f)
+        with open(self.files()[0], 'ab') as dest:
+            dest.write(b'# anterior\n')
+        real()
+        self.assertTrue(all(map(os.path.exists, units)))
+        self.assertFalse(os.path.exists(os.path.join(saved, 'bell')))
+        real('regresar')
+        self.assertTrue(read(self.files()[0]).endswith(b'# anterior\n'))
+        self.assertFalse(any(map(os.path.exists, units)))
+        self.assertTrue(read(self.dir, 'log').endswith(b'restart tq-link\nis-active --quiet tq-link\nshow -p MainPID --value tq-link\n'), read(self.dir, 'log')[-200:])
+        self.assertIn(b'disable --now tq-actualizar.socket\n', read(self.dir, 'log'))
+        # Entre dos que sí lo traen, regresar lo conserva.
+        real()
+        with open(self.files()[0], 'ab') as dest:
+            dest.write(b'# otra\n')
+        real()
+        self.assertTrue(os.path.exists(os.path.join(saved, 'bell')))
+        real('regresar')
+        self.assertTrue(read(self.files()[0]).endswith(b'# otra\n'))
+        self.assertTrue(all(map(os.path.exists, units)))
+        real('quitar')
+        self.assertFalse(any(map(os.path.exists, units)) or os.path.exists(saved))
+
     def test_virtual_preflight_and_restore(self):
         main = self.files()[1] + '.d/70-tq-virtual.conf'
         mix = self.files()[3] + '.d/70-tq-virtual.conf'

@@ -560,6 +560,11 @@ class Orders(unittest.TestCase):
             s.fresh()
             self.assertTrue(s.direct(c='lab', b=700)[0])
             self.assertEqual((sent[-1], v.saved['ajuste']), ({'ajuste': 700}, 700))
+            # Por donde de verdad entran las órdenes de Kick Feed, no solo por dentro.
+            door = types.SimpleNamespace(direct=lambda c, d: tq.Server.direct(s, c, d), seen={})
+            self.assertEqual(asyncio.run(tq.Server.order(door, {'c': 'lab', 'i': 'usb', 'b': 710})), (True, 'Listo'))
+            self.assertEqual(v.saved['ajuste'], 710)
+            v.ask(None, {'ajuste': 700})
             s.fresh()
             self.assertEqual((s.stage()['usb']['aj'], s.stage()['usb']['cb']), (700, False))
             v.state['usb']['cable'] = True                                     # solo cámaras por cable: se guarda aparte

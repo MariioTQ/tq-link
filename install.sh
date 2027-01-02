@@ -17,6 +17,8 @@ mainconf=$unit.d/70-tq-virtual.conf
 mixconf=$inset.d/70-tq-virtual.conf
 cable=/etc/systemd/system/tq-cable@.service   # cámaras por USB o HDMI
 plug=/etc/systemd/system/tq-cable.socket
+shop=/etc/systemd/system/tq-actualizar@.service   # actualizar con un botón
+bell=/etc/systemd/system/tq-actualizar.socket
 keeper=/etc/systemd/system/tq-salida.service   # solo con la salida directa
 profiles=/usr/share/belacoder/pipelines/custom
 profile="$profiles/TQ Link directo 1080p30"
@@ -53,9 +55,10 @@ if [ "${1:-}" = quitar ]; then
   systemctl disable --now tq-recuadro.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
   systemctl disable --now tq-cable.socket 2>/dev/null || true
+  systemctl disable --now tq-actualizar.socket 2>/dev/null || true
   retirar_perfil
-  rm -f "$bin" "$unit" "$mdns" "$inset" "$door" "$cable" "$plug"
-  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro /var/cache/tq-cable /run/tq-cable "$saved"
+  rm -f "$bin" "$unit" "$mdns" "$inset" "$door" "$cable" "$plug" "$shop" "$bell"
+  rm -rf /var/lib/private/tq-link /var/lib/tq-link /var/cache/tq-recuadro /run/tq-recuadro /var/cache/tq-cable /run/tq-cable /run/tq-actualizar "$saved"
   systemctl daemon-reload
   echo "TQ Link se quitó."
   exit 0
@@ -110,6 +113,7 @@ import functools
 import hashlib
 import hmac
 import http.client
+import itertools
 import json
 import math
 import mmap
@@ -131,7 +135,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.14.0'
+VERSION = '1.15.0'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -721,6 +725,9 @@ class Phone:
     def answer(self, message, path):
         if self.server.video and isinstance(message.get('camaras'), dict):
             self.controls = True
+            if isinstance(message['camaras'].get('renovar'), dict):
+                self.server.update.ask(message['camaras']['renovar'])
+                return self.server.update.look()
             return self.server.video.ask(self.id, message['camaras'])
         r = message.get('response') or {}
         op = self.asked.pop(r.get('id'), None)
@@ -754,6 +761,7 @@ class Server:
         self.diary = None     # lo que ha pasado (ver Diary)
         self.upload = None    # hora de lectura y lista de (tipo, Mbps) mientras transmites
         self.video = None     # el proceso que recibe las cámaras (ver Video)
+        self.update = Update(self.tell_cameras)   # actualizar con un botón
         self.odd = None
         self.until = float('inf') if window < 0 else time.monotonic() + window
         self.name = socket.gethostname()[:30]
@@ -767,7 +775,7 @@ class Server:
         base = {'redes': []} if self.cameras is None and extra else self.cameras
         if base is None or extra is None:
             return None
-        info = {**base, **extra, 'version': VERSION}
+        info = {**base, **extra, 'version': VERSION, **self.update.about()}
         upload = self.upload     # Kick Feed puede tardar al publicar si se cae internet
         if upload and time.monotonic() - upload[0] < 8 and upload[1]:
             info['subida'] = upload[1]
@@ -898,7 +906,9 @@ class Server:
             self.until = now + PAIRING if on else now
             log('Kick Feed %s los teléfonos nuevos' % ('deja entrar a' if on else 'ya no deja entrar a'))
             return True, 'Abre TQ Link en el teléfono y toca Buscar mi BELABOX' if on else 'Ya no entran teléfonos nuevos'
-        if c in ('aire', 'pip', 'voz', 'tapa', 'aj', 'cab'):
+        if c == 'act':
+            return self.update.ask(d)
+        if c in ('aire', 'pip', 'voz', 'tapa', 'aj', 'cab', 'lab'):
             return self.direct(c, d)
         id = next((x for x in self.seen if tag(x) == d.get('p')), None)
         if not id:
@@ -1080,6 +1090,7 @@ class Server:
                 self.seen[id]['info'] = phone.info
         for path in self.paths.values():
             path.measure()
+        self.update.look()
         for id in [k for k, t in self.gone.items() if now - t > GRACE]:
             del self.gone[id]
             self.unplug(id)
@@ -1119,7 +1130,7 @@ class Server:
         return {'version': VERSION, 'auto': self.auto(), 'telefonos': phones, 'viendo': self.watched(),
                 'vincular': round(min(86400, max(0, self.until - now))), 'video': self.incoming(),
                 'pid': os.getpid(), 'entradaVideo': Studio.PORT if self.video and self.video.state else None,
-                'transmitiendo': any(p.dest() for p in self.paths.values()), 'escena': self.told()}
+                'transmitiendo': any(p.dest() for p in self.paths.values()), 'escena': self.told(), **self.update.about()}
 
     def carried(self):
         """Lo que se manda a los teléfonos por cada dirección de la Box: {dirección: bytes por segundo}."""
@@ -7652,7 +7663,7 @@ def post(url, message, auth=None, timeout=5):
 def summary(report, nets=(), live=False):
     """Lo mismo que el reporte, con nombres cortos: es lo que sale a internet."""
     video = report.get('video')
-    return {'v': report['version'], 'ct': 2, 'x': report.get('escena'), 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
+    return {'v': report['version'], 'ct': 2, **({'up': report['renueva']} if 'renueva' in report else {}), 'x': report.get('escena'), 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
             'vi': {'k': video['kbps'], 'h': video['alto'], 'f': video['fps']} if video else None, 'p': [
         {'i': t.get('id'), 'off': t.get('apagado', False), 'cams': t.get('camaras'), 'n': t['nombre'], 'on': t['conectado'], 'sc': t.get('soloCamaras', False), 'g': t.get('hotspot', False), 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
          'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
@@ -7701,7 +7712,7 @@ class KickFeed:
             if not self.load() or now < self.wait:
                 return
             x = message.get('x') or {}
-            shape = [message['live'], message.get('vin', 0) > 0, message.get('oy')] + [x.get(k) for k in ('sal', 'a', 'e', 'vz', 'tapa')] + [
+            shape = [message['live'], message.get('vin', 0) > 0, message.get('oy'), ((message.get('up') or {}).get('va') or {}).get('e')] + [x.get(k) for k in ('sal', 'a', 'e', 'vz', 'tapa')] + [
                 (c['i'], c['on'], c['v']) for c in x.get('c', ())] + [(r['n'], r['u']) for r in message['r']] + [
                 (p['n'], p['on'], p['s'], p.get('off'), [(c['i'], c['on'], c['s']) for c in p.get('cams') or []]) for p in message['p']]
             if not self.hurry and now - self.last < min(2 if watched else 1800, 3 if shape != self.shape else self.pace(message)):
@@ -7962,6 +7973,225 @@ async def tell(server, feed):
             log('Kick Feed: %s' % type(e).__name__)
             feed.fail(time.monotonic())
         await asyncio.sleep(1)
+
+
+# ---------- Actualizar con un botón ----------
+
+OFFICIAL = 'https://raw.githubusercontent.com/MariioTQ/tq-link/%s/install.sh'
+# La mitad pública de la llave con la que se firma cada versión. Con esta solo se comprueba; para firmar hace falta la otra, que no está aquí.
+SIGNER = int('CF1D7B58331425277E712659019ED5B16121295D00FBEF300126BD1FC7CD0F260B8A10EB9222BB839AA75AAF8FD2F3E538E0FE22F16FF7444F7A83AFC7635F95'
+             '40C2E1B1AD1E07C4ED113C4B6DDCFC866D17E9C9BE6647594FA2D2F0018A22F06115F8A70FA84AEDF654D3C724A827EA55D3DA10840E7B502DEC00DF084F1B87'
+             '1A5F09F5EAFD19D32AEE33281DF80B8041A675797E12934087E1E4F98390D88A975B916E7A43F09FB2929B473F8F3517A37F7640767039690B8B79F789918921'
+             'D95C20232AC331EC612C530524F6EB3CE0F4FEEC04D38DAFE4E31FEAC8D7C31AC315D3078104BCAE8C468E6D0414513A6C123C145242B16AF52D980C8EA1B4E7', 16)
+LIVE = 'Estás transmitiendo. Detén el directo en BELABOX y vuelve a intentarlo'
+
+
+def official(script):
+    """Qué versión trae un instalador, solo si lo firmó quien hace TQ Link y llegó completo. Si no, ValueError."""
+    body, mark, seal = script.rpartition(b'\n# TQ-FIRMA:')
+    body += b'\n'
+    want = b'\x00\x01' + b'\xff' * 202 + b'\x00' + bytes.fromhex('3031300d060960864801650304020105000420') + \
+        hashlib.sha256(b'tq-link install.sh\n' + body).digest()
+    found = re.search(rb"(?m)^VERSION = '(\d{1,3}\.\d{1,3}\.\d{1,3})'$", body)
+    if not mark or not found or pow(int.from_bytes(base64.b64decode(seal.strip(), validate=True), 'big'), 65537, SIGNER) != int.from_bytes(want, 'big'):
+        raise ValueError('sin firma')
+    return found[1].decode()
+
+
+def numbers(version):
+    return tuple(map(int, version.split('.')))
+
+
+def fetch(url, step, most=4 << 20, tries=3, rest=2):
+    """Baja un archivo completo o falla. Si por un internet no se puede, prueba por los demás."""
+    for left in reversed(range(tries)):
+        try:
+            with opener.open(urllib.request.Request(url, headers={'User-Agent': 'tq-link/' + VERSION}), timeout=10) as r:
+                size, got = int(r.headers.get('Content-Length') or 0), bytearray()
+                while len(got) < most:
+                    part = r.read(16384)
+                    if not part:
+                        break
+                    got += part
+                    if size:
+                        step(min(99, len(got) * 100 // size))
+                if got and len(got) >= size:
+                    return bytes(got)
+                raise OSError('incompleto')
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 404 or not left:
+                raise
+        except (OSError, http.client.HTTPException) as e:
+            if not left:
+                raise OSError(str(e))
+            exits.next()
+        time.sleep(rest)
+
+
+class Update:
+    """Poner otra versión sin SSH. Aquí se baja y se revisa. Ponerla pide ser root: eso lo hace un proceso aparte (ver renew), que sigue
+    aunque TQ Link se reinicie a la mitad. Nunca se dice que quedó hasta que el instalador vio abrir la nueva."""
+    DOOR, NEWS, SAVED = '/run/tq-actualizar/entrada', '/run/tq-actualizar/estado.json', '/usr/local/lib/tq-link'
+    LONG = 240      # segundos: si en tanto no terminó, ya no va a terminar
+
+    def __init__(self, told=lambda: None, fetch=fetch, live=lambda: running('belacoder')):
+        self.told, self.fetch, self.live = told, fetch, live
+        self.mine, self.last, self.lock = None, self.news(), threading.Lock()
+
+    def previous(self):
+        """A cuál se puede regresar: la que el instalador dejó guardada."""
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(self.SAVED, 'bin'), encoding='utf-8') as f:
+            for text in itertools.islice(f, 200):
+                found = re.fullmatch(r"VERSION = '([\d.]{5,11})'\n", text)
+                if found:
+                    return found[1] if found[1] != VERSION else None
+        return None
+
+    def news(self):
+        """Cómo va lo último que se pidió, o cómo quedó: e (baja, pone, bien, mal), v versión, r si es regresar, p de 0 a 100, t qué pasó."""
+        now, last, mine = time.monotonic(), None, getattr(self, 'mine', None)
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError), open(self.NEWS, encoding='utf-8') as f:
+            x = json.load(f)
+            if x['e'] in ('pone', 'bien', 'mal') and now >= x['at']:
+                last = {'e': x['e'], 'v': str(x['v']), 'r': x['r'] is True, 'p': 100, 't': line(x['t'], 200), 'at': x['at']}
+                if x['e'] == 'pone' and now - x['at'] > self.LONG:
+                    last.update(e='mal', t='La instalación no terminó. Reinicia la Belabox y revisa qué versión quedó')
+        newest = mine if mine and not (last and last['at'] > mine['at']) else last
+        return newest and {**{k: newest[k] for k in ('e', 'v', 'r', 'p', 't')}, 'h': int(now - newest['at'])}
+
+    def about(self):
+        """Lo que se le cuenta a la app y a Kick Feed. Vacío si esta Box no tiene el botón."""
+        if not os.path.exists(self.DOOR):
+            return {}
+        return {'renueva': {k: v for k, v in {'antes': self.previous(), 'va': self.news()}.items() if v}}
+
+    def set(self, e, v, r=False, p=0, t=''):
+        self.mine = {'e': e, 'v': v, 'r': r, 'p': p, 't': t, 'at': time.monotonic()}
+
+    def look(self):
+        """Cada segundo: si cambió algo, se cuenta luego luego."""
+        now, last = self.news(), self.last
+        pick = lambda x: x and [x[k] for k in ('e', 'v', 'p', 't')]
+        if pick(now) != pick(last):
+            self.last = now
+            if now and now['e'] in ('bien', 'mal') and last and last['e'] in ('baja', 'pone'):
+                log('%s a la %s: %s' % ('Regresar' if now['r'] else 'Actualizar', now['v'], 'quedó' if now['e'] == 'bien' else now['t']))
+            self.told()
+
+    def ask(self, d):
+        """{v: cuál, k: en qué commit está} la pone. {v: cuál, r: true} regresa a la guardada. (bien, qué decir)"""
+        v, k, back = str(d.get('v')), str(d.get('k')), d.get('r') is True
+        with self.lock:
+            now = self.news()
+            if now and now['e'] in ('baja', 'pone'):
+                return True, 'Tu BELABOX ya se está actualizando'
+            wrong = ('Esta BELABOX todavía no tiene el botón para actualizarse' if not os.path.exists(self.DOOR) else
+                     'No entendí qué versión poner' if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){2}', v) or not back and not re.fullmatch('[0-9a-f]{40}', k) else
+                     'Tu BELABOX ya tiene la %s' % v if v == VERSION else
+                     'Tu BELABOX ya no tiene guardada la %s' % v if back and v != self.previous() else
+                     'Tu BELABOX ya tiene una versión más nueva' if not back and numbers(v) < numbers(VERSION) else
+                     LIVE if self.live() else None)
+            if wrong:
+                self.set('mal', line(v, 11), back, t=wrong)
+                return False, wrong
+            self.set('baja', v, back)
+        log('%s la %s' % ('Regresando a' if back else 'Bajando', v))
+        threading.Thread(target=self.run, args=(v, None if back else k), daemon=True).start()
+        return True, 'Regresando a la %s' % v if back else 'Bajando la %s' % v
+
+    def run(self, v, k):
+        back, wrong, script = k is None, None, b''
+        try:
+            if k:
+                script = self.fetch(OFFICIAL % k, lambda p: self.set('baja', v, p=p))
+                if official(script) != v:
+                    raise ValueError('otra versión')
+            wrong = LIVE if self.live() else self.give({'v': v, 'r': back}, script)
+        except urllib.error.HTTPError as e:
+            wrong = 'La página de donde se baja contestó con un error (%d). Inténtalo más tarde' % e.code
+        except ValueError:
+            wrong = 'Lo que se bajó no es un instalador original de TQ Link, o llegó dañado. No se cambió nada'
+        except ConnectionError:
+            wrong = 'El botón para actualizar no contestó. Reinicia la Belabox y vuelve a intentarlo'
+        except OSError:
+            wrong = 'No se pudo bajar. Revisa que tu Belabox tenga internet y vuelve a intentarlo'
+        except Exception as e:
+            wrong = 'Algo falló antes de empezar (%s). No se cambió nada' % type(e).__name__
+        if wrong:
+            self.set('mal', v, back, t=wrong)
+
+    def give(self, head, script):
+        """Se lo entrega al que puede ponerlo. Regresa por qué no quiso, o nada si ya empezó: desde ahí él cuenta cómo va."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            try:
+                s.connect(self.DOOR)
+                s.sendall(json.dumps(head).encode() + b'\n' + script)
+                s.shutdown(socket.SHUT_WR)
+                return json.loads(s.makefile('rb').readline(4096))['t']
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise ConnectionError(str(e))
+
+
+def renew(folder=os.path.dirname(Update.DOOR), saved=Update.SAVED, shell='/bin/sh'):
+    """El que sí es root. Solo lo abre systemd cuando TQ Link lo pide, corre el mismo instalador que usarías tú y se cierra.
+    No confía en quien le habla: vuelve a revisar la firma de lo que va a correr."""
+    sock = socket.socket(fileno=os.dup(0))
+    sock.settimeout(20)
+    who = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    allowed = {0}
+    with contextlib.suppress(OSError):
+        allowed.add(os.stat('/run/tq-link').st_uid)
+    if who not in allowed:
+        return 'No es TQ Link'
+
+    def tell(text):
+        with contextlib.suppress(OSError):
+            sock.sendall(json.dumps({'t': text}).encode() + b'\n')
+        sock.close()
+        return 1 if text else 0
+
+    def news(e, text=''):
+        with open(temp, 'w', encoding='utf-8') as f:
+            json.dump({'e': e, 'v': v, 'r': back, 't': text, 'at': time.monotonic()}, f, ensure_ascii=False)
+        os.chmod(temp, 0o644)
+        os.replace(temp, os.path.join(folder, 'estado.json'))
+    path, temp = os.path.join(folder, 'install.sh'), os.path.join(folder, 'estado.tmp')
+    try:
+        with sock.makefile('rb') as f:
+            head, script = json.loads(f.readline(1024)), f.read(4 << 20)
+        v, back = str(head['v']), head['r'] is True
+        if back:
+            with open(os.path.join(saved, 'instalador'), 'rb') as f:
+                script = f.read()
+        inside = official(script)
+        if not back and inside != v:
+            raise ValueError('otra versión')
+    except FileNotFoundError:
+        return tell('La Belabox no guardó el instalador. Regresa con la forma manual')
+    except (OSError, ValueError, KeyError, TypeError):
+        return tell('El instalador no es original de TQ Link, o llegó dañado. No se cambió nada')
+    try:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
+            f.write(script)
+        news('pone')
+    except OSError as e:
+        return tell('La Belabox no pudo preparar la instalación (%s). Reiníciala y vuelve a intentarlo' % type(e).__name__)
+    tell('')
+    try:
+        r = subprocess.run([shell, path] + (['regresar'] if back else []), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        said = [x.strip() for x in r.stdout.decode('utf-8', 'replace').splitlines() if x.strip()]
+        print('\n'.join(said), flush=True)
+        # El instalador explica al final por qué no se pudo y qué versión quedó. Si se pudo, solo importan sus advertencias.
+        if r.returncode:
+            news('mal', said[-1] if said else 'El instalador se cerró sin decir por qué')
+        else:
+            news('bien', ' '.join(x for x in said if x.startswith('OJO')))
+        return r.returncode
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
 
 
 # ---------- Prueba en la placa ----------
@@ -8307,7 +8537,7 @@ async def main(a):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='TQ Link para BELABOX')
-    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual', 'oido', 'cable'],
+    p.add_argument('orden', nargs='?', choices=['kickfeed', 'medir', 'chip', 'video', 'recuadro', 'salida', 'perfil', 'limpiar-virtual', 'oido', 'cable', 'actualizar'],
                    help='kickfeed <token>: ver tus redes en Kick Feed; kickfeed quitar: dejar de mandarlos; medir: probar el recuadro sin transmitir; '
                         'chip: achicar con el chip; chip no: dejar de hacerlo; las demás opciones son de uso interno')
     p.add_argument('token', nargs='?')
@@ -8324,6 +8554,8 @@ if __name__ == '__main__':
         sys.exit(keeper())
     if args.orden == 'cable':
         sys.exit(reader())
+    if args.orden == 'actualizar':
+        sys.exit(renew())
     if args.orden == 'oido':
         try:
             sys.exit(hearing(args.token or ''))
@@ -8503,6 +8735,43 @@ TriggerLimitIntervalSec=0
 [Install]
 WantedBy=sockets.target
 FIN_DEL_ENCHUFE
+cat > "$tmp/shop" <<'FIN_DEL_TALLER'
+[Unit]
+Description=TQ Link: actualizar
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+# Solo existe mientras se actualiza: systemd lo abre cuando tocas el botón, y se cierra solo.
+# Instalar pide ser root. Por eso va aparte, solo le contesta a TQ Link y solo corre instaladores firmados (ver official en el programa).
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/tq-link actualizar
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Environment=HOME=/tmp GST_REGISTRY=/tmp/piezas PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=400M
+TasksMax=100
+FIN_DEL_TALLER
+cat > "$tmp/bell" <<'FIN_DEL_BOTON'
+[Unit]
+Description=TQ Link: entrada para actualizar con un botón
+
+[Socket]
+ListenStream=/run/tq-actualizar/entrada
+# Uno a la vez. Va con Accept para que siga abierto aunque la instalación cambie esta misma entrada.
+Accept=yes
+MaxConnections=1
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
+FIN_DEL_BOTON
 cat > "$tmp/keeper" <<'FIN_DE_LA_SALIDA'
 [Unit]
 Description=TQ Link: salida directa
@@ -8544,9 +8813,10 @@ FIN_DE_LA_SALIDA
 # Un grupo que no existe impediría abrir TQ Link.
 getent group audio > /dev/null || sed -i '/^SupplementaryGroups=audio$/d' "$tmp/unit"
 [ -z "$back" ] || cp "$saved/bin" "$saved/unit" "$saved/mdns" "$saved/inset" "$saved/door" "$tmp/"
-if [ -n "$back" ]; then   # antes de la 1.10.0 no había cámaras por cable
-  rm -f "$tmp/cable" "$tmp/plug"
+if [ -n "$back" ]; then   # antes de la 1.10.0 no había cámaras por cable, y antes de la 1.15.0 no había botón
+  rm -f "$tmp/cable" "$tmp/plug" "$tmp/shop" "$tmp/bell"
   if [ -s "$saved/cable" ] && [ -s "$saved/plug" ]; then cp "$saved/cable" "$saved/plug" "$tmp/"; fi
+  if [ -s "$saved/shop" ] && [ -s "$saved/bell" ]; then cp "$saved/shop" "$saved/bell" "$tmp/"; fi
 fi
 python3 -I -B "$tmp/bin" --version > /dev/null
 
@@ -8586,8 +8856,9 @@ fi
 # Se guarda la que está puesta. Si se vuelve a instalar la misma, la guardada no se toca.
 guardar() {
   mkdir -p "$tmp/old" && cp "$bin" "$tmp/old/bin" && cp "$unit" "$tmp/old/unit" && cp "$mdns" "$tmp/old/mdns" &&
-    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" "$saved/cable" "$saved/plug" &&
+    cp "$inset" "$tmp/old/inset" && cp "$door" "$tmp/old/door" && mkdir -p "$saved" && rm -f "$saved/bin" "$saved/cable" "$saved/plug" "$saved/shop" "$saved/bell" &&
     { [ ! -f "$cable" ] || [ ! -f "$plug" ] || { cp "$cable" "$saved/cable" && cp "$plug" "$saved/plug"; }; } &&
+    { [ ! -f "$shop" ] || [ ! -f "$bell" ] || { cp "$shop" "$saved/shop" && cp "$bell" "$saved/bell"; }; } &&
     cp "$tmp/old/unit" "$tmp/old/mdns" "$tmp/old/inset" "$tmp/old/door" "$saved/" && cp "$tmp/old/bin" "$saved/bin"
 }
 salida() {
@@ -8608,6 +8879,12 @@ poner_todo() {
   elif [ -f "$plug" ]; then
     systemctl disable --now tq-cable.socket 2>/dev/null || true
     rm -f "$cable" "$plug"
+  fi
+  if [ -s "$1/bell" ]; then
+    poner 644 "$1/shop" "$shop" && poner 644 "$1/bell" "$bell" || return 1
+  elif [ -f "$bell" ]; then
+    systemctl disable --now tq-actualizar.socket 2>/dev/null || true
+    rm -f "$shop" "$bell"
   fi
   sync 2>/dev/null || true
   systemctl daemon-reload
@@ -8632,6 +8909,13 @@ poner_todo "$tmp"
 if [ -f "$plug" ]; then
   systemctl enable tq-cable.socket 2>/dev/null || true
   systemctl restart tq-cable.socket || echo "OJO: las cámaras por cable no quedaron disponibles. Las demás funcionan igual."
+fi
+# Lo mismo con el botón: sin él se sigue pudiendo actualizar como siempre.
+if [ -f "$bell" ]; then
+  # Regresar con el botón usa este mismo archivo, sin internet.
+  [ -n "$back" ] || [ ! -f "$0" ] || ! grep -q '^# TQ-FIRMA:' "$0" || { mkdir -p "$saved" && poner 644 "$0" "$saved/instalador"; } 2>/dev/null || echo "OJO: no se pudo guardar este instalador en la Belabox."
+  systemctl enable tq-actualizar.socket 2>/dev/null || true
+  systemctl restart tq-actualizar.socket || echo "OJO: el botón para actualizar no quedó disponible. Lo demás funciona igual."
 fi
 systemctl enable tq-link 2>/dev/null
 # El recuadro va aparte: si no se puede, lo demás funciona igual.
@@ -8667,6 +8951,7 @@ rescatar() {
   echo "Se vuelve a poner la versión que tenías..."
   poner_todo "$saved" || { echo "No se pudo. Inténtalo con: sudo sh $me regresar"; return 0; }
   [ ! -f "$plug" ] || systemctl restart tq-cable.socket 2>/dev/null || true
+  [ ! -f "$bell" ] || systemctl restart tq-actualizar.socket 2>/dev/null || true
   systemctl stop tq-recuadro.service 2>/dev/null || true
   systemctl restart tq-recuadro.socket 2>/dev/null || true
   systemctl restart tq-link || true
@@ -8725,3 +9010,4 @@ else
   rescatar
   exit 1
 fi
+# TQ-FIRMA: uHiDOEIQUt4CA5yIv80pWu9ZKyWhEMNv8QpyyIZE3FGgKr+Sju7AmGuyzuEsLe8N7k6BYmxFt46HYcIrEiy4U6cUvZow2rMTk+v5mfVhXtyAtDArgnGrXwhyzY+k4vncVU8+6FsCT5f2kEsZLCDBnQi/7SYLfSxD5bKynNsH2f3W+5OlKvLHC/df2aMLVhcekOmhJnkBNsaV2wqIdCiVg7ycXM99fN03PTkOYkjsKOzOy7COetCPR0+Rq84nmWMN11JQvyP1fnO4ICTbH2UwSCnL6BpYbhMj4muBkPz45muKJuSuDs3z1+xtRGGmuSXDT8Qe9yj5Uu+c79GO/RQmuA==
