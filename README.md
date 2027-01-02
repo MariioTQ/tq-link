@@ -4,16 +4,16 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-Esta es **TQ Link 1.15.1**. Desde la 1.15.0 se actualiza **con un botón**, sin SSH: en la app, Ajustes → **Actualizar Belabox**, o en la pestaña TQ Link de Kick Feed. La Belabox baja la versión nueva de este proyecto, revisa que sea original, la pone, y si no abre vuelve sola a la que tenías, con tus mismos ajustes. Necesita internet y estar **fuera del directo**: si estás transmitiendo, se niega.
+Esta es **TQ Link 1.15.2**. Desde la 1.15.0 se actualiza **con un botón**, sin SSH: en la app, Ajustes → **Actualizar Belabox**, o en la pestaña TQ Link de Kick Feed. La Belabox baja la versión nueva de este proyecto, revisa que sea original, la pone, y si no abre vuelve sola a la que tenías, con tus mismos ajustes. Necesita internet y estar **fuera del directo**: si estás transmitiendo, se niega.
 
 La primera vez, y para llegar desde una anterior a la 1.15.0, se instala por SSH. La app de Android (prueba 0.6.182 y posteriores) ya trae este instalador y los pasos.
 
-También puedes copiar `install.sh` de esta versión por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.15.1.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta los siguientes comandos.
+También puedes copiar `install.sh` de esta versión por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.15.2.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta los siguientes comandos.
 
-    sudo sh tq-link-1.15.1.sh
+    sudo sh tq-link-1.15.2.sh
     tq-link --version
 
-Comprueba que diga `1.15.1`. Las apps desde la 0.6.167 son compatibles. El botón **Actualizar Belabox** de cada app ofrece la versión que salió con ella. Usa el archivo de esta versión tanto para instalar como para regresar. Las versiones 0.6.176 y 0.6.177 de Android incluyen el instalador anterior, 1.8.14.
+Comprueba que diga `1.15.2`. Las apps desde la 0.6.167 son compatibles. El botón **Actualizar Belabox** de cada app ofrece la versión que salió con ella. Usa el archivo de esta versión tanto para instalar como para regresar. Las versiones 0.6.176 y 0.6.177 de Android incluyen el instalador anterior, 1.8.14.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
@@ -65,6 +65,7 @@ Hasta dos cámaras por USB (desde la 1.11.0) y otra por HDMI, junto con las inal
 
 - **USB:** conecta la cámara con un cable de datos y elige **Webcam** en su pantalla. Tiene que mandar H.264 por USB, como las DJI. Con dos, conéctalas directo a la Box, en puertos separados y sin hub. Cada una se reconoce por su puerto y su número de serie: si cambias una por otra, la nueva sale aparte y apagada. Si dos se identifican igual (sin número de serie, o con el mismo), solo las distingue el puerto y lo avisa: no las cambies de lugar.
 - **Por USB llega mucho más video** (desde la 1.15.1). Una DJI manda unos 40 Mbps por cable, casi diez veces lo que manda por WiFi. Para ir a la par de la inalámbrica, TQ Link guarda esos segundos en memoria: caben los 5 segundos del búfer más largo hasta con 80 Mbps. Si una manda todavía más, espera menos y se adelanta a la inalámbrica, pero no se corta.
+- **Si dice «No manda imagen»** (más claro desde la 1.15.2), la cámara se ve y se abre, pero no entrega ni un cuadro. Apaga la cámara con su botón, préndela, conéctala y elige Webcam antes de prenderla en TQ Link. Si sigue igual, prueba otro cable de datos y otro puerto. El registro dice qué midió la Belabox: si le pidió el video y no llegó, si llegó algo que no se entiende, o si la Belabox no se lo pudo pedir. Una DJI puede servir un día y otro no: por ahora la conexión inalámbrica es la más probada.
 - **Avisos de la 1.14.0.** Solo dice lo que la Box midió: el puerto se quedó sin corriente, la cámara entró a la velocidad más baja de USB, no anuncia video H.264, se desconectó tres veces o más en 5 minutos, o dos cámaras van por la misma entrada y no alcanza. Si no sabe la causa, dice que no contesta.
 - **Lo demás que va por USB** (adaptador WiFi, módems, receptor de micrófono) no se toca: solo se abren los equipos que se identifican como cámara de video. Kick Feed avisa si una cámara comparte entrada con tu WiFi, o si el WiFi se desconecta mientras usas una por USB (suele ser falta de corriente).
 - **HDMI:** por la entrada HDMI de la placa. La comprime el chip, a 1080p30.
@@ -140,10 +141,10 @@ Pruébala fuera de un directo y conserva el instalador. La primera vez que arran
 
 Con el PiP habitual, la Box comprime la mezcla en H.264, la envía al puerto local 1935 y vuelve a abrirla para codificar el directo. En la prueba, el mezclador entrega la imagen ya preparada y el sonido por memoria compartida. BELABOX hace la compresión final. Las entradas de las cámaras siguen en 1937 y se manejan con los mismos controles de Android.
 
-1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.15.1.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
+1. Detén la transmisión de BELABOX y anota tu perfil actual. Ejecuta `sudo sh tq-link-1.15.2.sh virtual`. Si falta alguna pieza, el instalador se detiene antes de cambiar la configuración. Guarda el mensaje.
 2. Enciende las cámaras con TQ Link y espera a que llegue su video. Actualiza el panel de BELABOX y elige **TQ Link directo 1080p30** en los perfiles personalizados. Haz una transmisión de prueba a tu monitor. Si el perfil no aparece, vuelve al modo normal.
 3. Con las dos a 1080p, 6 Mbps y el mismo búfer, graba una palmada, mueve las manos en ambas tomas y cambia de cámara diez veces. Prueba apagar y prender el recuadro. Desconecta y reconecta solo la pequeña, después prueba el dron en grande. Revisa la grabación y el Registro del PiP. Compara con RTMP a los mismos ajustes, en especial las imágenes nuevas, las pausas y la sincronía de la voz.
-4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.15.1.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
+4. Para volver, detén la prueba, selecciona `h265_rtmp_localhost_publish_live_30fps` y ejecuta `sudo sh tq-link-1.15.2.sh normal`. La opción `regresar` también quita el perfil de prueba al restaurar la versión guardada.
 
 **Límites.** La imagen se mantiene en 1920 × 1080 a 30 fps incluso con una sola cámara o una entrada de 720p. Se procesa audio AAC-LC mono o estéreo y se entrega sonido estéreo de 48 kHz. Si falta audio válido, se genera silencio. Las conexiones locales bajo `/run/tq-programa` son privadas para root y requieren que el codificador las pueda leer. Una confirmación significa que se entregó el cuadro a la salida local. La vista de OBS permite verificar que el codificador lo está leyendo.
 
@@ -151,7 +152,7 @@ En la bitácora busca «Lectores locales». Es normal que diga «sin lector» an
 
 El mezclador sigue activo al apagar el recuadro. Si pierde la pequeña intenta recuperarla sola. Desde la 1.7.1, BELABOX no lee del mezclador sino de un programa chico aparte, `tq-salida`. Si el mezclador truena o se reinicia TQ Link, ese programa sigue mandando la última imagen y silencio hasta 20 segundos, y el codificador no se entera. Mientras no haya imagen se reintenta cada 2 segundos como máximo. Si apagas todas las cámaras o se agota la espera, se cierra la conexión de memoria para que entre tu pantalla de espera. Puede ser necesario iniciar otra vez la transmisión de prueba tras recuperar el video. Cambiar el perfil en BELABOX requiere detener la transmisión. Mantén el modo habitual para directos importantes hasta validar todo esto en tu Orange Pi.
 
-**Opción avanzada.** `sudo sh tq-link-1.15.1.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
+**Opción avanzada.** `sudo sh tq-link-1.15.2.sh v4l2` usa una cámara virtual existente en `/dev/video42`, con etiqueta `TQ Link`, que debe aceptar NV12 a 1080p30. El sonido sigue por memoria. Requiere que el equipo ya tenga configurado el dispositivo virtual al arrancar. El instalador no carga módulos del núcleo ni modifica otras cámaras virtuales.
 
 ### Si vuelve a fallar
 
@@ -209,7 +210,7 @@ Si un teléfono de Moblink está en el mismo WiFi que usa la Box para salir a in
 
 Al actualizar se guarda el programa anterior. Si la nueva versión te falla y el instalador confirmó que guardó la anterior, puedes regresar sin internet y conservar tus ajustes: en la app, Ajustes → **Volver a la versión anterior**. Si regresas a una anterior a la 1.15.0 se va también el botón, y para volver a la nueva hará falta SSH. **Regresar quita el perfil de salida directa.** Si lo usas, primero detén la transmisión y selecciona `h265_rtmp_localhost_publish_live_30fps` en BELABOX.
 
-    sudo sh tq-link-1.15.1.sh regresar
+    sudo sh tq-link-1.15.2.sh regresar
 
 Hazlo fuera del directo: reinicia TQ Link unos segundos. Para volver a la nueva, ejecuta el archivo sin `regresar`.
 
@@ -223,7 +224,7 @@ Después de cambiar algo: `python3 armar.py` y volver a firmar. Sin firma se pue
 
 Con el instalador de esta versión en la Box, ejecuta:
 
-    sudo sh tq-link-1.15.1.sh quitar
+    sudo sh tq-link-1.15.2.sh quitar
 
 ## Ver qué hace
 

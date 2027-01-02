@@ -112,6 +112,224 @@ class Plugs(unittest.TestCase):
             pass
 
 
+def wired(*faces):
+    """Los descriptores de una cámara con esas partes: (número, clase, para qué, [(salida, cómo manda)…])."""
+    out = bytes([18, 1]) + bytes(16) + bytes([9, 2]) + bytes(7)
+    for n, kind, sub, ways in faces:
+        out += bytes([9, 4, n, 0, len(ways), kind, sub, 0, 0]) + b''.join(bytes([7, 5, x, how, 0, 2, 0]) for x, how in ways)
+    return out
+
+
+class LetGo(unittest.TestCase):
+    """Una cámara que se abre y no manda nada, como la de Mario: hay que soltarla bien y decir la verdad."""
+    BULK = wired((0, 14, 1, [(0x83, 3)]), (1, 14, 2, [(0x81, 2)]), (2, 1, 2, [(0x82, 1)]))
+
+    def test_its_parts(self):
+        self.assertEqual(tq.faces(self.BULK), {0: None, 1: [(0x81, True)]})                       # el sonido no se toca
+        several = wired((0, 14, 1, []), (1, 14, 2, []), (1, 14, 2, [(0x81, 5)]), (1, 14, 2, [(0x81, 5)]), (3, 8, 6, [(0x84, 2)]))
+        self.assertEqual(tq.faces(several), {0: None, 1: [(0x81, False), (0x81, False)]})
+        for bad in (b'', b'\0' * 40, self.BULK[:30], os.urandom(400)):
+            self.assertIsInstance(tq.faces(bad), dict)
+
+    def test_only_what_this_opened(self):
+        with tempfile.TemporaryDirectory() as root:
+            put, usb = board(root)
+            usb('1-4', '2ca3', 'OsmoAction4', ('0e', '0e', '01'))
+            usb('5-1', '0e8d', 'Wireless_Device', ('ff',))
+            with open(os.path.join(root, 'bus/usb/devices/1-4/descriptors'), 'wb') as f:
+                f.write(self.BULK)
+            mine, asked = os.path.join(root, 'fd'), []
+            os.makedirs(mine)
+            for n, where in ((3, 'socket:[1]'), (7, '/dev/bus/usb/005/001'), (9, '/dev/bus/usb/001/004')):
+                os.symlink(where, os.path.join(mine, str(n)))
+            tq.let_go('1-4', root, mine, lambda *a: asked.append(a))
+            self.assertEqual({x[0] for x in asked}, {9})                         # ni el adaptador WiFi ni nada más
+            self.assertEqual([x[1] & 0xffff for x in asked], [0x5515, 0x5504, 0x5510, 0x5510, 0x5512, 0x5512])
+            self.assertEqual([x[2][:4] for x in asked], [bytes([x, 0, 0, 0]) for x in (0x81, 1, 0, 1, 0, 1)])
+            self.assertEqual(asked[1][2], bytes([1, 0, 0, 0, 0, 0, 0, 0]))
+            self.assertEqual(asked[4][2], bytes([0, 0, 0, 0, 0x17, 0x55]) + bytes(10))
+
+            def gone(*_):
+                raise OSError(19, 'ya no está')
+            tq.let_go('1-4', root, mine, gone)
+            asked.clear()
+            os.remove(os.path.join(mine, '9'))
+            tq.let_go('1-4', root, mine, lambda *a: asked.append(a))             # no la abrió este proceso
+            tq.let_go('9-9', root, mine, lambda *a: asked.append(a))
+            self.assertEqual(asked, [])
+
+    def test_where_the_failure_is(self):
+        r, count = tq.Reader(None), [500]
+        r.device, got = '1-4', [False]
+        r.line = types.SimpleNamespace(passed=lambda name: got[0])
+        with unittest.mock.patch.object(tq, 'urbs', lambda device: count[0]):
+            self.assertEqual(r.silence(100, {'mb': 480}), 'senal:callada se le pidió el video y no llegó imagen; USB a 480, 400 pedidos')
+            self.assertTrue(r.silence(480, {'mb': 480}).startswith('senal:rechazo la Box no le pudo pedir el video; USB a 480, 20 pedidos'))
+            self.assertEqual(r.silence(None, {}), 'senal:callada se le pidió el video y no llegó imagen')        # lo que no se pudo medir no se inventa
+            got[0] = True
+            self.assertTrue(r.silence(480, {}).startswith('senal:ilegible llega video'))
+        with tempfile.TemporaryDirectory() as root:
+            put, _ = board(root)
+            put('bus/usb/devices/1-4/urbnum', '321')
+            self.assertEqual([tq.urbs('1-4', root), tq.urbs('9-9', root)], [321, None])
+
+    def test_hears_what_goes_through(self):
+        """Con GStreamer de verdad: distingue entre que no llegue nada y que llegue algo que no se entiende."""
+        try:
+            g = tq.Gst()
+        except (OSError, AttributeError) as e:
+            self.skipTest(str(e))
+        end = ' ! identity name=llega silent=false ! queue ! appsink name=sale sync=false'
+        quiet, busy = tq.Line(g, 'appsrc name=entra' + end), tq.Line(g, 'videotestsrc is-live=true' + end)
+        try:
+            self.assertTrue(busy.pull(5))
+            self.assertEqual([busy.passed('llega'), quiet.passed('llega'), quiet.passed('otra')], [True, False, False])
+        finally:
+            quiet._stop(), busy._stop()
+
+    STUCK = """
+import sys, time, types, socket
+sys.path.insert(0, %r)
+from test_video import tq
+how, order = sys.argv[1], []
+a, b = socket.socketpair()
+class Stuck:
+    def __init__(self, *x): pass
+    def passed(self, name): return False
+    def trouble(self): return None
+    def pull(self, s): time.sleep(.05)
+    def _stop(self): order.append('pide') or time.sleep(0 if how == 'suelta' else 60)
+tq.Line, tq.Gst = Stuck, lambda: types.SimpleNamespace(has=lambda x: True)
+tq.Reader.FIRST = .4
+tq.plugged = lambda: {'usb': [('listo', 'OsmoAction4', '1-4', 'a4', {'mb': 480, 'h264': True, 'n': '4'})], 'hdmi': ('no', None, None)}
+taken = time.monotonic() + (1 if how == 'tarda' else 99 if how == 'otro' else 0)
+tq.held = lambda device: time.monotonic() < taken and how in ('tarda', 'otro')
+if how == 'otro':
+    real = time.monotonic
+    tq.time = types.SimpleNamespace(monotonic=lambda: real() * 10, sleep=lambda s: time.sleep(s / 10))
+counts = iter((100, 500))
+tq.urbs = lambda device: next(counts)
+tq.let_go = lambda device: order.append('suelta ' + device)
+def bye(code):
+    b.close(); print('|'.join(order), flush=True); real_exit(code)
+real_exit, tq.os._exit = tq.os._exit, bye
+def say(kind, at=0, body=b''): order.append('avisa ' + body.decode())
+r = tq.Reader(b); r.say = say
+a.sendall(b'usb 1-4' + bytes([10]))
+if how == 'cuelga':
+    tq.threading.Timer(.2, a.close).start()
+r.run()
+"""
+
+    def stuck(self, how):
+        began = time.monotonic()
+        p = subprocess.run([sys.executable, '-B', '-c', self.STUCK % os.path.dirname(os.path.abspath(__file__)), how], capture_output=True, text=True, timeout=40,
+                           env={**os.environ, 'HOME': self.home.name, 'TQ_PC': ''})
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        return p.stdout.strip().split('|'), time.monotonic() - began
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+
+    def test_lets_go_before_it_says_so(self):
+        quiet = 'avisa senal:callada se le pidió el video y no llegó imagen; USB a 480, 400 pedidos'
+        got, took = self.stuck('atorada')                                        # su controlador nunca regresa
+        self.assertEqual(got, ['pide', 'suelta 1-4', quiet])
+        self.assertLess(took, 6)
+        self.assertEqual(self.stuck('suelta')[0], ['pide', quiet])               # cerró bien: no hace falta más
+        self.assertEqual(self.stuck('cuelga')[0], ['pide', 'suelta 1-4'])        # la apagaste mientras abría
+
+    def test_waits_for_its_own_last_try(self):
+        got, took = self.stuck('tarda')                                          # todavía la tenía el intento de antes
+        self.assertIn('senal:callada', got[-1])
+        self.assertGreater(took, 1)
+        self.assertEqual(self.stuck('otro')[0], ['avisa ocupado'])               # de verdad es otro programa
+
+
+class Answers(unittest.TestCase):
+    """Lo que TQ Link entiende de lo que le contesta el proceso de la cámara."""
+    def setUp(self):
+        self.said = []
+        self.addCleanup(lambda: setattr(tq, 'log', REAL[1]))
+        tq.log = lambda *a: self.said.append(a[0])
+
+    def go(self, serve, during=None):
+        async def run(path):
+            s = tq.Studio()
+            s.order({'token': 'k7m2p', 'tipos': {USB: 'usb'}, 'apagadas': [], 'puestos': {}})
+            cable = s.cables[0]
+            cable.found = 'listo', 'OsmoAction4', '1-4', 'a4', {'n': '4'}
+            server = await asyncio.start_unix_server(serve, path)
+            try:
+                await asyncio.gather(asyncio.wait_for(cable.listen(), 10), *([during(s, cable)] if during else []))
+            finally:
+                server.close()
+            return s, cable
+        with tempfile.TemporaryDirectory() as home:
+            path = os.path.join(home, 'x')
+            with unittest.mock.patch.dict(os.environ, {'TQ_CABLE': path}):
+                return asyncio.run(run(path))
+
+    @staticmethod
+    async def answer(reader, writer, text=''):
+        await reader.readline()
+        writer.write(tq.FEED.pack(b'E', 0, len(text.encode())) + text.encode())
+        await writer.drain()
+        writer.close()
+
+    def test_tells_why_apart(self):
+        for text, want in (('senal:rechazo la Box no le pudo pedir el video', ('senal', 'rechazo', 'la Box no le pudo pedir el video')),
+                           ('senal:callada x; USB a 480', ('senal', 'callada', 'x; USB a 480')), ('ocupado', ('ocupado', '', '')),
+                           ('falla Internal: data stream error', ('falla', '', 'Internal: data stream error')), ('fuera', (None, '', ''))):
+            _, cable = self.go(lambda r, w: self.answer(r, w, text))
+            self.assertEqual((cable.fault, cable.clue, cable.why), want)
+        _, cable = self.go(lambda r, w: self.answer(r, w, 'senal:callada no llegó imagen'))
+        cable.tick(0)
+        self.assertEqual(self.said[-1], 'Cámara USB: no manda imagen (no llegó imagen)')
+
+    def test_turning_it_off_while_it_opens(self):
+        """Antes ese intento seguía por su lado y el siguiente la encontraba ocupada."""
+        left = []
+
+        async def waits(reader, writer):
+            await reader.readline()
+            left.append(await reader.read(10))
+            writer.close()
+
+        async def off(s, cable):
+            while not cable.writer:
+                await asyncio.sleep(.01)
+            await asyncio.sleep(.1)
+            s.order({'apagadas': [USB]})
+            self.assertEqual(cable.condition(), 'listo')
+            s.order({'apagadas': []})                                            # y la prendes enseguida
+        began = time.monotonic()
+        _, cable = self.go(waits, off)
+        self.assertLess(time.monotonic() - began, 3)                             # colgó al momento, no a los 15 segundos
+        self.assertEqual((cable.fault, cable.condition(), cable.fails), (None, 'abre', 0))
+
+    def test_forgets_the_last_failure_when_you_plug_it_again(self):
+        s, seen, n = tq.Studio(), [], [0]
+        s.order({'token': 'k7m2p', 'tipos': {USB: 'usb'}, 'apagadas': [], 'puestos': {}})
+        cable = s.cables[0]
+        rows = [('listo', 'OsmoAction4', '1-4', 'a4', {'n': '4'})] * 2 + [('no', None, None, None)] + [('modo', 'OsmoAction4', '1-4', 'a4', {'n': '5'})] \
+            + [('listo', 'OsmoAction4', '1-4', 'a4', {'n': '6'})]
+
+        async def listen():
+            seen.append(cable.condition())
+            cable.fault, cable.clue = 'senal', 'callada'
+
+        async def rest(_):
+            n[0] += 1
+            if n[0] == len(rows):
+                raise KeyboardInterrupt
+        cable.listen = listen
+        with unittest.mock.patch.object(tq.asyncio, 'sleep', rest), self.assertRaises(KeyboardInterrupt):
+            asyncio.run(cable.run(lambda: {'usb': rows[n[0]]}))
+        self.assertEqual(seen, ['abre', 'senal', 'abre'])                        # la nueva empieza limpia
+
+
 class Places(unittest.TestCase):
     """Dos cámaras USB: cada una se queda en su lugar."""
     P3, A5 = ('listo', 'OsmoPocket3', '1-4', 'p3'), ('listo', 'Action 5', '1-2', 'a5')
@@ -237,6 +455,7 @@ class Advice(unittest.TestCase):
 
     def test_loose_cable(self):
         s = self.studio()
+        s.cables[0].shown = 'p3', self.now + 1e9                                 # está dando imagen
         for n in range(3):
             self.assertIsNone(self.see(s, self.one(n=str(n)))[0])
             self.see(s)
@@ -247,6 +466,30 @@ class Advice(unittest.TestCase):
         for n in range(4):
             got = self.see(s, self.one(n='2%d' % n))[0]                          # tan rápido que nunca se vio faltar
         self.assertEqual(got, 'floja')
+
+    def test_does_not_blame_the_cable(self):
+        """Le pasó a Mario: la cámara no mandaba imagen, la desconectó cuatro veces para probar y salió «Cable flojo»."""
+        s = self.studio()
+        cable = s.cables[0]
+        for n in range(6):
+            cable.fault = 'senal'
+            self.assertIsNone(self.see(s, self.one(n=str(n)))[0])
+            self.see(s)
+        cable.shown = 'otra', self.now                                           # la que daba imagen era otra
+        self.see(s, self.one(n='8'))
+        self.assertIsNone(self.see(s)[0])
+        cable.shown = 'p3', self.now - tq.Seats.RECENT - 5000                    # hace mucho que no daba
+        self.see(s, self.one(n='9'))
+        self.assertIsNone(self.see(s)[0])
+
+    def test_when_the_box_could_not_ask(self):
+        s = self.studio()
+        cable = s.cables[0]
+        cable.fault, cable.clue = 'senal', 'rechazo'
+        self.assertEqual(self.see(s, self.one())[0], 'rechazo')
+        cable.clue = 'callada'
+        self.assertIsNone(self.see(s, self.one())[0])
+        self.assertEqual(self.see(s, self.one(mb=12))[0], 'lenta')               # lo que ya se sabía se sigue diciendo
 
     def test_power(self):
         s = self.studio()

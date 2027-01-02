@@ -135,7 +135,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
-VERSION = '1.15.1'
+VERSION = '1.15.2'
 PORT = 7778
 NET, TABLE, LIMIT = '10.203.78.', 7790, 8
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 1, 0x1000
@@ -3260,6 +3260,16 @@ class Line:
         m = self.gst.g.gst_bus_timed_pop_filtered(self.bus, 0, 2)
         return self.gst.failure(m) or 'error' if m else None
 
+    def passed(self, name):
+        """¿Ya pasó algún cuadro por esa pieza (un «identity»)?"""
+        g, text = self.gst, self.gst.c.c_char_p()
+        e = g.g.gst_bin_get_by_name(self.line, name.encode())
+        if not e:
+            return False
+        g.o.g_object_get(g.c.c_void_p(e), b'last-message', g.c.byref(text), None)
+        g.g.gst_object_unref(e)
+        return (text.value or b'').startswith(b'chain')          # también anota los avisos, que no son video
+
     def rendered(self):
         """Solo para las salidas directas. Contar lo aceptado por el destino, no lo enviado a appsrc."""
         g = self.gst
@@ -5642,6 +5652,56 @@ def spot(device, root='/sys'):
     return '/dev/bus/usb/%03d/%03d' % tuple(at)
 
 
+def urbs(device, root='/sys'):
+    """Cuántas veces le ha pedido algo la Box a ese equipo, según Linux. Sirve para saber si de verdad se le pidió el video."""
+    try:
+        with open(os.path.join(root, 'bus/usb/devices', device, 'urbnum'), encoding='ascii') as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def faces(data):
+    """Las partes de video de una cámara: {número: por dónde manda la imagen}. [data] son sus descriptores, tal como los guarda Linux.
+    La que solo recibe órdenes trae None; la que manda la imagen, sus salidas: [(cuál, si va en bloques)…]."""
+    at, out, face = 0, {}, None
+    while at + 2 <= len(data) and data[at] >= 2:
+        row = data[at:at + data[at]]
+        if row[1] == 4 and len(row) >= 9:
+            face = row[2] if row[5] == 0x0e else None
+            if face is not None and not out.get(face):
+                out[face] = [] if row[6] == 2 else None
+        elif row[1] == 5 and len(row) >= 7 and face is not None and out[face] is not None:
+            out[face].append((row[2], row[3] & 3 == 2))
+        at += data[at]
+    return out
+
+
+def let_go(device, root='/sys', mine='/proc/self/fd', ask=None):
+    """Suelta una cámara USB cuando su controlador se quedó esperando: que deje de mandar, que quede libre y que Linux la vuelva a reconocer.
+    Es lo mismo que él hace al cerrar bien. Solo toca lo que abrió ESTE proceso y solo sus partes de video: ni otro equipo, ni el puerto."""
+    if ask is None:
+        from fcntl import ioctl as ask
+    path = spot(device, root)
+    try:
+        with open(os.path.join(root, 'bus/usb/devices', device, 'descriptors'), 'rb') as f:
+            parts = faces(f.read(65536))
+        doors = [int(x) for x in os.listdir(mine) if os.path.islink(os.path.join(mine, x)) and os.readlink(os.path.join(mine, x)) == path]
+    except OSError:
+        return                                                    # ya la desconectaron
+    orders = []
+    for n, ways in parts.items():
+        if ways is not None:
+            orders += [(0x80045515, struct.pack('I', x)) for x, block in ways if block]      # USBDEVFS_CLEAR_HALT: así se le avisa a las que mandan en bloques
+            orders.append((0x80085504, struct.pack('II', n, 0)))                             # USBDEVFS_SETINTERFACE: y así a las demás
+    orders += [(0x80045510, struct.pack('I', n)) for n in parts]                             # USBDEVFS_RELEASEINTERFACE
+    orders += [(0xc0105512, struct.pack('iiP', n, 0x5517, 0)) for n in sorted(parts)]        # USBDEVFS_CONNECT: que la tome otra vez el sistema
+    for door in doors:
+        for what, data in orders:
+            with contextlib.suppress(OSError):
+                ask(door, what, data)
+
+
 def listed():
     """Lo conectado por USB, en el orden en que lo cuenta libusb. El controlador de la cámara solo la acepta por su número en esa fila."""
     import ctypes as c
@@ -5688,27 +5748,35 @@ class Reader:
     """`tq-link cable`: abre UNA cámara por cable y le pasa a TQ Link su video y su voz. Va en su propio proceso, que systemd abre cuando
     TQ Link lo pide (tq-cable.socket): si la cámara o su controlador truenan, el directo no se entera.
     Las DJI ya mandan H.264 por USB y así se queda. Lo del HDMI llega sin comprimir y lo comprime el chip."""
-    FIRST, QUIET = 8, 4                  # segundos que se le esperan al primer cuadro, y a los demás
+    FIRST, QUIET = 15, 4                 # segundos que se le esperan al primer cuadro, y a los demás
+    ASKS = 60                            # su controlador pide el video 100 veces de entrada. Con menos que esto, la Box no lo dejó pedir
 
     def __init__(self, sock):
         self.sock, self.lock, self.line, self.child = sock, threading.Lock(), None, None
+        self.device, self.fed, self.going = None, False, threading.Lock()        # cuál abrió, si ya dio imagen, y que solo uno la cierre
 
     def say(self, kind, at=0, body=b''):
         with self.lock:
             self.sock.sendall(FEED.pack(kind, at, len(body)) + body)
 
     def leave(self, why=None):
-        """Suelta la cámara y se va. Si no se deja soltar, se va igual."""
-        if why:
-            with contextlib.suppress(OSError):
-                self.say(b'E', 0, why.encode()[:300])
+        """Suelta la cámara y se va. Avisa hasta que ya la soltó: si no, el siguiente intento la encontraba ocupada por este mismo."""
+        if not self.going.acquire(blocking=False):
+            threading.Event().wait()     # ya se está yendo por otro lado
         if self.child:
             with contextlib.suppress(OSError):
                 self.child.kill()
         if self.line:
             t = threading.Thread(target=self.line._stop, daemon=True)
             t.start()
-            t.join(2)
+            t.join(2 if self.fed else .3)
+            if t.is_alive() and self.device:       # su controlador espera el siguiente cuadro para cerrar, y si no llega nunca cierra
+                t = threading.Thread(target=let_go, args=(self.device,), daemon=True)
+                t.start()
+                t.join(3)
+        if why:
+            with contextlib.suppress(OSError):
+                self.say(b'E', 0, why.encode()[:300])
         os._exit(0)
 
     def watch(self):
@@ -5727,7 +5795,7 @@ class Reader:
                     + g.knobs('mpph264enc', zero_copy_pkt=0, qp_max=40, gop=30, bps=10000000, width=1920, height=1080) + end]
         name = next((x for x in ('libuvch264src', 'libuvch26xsrc') if g.has(x)), None)
         size = 'video/x-h264,width=%d,height=%d'
-        return [name + ' index=%d ! ' % index + caps + ' ! queue' + end for caps in (
+        return [name + ' index=%d ! ' % index + caps + ' ! identity name=llega silent=false ! queue' + end for caps in (
             size % (1920, 1080) + ',framerate=[1/1,30/1]', size % (1920, 1080), size % (1280, 720) + ',framerate=[1/1,30/1]', 'video/x-h264')] if name else []
 
     def sound(self, source, device):
@@ -5800,8 +5868,12 @@ class Reader:
         if state != 'listo':
             return self.leave('fuera' if state == 'no' else state)
         if wired and not pc:
+            until = time.monotonic() + 5
+            while held(device) and time.monotonic() < until:
+                time.sleep(.2)           # la vez anterior todavía la está soltando
             if held(device):
                 return self.leave('ocupado')
+            self.device = device
             # Su controlador guarda en HOME cómo viene el video y lo separa por número, no por cámara: así no se cruzan.
             home = os.path.join(os.environ.get('HOME', '/tmp'), who)
             with contextlib.suppress(OSError):
@@ -5817,7 +5889,7 @@ class Reader:
             return self.leave('piezas %s' % e)
         if not ways:
             return self.leave('piezas %s' % ', '.join(lost or ['libuvch264src']))
-        why, shot = '', None
+        why, shot, asked = '', None, urbs(device) if self.device else None
         for text in ways:
             try:
                 self.line = Line(g, text)
@@ -5831,9 +5903,12 @@ class Reader:
             self.line = None
         if not shot:
             busy = 'busy' in why.lower()
+            if self.device and not why:
+                return self.leave(self.silence(asked, next((x[4] for x in found['usb'] if x[2] == device and len(x) > 4), {})))
             return self.leave(('ocupado ' if busy else 'senal ' if source == 'hdmi' or not why else 'falla ') + why)
         if self.astray(spots):
             return self.leave('falla se abrió otra cámara')
+        self.fed = True
         threading.Thread(target=self.sound, args=(source, device), daemon=True).start()
         # La hora de cada cuadro es la de cuando se grabó, en el mismo reloj que la voz: van juntas sin adivinar.
         start, told = g.g.gst_element_get_base_time(self.line.line) / 1e6, None
@@ -5849,6 +5924,22 @@ class Reader:
                 self.say(b'K' if key else b'V', start + shot.at, data)
             shot, why = self.wait(self.QUIET)
         self.leave(('falla ' if why and wired else 'senal ') + why)
+
+    def silence(self, before, more):
+        """Abrió bien y no llegó imagen: de qué lado está la falla, medido. Su controlador no lo dice, ni cuando la Box no lo dejó pedir."""
+        now, got = urbs(self.device), self.line.passed('llega')
+        asked = now - before if None not in (now, before) else None
+        facts = ['USB a %s' % more['mb']] if more.get('mb') else []
+        if asked is not None:
+            facts.append('%d pedidos' % asked)
+        kind, text = 'callada', 'se le pidió el video y no llegó imagen'
+        if got:
+            kind, text = 'ilegible', 'llega video, pero no se entiende'
+        elif asked is not None and asked < self.ASKS:
+            kind, text = 'rechazo', 'la Box no le pudo pedir el video'
+            with contextlib.suppress(OSError), open('/sys/module/usbcore/parameters/usbfs_memory_mb', encoding='ascii') as f:
+                facts.append('límite de %s MB' % f.read().strip())
+        return 'senal:%s %s' % (kind, '; '.join([text] + [', '.join(facts)] * bool(facts)))
 
     def wait(self, seconds):
         until = time.monotonic() + seconds
@@ -5893,7 +5984,7 @@ class Cord:
 class Seats:
     """Cuál cámara USB va en cuál lugar. La que está prendida es dueña del suyo aunque se desconecte o cambie de puerto:
     si conectas otra, sale aparte y apagada. Nunca se prende una que no pediste."""
-    SHAKY, WHILE = 3, 300000                  # tantas desconexiones en tanto rato ya no son casualidad
+    SHAKY, WHILE, RECENT = 3, 300000, 60000   # tantas desconexiones en tanto rato ya no son casualidad, si daba imagen hace poco
 
     def __init__(self, studio):
         self.studio, self.at = studio, {}
@@ -5938,8 +6029,10 @@ class Seats:
     def trace(self, usb, power, at):
         """Lo que solo se nota con el tiempo: desconexiones seguidas y entradas que cortan la corriente."""
         here = {(x[3], x[2]): x[4].get('n') for x in usb if len(x) > 4}
+        # Solo si estaba dando imagen: si no daba y la desconectas tú para probar, el cable no tiene la culpa.
+        giving = {c.shown[0] for c in self.studio.cables if at - c.shown[1] < self.RECENT}
         for spot, n in self.here.items():
-            if here.get(spot) != n:              # ya no está, o se volvió a conectar entre una mirada y otra
+            if here.get(spot) != n and spot[0] in giving:        # ya no está, o se volvió a conectar entre una mirada y otra
                 self.drops.setdefault(spot[0], collections.deque(maxlen=20)).append(at)
         self.here = here
         for who in list(self.drops):
@@ -5958,7 +6051,7 @@ class Seats:
         buses = collections.Counter(x[2].partition('-')[0] for x in usb if x[0] == 'listo')
         self.shared = {bus for bus, n in buses.items() if n > 1}
 
-    def advice(self, found, fault=None):
+    def advice(self, found, fault=None, clue=None):
         """Lo que conviene decir de esa cámara, solo si se midió. Lo más grave primero."""
         if len(found) < 4 or not found[3]:
             return None
@@ -5970,6 +6063,8 @@ class Seats:
             return 'lenta'
         if state == 'listo' and more.get('h264') is False:
             return 'formato'
+        if fault == 'senal' and clue == 'rechazo':
+            return 'rechazo'                     # no es la cámara: la Box no le pudo pedir el video
         if len(self.drops.get(who, ())) >= self.SHAKY:
             return 'floja'
         if fault in ('senal', 'falla') and port.partition('-')[0] in self.shared:
@@ -6031,6 +6126,7 @@ class Cable:
     def __init__(self, studio, source):
         self.studio, self.source = studio, source
         self.found, self.fault, self.why, self.mute = ('no', None, None), None, None, None
+        self.clue, self.shown, self.let = None, (None, float('-inf')), False     # por qué no da imagen, quién la dio y cuándo, y si la apagaste tú
         self.writer, self.state = None, None
         self.equal, self.own, self.goal = True, self.BUFFER, None
         self.most = Studio.WAIT                                   # lo más que puede esperar: menos si manda más video del que cabe
@@ -6052,6 +6148,12 @@ class Cable:
     def abort(self):
         if self.writer:
             self.writer.transport.abort()
+
+    def stop(self):
+        """La apagaste. También si apenas estaba abriendo: si no, ese intento seguía y le estorbaba al siguiente."""
+        self.fault = self.why = self.clue = None
+        self.fails, self.shown, self.let = 0, (None, float('-inf')), bool(self.writer)
+        self.abort()
 
     def condition(self):
         c = self.camera
@@ -6134,7 +6236,7 @@ class Cable:
         if not found[3:] or not found[3]:        # se fue: lo que se sabe de la que estaba aquí
             who, port = self.studio.owners.get(self.key) or (None, None) if self.wanted() else (None, None)
             found = ('no', None, port, who)
-        return self.studio.seats.advice(found, self.fault)
+        return self.studio.seats.advice(found, self.fault, self.clue)
 
     # --- Traerla ---
 
@@ -6145,6 +6247,7 @@ class Cable:
                 self.found = look().get(self.source, self.found)
                 if self.found != self.tried:
                     self.tried, self.fails, self.most = self.found, 0, Studio.WAIT       # es otra, o la volviste a conectar: sin esperar
+                    self.fault = self.why = self.clue = None                             # ni culparla de lo de antes
                 if self.wanted() and self.found[0] == 'listo':
                     if self.fails < 3 or ms() >= self.again:
                         self.fails += 1                          # listen() lo regresa a cero en cuanto da imagen
@@ -6158,6 +6261,7 @@ class Cable:
 
     async def listen(self):
         s, link, config, voiced = self.studio, Cord(self), None, False
+        self.let = False
         try:
             reader, self.writer = await asyncio.open_unix_connection(os.environ.get('TQ_CABLE') or self.PATH)
         except OSError as e:
@@ -6172,7 +6276,8 @@ class Cable:
                     raise ValueError('mandó algo raro')
                 body = await asyncio.wait_for(reader.readexactly(size), self.PATIENCE)
                 if kind == b'E':
-                    self.fault, _, self.why = body.decode('utf-8', 'replace').partition(' ')
+                    fault, _, self.why = body.decode('utf-8', 'replace').partition(' ')
+                    self.fault, _, self.clue = fault.partition(':')
                     if self.fault == 'fuera':
                         self.fault = None
                     return
@@ -6191,8 +6296,9 @@ class Cable:
                         s.waits[self.key] = self.own
                         self.mine.clear()
                         s.publish(link, self.key)
-                        self.fault, self.why, self.fails = None, None, 0
+                        self.fault, self.why, self.clue, self.fails = None, None, None, 0
                         s.take(link.camera, 9, 0, config)
+                    self.shown = self.found[3] if self.found[3:] else None, ms()
                     s.take(link.camera, 9, int(at), (b'\x17' if kind == b'K' else b'\x27') + b'\1\0\0\0' + body)
                 elif kind == b'A' and link.camera:
                     if not voiced:
@@ -6200,10 +6306,10 @@ class Cable:
                         s.take(link.camera, 8, 0, b'\xaf\0' + LISTENS)
                     s.take(link.camera, 8, int(at), b'\xaf\x01' + body)
         except (asyncio.IncompleteReadError, ConnectionError):
-            if self.wanted():
-                self.fault, self.why = 'falla', 'se cerró'
+            if self.wanted() and not self.let:
+                self.fault, self.why, self.clue = 'falla', 'se cerró', None
         except asyncio.TimeoutError:
-            self.fault, self.why = 'falla', 'dejó de contestar'
+            self.fault, self.why, self.clue = 'falla', 'dejó de contestar', None
         finally:
             s.silent(link, ordered=not self.wanted())
             self.abort()
@@ -7070,6 +7176,9 @@ class Studio:
         if 'apagadas' in m:
             self.off = set(m['apagadas'])
         if 'apagadas' in m or 'tipos' in m:
+            for x in self.cables:
+                if not x.wanted():
+                    x.stop()
             for key, c in list(self.cameras.items()):
                 if self.known(key):
                     continue
@@ -9039,4 +9148,4 @@ else
   rescatar
   exit 1
 fi
-# TQ-FIRMA: G9+F+7pqHNsmflNFczagNAgx7mEANAZ/0G9jvNWXNM6MzyMq4fyArZUI2JX2O8sDKaFwoXh6sOknRCRBgQom0JDqLe1glAUQFnW0GA7Pa+jtmPz3oRLa6oNGvvStrBpvln9KoaE+HZXI7olQrBkbt8ePc9q+u1VqsM1Tli7uVX8FJvF3VrlA0cWXGHnzL7442x63Z4fbhwGAiUqDCNTUz8DLtgCAaMV19NpfOBZ4O0W7K4RUzQ2DpA7qRWe68HwnEHa92A9bTrwTTjK7jBZa9RztUeoa4ANcZQUMo4gQfel/GOqs/iaoliwkWqz68/2YSofvoxhjTjzYM9V20AxyTQ==
+# TQ-FIRMA: KWO1DiqFS5Xmb1f65gKbEDNveI0nCBBsfRE2IM44jHUaIyMWc79pRZ/I6QEcd5t2LwolwecAeQHGKWkqitDQdqv23csaZbAbRpc0jYuOiBJrODuaIT1zmIhHM97Si5zlxDaHNUaHiQGFmGGVXYfNZspxDerQXi4IEbtaHMruhSjZhOJ7DxHrwt/QdV7IUVaXzPZTcp1FtHwtH/FSfnrFgSML12wePNpgHiXMPwX1p6Jl/6qjquEldh5/90Fea7+fylaU4AQAhGuiquhQlJOl47CWevWlhnhjGDTAWDOxmLmuQRjadvjlgDbbUI81iNHbDAisQodr7CwrBQdoXlUQtg==
