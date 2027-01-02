@@ -1,7 +1,7 @@
 [Unit]
 Description=TQ Link
-After=network-online.target
-Wants=network-online.target
+# Sin esperar a que haya internet: si prendes la Belabox antes que el hotspot, TQ Link ya está listo cuando aparezca.
+After=network.target
 StartLimitIntervalSec=0
 
 [Service]

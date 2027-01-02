@@ -210,6 +210,84 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.sh('quitar')[0], 0)
         self.assertFalse(os.path.exists(os.path.join(self.dir, 'usr/local/lib/tq-link')))
 
+    def previous(self):
+        """Deja puesta una versión anterior completa. Regresa lo que trae cada archivo."""
+        self.assertEqual(self.sh()[0], 0)
+        new = [read(f) for f in self.files()]
+        old = [b"VERSION = '1.0.0'\nprint(1)\n", *(b'# de antes: %d\n' % n for n in range(4))]
+        for f, body in zip(self.files(), old):
+            with open(f, 'wb') as g:
+                g.write(body)
+        shutil.rmtree(os.path.join(self.dir, 'usr/local/lib/tq-link'), ignore_errors=True)
+        return old, new
+
+    def test_a_version_that_does_not_open_is_undone(self):
+        """La nueva no abre: queda sola la que tenías, con tus ajustes."""
+        old, new = self.previous()
+        ajustes = os.path.join(self.dir, 'var/lib/private/tq-link/camaras.json')
+        with open(ajustes, 'w') as g:
+            g.write('mis ajustes')
+        self.stub('systemctl', 'echo "$*" >> "%s/log"\n[ "$1" != is-active ] || head -n 1 "%s" | grep -q VERSION' % (self.root, self.files()[0]))
+        code, out = self.sh()
+        self.assertEqual(code, 1, out)
+        self.assertIn('que ya tenías, con tus mismos ajustes', out)
+        self.assertEqual([read(f) for f in self.files()], old)
+        self.assertEqual(read(ajustes), b'mis ajustes')
+        self.assertTrue(read(self.dir, 'log').endswith(b'restart tq-link\nis-active --quiet tq-link\n'))
+        # Tampoco sirve si abre pero no puede recibir cámaras.
+        self.stub('systemctl', 'echo "$*" >> "%s/log"' % self.root)
+        code, out = self.sh(ENTRY='1')
+        self.assertEqual((code, [read(f) for f in self.files()]), (1, old), out)
+        code, out = self.sh()                       # y cuando sí abre, entra
+        self.assertEqual((code, [read(f) for f in self.files()]), (0, new), out)
+
+    def test_never_during_a_stream(self):
+        self.assertEqual(self.sh(STREAM='0')[0], 0)     # la primera vez no hay nada que cortar
+        before = [read(f) for f in self.files()]
+        log = read(self.dir, 'log')
+        for args in ((), ('regresar',), ('normal',)):
+            code, out = self.sh(*args, STREAM='0')
+            self.assertEqual(code, 1, out)
+            self.assertIn('Detén el directo', out)
+        self.assertEqual([read(f) for f in self.files()], before)
+        self.assertNotIn(b'restart', read(self.dir, 'log')[len(log):])
+        self.assertIn('Detén', self.sh(STREAM='0')[1])
+        self.stub('systemctl', '[ "$1" != is-active ] || [ -f "%s/ya" ] || { touch "%s/ya"; exit 3; }' % (self.root, self.root))
+        self.assertEqual(self.sh(STREAM='0')[0], 0)     # si TQ Link ya no andaba, sí se puede reparar
+
+    def test_finishes_even_if_the_terminal_hangs_up(self):
+        """Se cae la conexión a media instalación: la terminal se despide y ya no hay dónde escribir."""
+        old, new = self.previous()
+        self.stub('sleep', 'kill -HUP $PPID')
+        env = {**os.environ, 'PATH': os.pathsep.join([os.path.join(self.dir, 'bin'), os.path.dirname(SH), os.environ['PATH']])}
+        out, into = os.pipe()
+        os.close(out)
+        r = subprocess.run([SH, os.path.join(self.dir, 'install.sh')], env=env, stdout=into, stderr=into, stdin=subprocess.DEVNULL)
+        os.close(into)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual([read(f) for f in self.files()], new)
+        self.assertIn(b'restart tq-link\n', read(self.dir, 'log'))
+
+    def test_a_power_cut_leaves_every_file_whole(self):
+        """Se va la luz en cualquier punto: cada archivo es el de antes o el nuevo, y volver a instalar lo arregla."""
+        old, new = self.previous()
+        real = shutil.which('mv')
+        for step in range(1, 16):
+            for f, body in zip(self.files(), old):
+                with open(f, 'wb') as g:
+                    g.write(body)
+            with open(os.path.join(self.dir, 'paso'), 'w') as g:
+                g.write('0')
+            self.stub('mv', 'n=$(($(cat "%s/paso") + 1)); echo $n > "%s/paso"\n[ $n != %d ] || { kill -9 $PPID; exit 1; }\nexec %s "$@"' % (self.root, self.root, step, real))
+            code, _ = self.sh()
+            for f, a, b in zip(self.files(), old, new):
+                self.assertIn(read(f), (a, b))
+            if code == 0:
+                break
+        self.assertGreater(step, 5)
+        self.assertEqual(code, 0)
+        self.assertEqual([read(f) for f in self.files()], new)
+
     def test_refuses_before_touching(self):
         self.assertEqual(self.sh(WHO='1000')[0], 1)
         self.assertEqual(self.sh('otra')[0], 1)
