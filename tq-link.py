@@ -6251,8 +6251,8 @@ class Studio:
                 return
         if (kind == 8 or body[1:2] == b'\0') and len(body) > 256 << 10:
             raise ValueError('audio o encabezado demasiado grande')
-        if kind == 9 and body[0] & 0x8F == 7 and body[1:2] == b'\1' and len(body) < 10:
-            return          # no cabe ni un pedacito de imagen: es basura y BELABOX no tiene por qué recibirla
+        if kind == 9 and body[0] & 0x8F == 7 and body[1:2] == b'\1' and len(body) < 9:
+            return          # no cabe ni la medida de un pedacito de imagen: es basura y BELABOX no tiene por qué recibirla
         now = ms()
         camera.count[1] += len(body)
         # Los encabezados no traen buena hora. Van detrás de lo último de su pista.

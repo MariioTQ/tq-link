@@ -3259,6 +3259,17 @@ class Stability(unittest.TestCase):
         self.assertEqual(l.camera.still, b'\x17\1\0\0\2test')
         self.assertTrue(l.camera.alive(r.now))
 
+    def test_drops_video_without_any_picture(self):
+        r = Rig(aire=A)
+        a = r.cam(A).link
+        r.run(3)
+        arrived, sent = a.camera.received, len(r.out)
+        for body in (b'\x17\1\0\0\0', b'\x27\1\0\0\0\0\0\0'):
+            r.s.take(a.camera, 9, 99999, body)
+        self.assertEqual((a.camera.received, len(r.out)), (arrived, sent))      # ni cuenta como imagen ni llega a BELABOX
+        r.run(2)
+        self.assertEqual((r.air(), r.closed), (A, 0))
+
     def test_failed_listener_never_offers_1935(self):
         with tempfile.TemporaryDirectory() as folder:
             server = tq.Server(folder)
