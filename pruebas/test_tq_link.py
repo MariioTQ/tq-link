@@ -1208,6 +1208,12 @@ class Live(unittest.TestCase):
         # En Kick Feed sale para prender sus cámaras, pero como uno que no suma. Y no se le puede crear una red que nadie usa.
         tel = lambda: [server.report()['telefonos'][0][k] for k in ('conectado', 'apagado', 'sumando', 'red')]
         self.assertEqual((tel(), server.carried()), ([True, True, False, None], {}))
+        # Si además da el hotspot, no es uno «apagado»: la Box ya usa sus datos. Sin su dirección en lo que se cuenta.
+        seen = lambda: [tq.summary(server.report())['p'][0][k] for k in ('sc', 'g')]
+        self.assertEqual(seen(), [True, False])
+        with unittest.mock.patch.object(tq, 'gateways', lambda: {'wlan0': server.phones[id].peer}):
+            self.assertEqual(seen(), [True, True])
+            self.assertNotIn(server.phones[id].peer, json.dumps(server.report()))
         ok, text = await server.order({'c': 'tel', 'on': True, 'p': tq.tag(id)})
         self.assertEqual((ok, 'solo maneja las cámaras' in text, server.paths), (False, True, {}))
         # Empieza a compartir: entra como siempre y saca a la otra conexión

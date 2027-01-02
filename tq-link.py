@@ -1013,12 +1013,14 @@ class Server:
 
     def report(self):
         """Para otros programas de la Box, como el puente con Kick Feed. Sin claves ni direcciones."""
-        now, phones = time.monotonic(), []
+        now, phones, doors = time.monotonic(), [], set(gateways().values())
         for id, seen in self.seen.items():
             path, info, phone = self.paths.get(id), seen['info'], self.phones.get(id)
             phones.append({'id': tag(id), 'camaras': cams(info.get('tqCams')), 'red': path.tun.dev if path else None, 'nombre': seen['nombre'],
                            # El que solo maneja las cámaras tampoco suma: para Kick Feed es uno apagado, con sus cámaras a la mano.
                            'conectado': bool(phone), 'apagado': id in self.off or bool(phone and phone.solo),
+                           # El que da el hotspot ya es una red de la Box: que no sume aparte es lo normal, no una falla.
+                           'soloCamaras': bool(phone and phone.solo), 'hotspot': bool(phone and phone.peer in doors),
                            'sumando': bool(path and path.phone and path.dest() and now - path.heard < 5),
                            'mbps': round(path.rate * 8 / 1e6, 1) if path else 0,
                            'datos': seen['datos'] + (path.up + path.down if path else 0),
@@ -7562,7 +7564,7 @@ def summary(report, nets=(), live=False):
     video = report.get('video')
     return {'v': report['version'], 'ct': 2, 'x': report.get('escena'), 'live': report['transmitiendo'] or live, 'r': list(nets), 'vin': report.get('vincular', 0),
             'vi': {'k': video['kbps'], 'h': video['alto'], 'f': video['fps']} if video else None, 'p': [
-        {'i': t.get('id'), 'off': t.get('apagado', False), 'cams': t.get('camaras'), 'n': t['nombre'], 'on': t['conectado'], 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
+        {'i': t.get('id'), 'off': t.get('apagado', False), 'cams': t.get('camaras'), 'n': t['nombre'], 'on': t['conectado'], 'sc': t.get('soloCamaras', False), 'g': t.get('hotspot', False), 's': t['sumando'], 'm': t['mbps'], 'd': t['datos'] // 1000000,
          'b': t['bateria'], 't': t['temperatura'], 'op': t['compania'], 'sg': t['senal'], 'ty': t['tipo']}
         for t in report['telefonos'][-8:]]}
 
