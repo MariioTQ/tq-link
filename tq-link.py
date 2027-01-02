@@ -19,6 +19,7 @@ import fcntl
 import functools
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import mmap
@@ -28,6 +29,7 @@ import random
 import re
 import secrets
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -4682,7 +4684,7 @@ class Inset:
         self.studio, self.conf, self.link, self.live = studio, dict(self.START), None, False
         self.virtual = direct_mode()
         self.slots, self.gen, self.fails, self.delay = {}, 0, 0, 65
-        self.again = self.needed = self.hidden = self.retry_small = float('-inf')
+        self.again = self.needed = self.hidden = self.retry_small = self.drawn = float('-inf')
         self.wrong = self.avc = self.owed = None
         self.width = self.height = self.way = self.good = 0
         self.opening = self.awake = self.plain = False
@@ -4764,12 +4766,16 @@ class Inset:
                 return False
         else:
             self.pending_since = None
+        # Al acomodar el búfer o tras un tropiezo, una cámara vuelve a entrar y por un momento se ve su última imagen. Eso no es una falla:
+        # el plazo cuenta desde la última vez que se dibujaron las dos.
+        if self.live and self.painted():
+            self.drawn = now
         # Solo cuenta si le llegó a tiempo algo de la grande y no lo devuelve: cuando es la cámara la que se calla, no es culpa suya.
         if self.virtual and not self.live and now - self.beat > 6000 and s.air and s.air.alive(now):
             self.fail('la salida directa no entrega imágenes')
         elif self.live and (self.owed and now - self.owed > self.delay + 650 or now - self.beat > 3000):
             self.fail('se detuvo')
-        elif partner and now - max(self.since, self.waiting) > 12000 and s.air and s.air.alive(now) and (not self.live or not self.painted()):
+        elif partner and now - max(self.since, self.waiting, self.drawn) > 12000 and s.air and s.air.alive(now) and (not self.live or not self.painted()):
             # El mezclador puede devolver video sin llegar a dibujar la chica.
             # Esos cuadros solían renovar el plazo de arranque indefinidamente.
             if now - self.beat > 12000 or self.goal() > 10:
@@ -6245,6 +6251,8 @@ class Studio:
                 return
         if (kind == 8 or body[1:2] == b'\0') and len(body) > 256 << 10:
             raise ValueError('audio o encabezado demasiado grande')
+        if kind == 9 and body[0] & 0x8F == 7 and body[1:2] == b'\1' and len(body) < 10:
+            return          # no cabe ni un pedacito de imagen: es basura y BELABOX no tiene por qué recibirla
         now = ms()
         camera.count[1] += len(body)
         # Los encabezados no traen buena hora. Van detrás de lo último de su pista.
@@ -7404,13 +7412,143 @@ async def watch(server, cameras):
 
 # ---------- Kick Feed ----------
 
+class Exits:
+    """Por cuál de tus internets se habla con Kick Feed. Normalmente, por el que elige el sistema. Si ese no contesta, se prueba por los demás
+    (otro módem, el cable) y se queda el que sí. No mueve ni una ruta: solo dice por dónde salir en sus propias conexiones."""
+    PROBE = 5           # cada cuánto se toca la puerta mientras no hay internet
+
+    def __init__(self, routes=routes, sign=None):
+        self.routes, self.lock, self.sign = routes, threading.Lock(), sign or self.trace
+        self.ways, self.at, self.shape, self.signed = [None], 0, None, None
+        self.known, self.live = {}, []          # {servidor: sus direcciones de la última vez}, y las conexiones abiertas
+
+    @staticmethod
+    def trace():
+        """Algo barato que cambia cuando cambian las rutas o la dirección de la Box. Así no se corre un programa cada tres segundos."""
+        rows, own = [], None
+        with contextlib.suppress(OSError), open('/proc/net/route', encoding='ascii') as f:
+            rows = [tuple(x.split()[:3]) for x in f]
+        with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 9))         # no manda nada: solo pregunta por dónde saldría
+            own = s.getsockname()[0]
+        return rows, own
+
+    def look(self):
+        """Vuelve a ver qué internets hay. Dice si cambiaron: lo que estaba abierto por el anterior ya no sirve."""
+        signed = self.sign()
+        if signed == self.signed:
+            return False
+        table, self.signed = self.routes(), signed
+        devs = sorted({r['dev'] for r in table if r.get('dst') == 'default' and r.get('dev') and not re.match(r'lo$|mob\d+|docker|l4tbr', r['dev'])})
+        own = {}
+        for r in table:
+            if r.get('type') == 'local' and r.get('dev') in devs and not str(r.get('dst')).startswith('127.'):
+                own.setdefault(r['dev'], r['dst'])
+        shape = tuple((d, own[d]) for d in devs if d in own)
+        before, self.shape = self.shape, shape
+        if shape == before:
+            return False
+        with self.lock:
+            self.ways, self.at = [None, *(shape if len(shape) > 1 else ())], 0
+        return before is not None
+
+    def next(self):
+        """Por aquí no se pudo: el que sigue."""
+        with self.lock:
+            self.at = (self.at + 1) % len(self.ways)
+
+    def connect(self, address, timeout=5, source_address=None):
+        """Como socket.create_connection, pero por el internet que toca y sin quedarse a medias si falla el que traduce los nombres."""
+        host, port = address
+        with self.lock:
+            turn = self.at if self.at < len(self.ways) else 0
+            way = self.ways[turn]
+        try:
+            spots = [x[4][0] for x in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)]
+            self.known[host] = spots
+        except OSError:
+            spots = self.known.get(host)
+            if not spots:
+                self.next()
+                raise
+        wrong, until = OSError('sin dirección'), time.monotonic() + (timeout or 5)
+        for spot in spots[:3]:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                if way:
+                    with contextlib.suppress(OSError):          # si el sistema no deja, basta con la dirección
+                        s.setsockopt(socket.SOL_SOCKET, 25, way[0].encode() + b'\0')         # SO_BINDTODEVICE
+                    s.bind((way[1], 0))
+                s.settimeout(max(0.5, until - time.monotonic()))
+                s.connect((spot, port))
+                s.settimeout(timeout)
+                return s
+            except OSError as e:
+                wrong = e
+                s.close()
+            if time.monotonic() >= until:
+                break
+        with self.lock:
+            if self.at == turn:             # otro hilo pudo haberlo cambiado ya
+                self.at = (turn + 1) % len(self.ways)
+        raise wrong
+
+    def keep(self, sock):
+        """Se apunta una conexión que se queda abierta, para poder soltarla si cambia el internet."""
+        with self.lock:
+            self.live = [x for x in self.live if x.fileno() >= 0][-7:] + [sock]
+
+    def drop(self):
+        """Suelta lo que se quedó abierto por un internet que ya no está. Sin esto se tarda medio minuto en notarlo."""
+        with self.lock:
+            live, self.live = self.live, []
+        for s in live:
+            with contextlib.suppress(OSError, ValueError):
+                socket.socket.shutdown(s, socket.SHUT_RDWR)
+
+    def there(self, url=KICKFEED, timeout=2):
+        """¿Ya hay internet? Solo toca la puerta, sin mandar nada."""
+        place = urllib.parse.urlsplit(url)
+        try:
+            self.connect((place.hostname, place.port or 443), timeout).close()
+            return True
+        except OSError:
+            return False
+
+
+exits = Exits()
+
+
+class Secure(http.client.HTTPSConnection):
+    def connect(self):
+        self._create_connection = exits.connect
+        super().connect()
+
+
+class Secured(urllib.request.HTTPSHandler):
+    safe = staticmethod(functools.lru_cache(maxsize=1)(ssl.create_default_context))      # leer los certificados una sola vez, no en cada aviso
+
+    def https_open(self, request):
+        opened = []
+
+        def make(*a, **k):
+            opened.append(Secure(*a, **k))
+            return opened[-1]
+        answer = self.do_open(make, request, context=self.safe())
+        answer.sock = opened[-1].sock or getattr(getattr(answer.fp, 'raw', None), '_sock', None)
+        return answer
+
+
+opener = urllib.request.build_opener(Secured)
+
+
 def post(url, message, auth=None, timeout=5):
     """(código, respuesta). Código 0 si no hubo conexión."""
     head = {'Content-Type': 'application/json', 'User-Agent': 'tq-link/' + VERSION}
     if auth:
         head['Authorization'] = 'Bearer ' + b64(auth.encode())
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(message).encode(), head), timeout=timeout) as r:
+        with opener.open(urllib.request.Request(url, json.dumps(message).encode(), head), timeout=timeout) as r:
             return r.status, json.loads(r.read(65536) or b'null')
     except urllib.error.HTTPError as e:
         e.close()
@@ -7437,7 +7575,11 @@ class KickFeed:
         self.expires = self.last = self.wait = float('-inf')
         self.shape, self.fails = None, 0
         self.orders, self.ahead, self.hurry = None, 0, False
-        self.lock = threading.RLock()   # lo usan dos hilos: el que cuenta y el que escucha
+        # Lo usan dos hilos: el que cuenta y el que escucha. Nunca se habla por internet con él tomado: con mala señal,
+        # contar cómo va la Box tarda segundos y una orden tuya no puede esperar a eso.
+        self.lock, self.asking = threading.RLock(), threading.Lock()
+        self.hears = False              # ¿las órdenes sí tienen por dónde llegar?
+        self.cut = False                # lo último que falló, ¿fue por no tener internet?
 
     def load(self):
         with self.lock:
@@ -7467,49 +7609,67 @@ class KickFeed:
             if not self.load() or now < self.wait:
                 return
             x = message.get('x') or {}
-            shape = [message['live'], message.get('vin', 0) > 0] + [x.get(k) for k in ('sal', 'a', 'e', 'vz', 'tapa')] + [
+            shape = [message['live'], message.get('vin', 0) > 0, message.get('oy')] + [x.get(k) for k in ('sal', 'a', 'e', 'vz', 'tapa')] + [
                 (c['i'], c['on'], c['v']) for c in x.get('c', ())] + [(r['n'], r['u']) for r in message['r']] + [
                 (p['n'], p['on'], p['s'], p.get('off'), [(c['i'], c['on'], c['s']) for c in p.get('cams') or []]) for p in message['p']]
             if not self.hurry and now - self.last < min(2 if watched else 1800, 3 if shape != self.shape else self.pace(message)):
                 return
-            if not self.permit(now):
-                return
-            if self.publish('st', message):
-                self.last, self.shape, self.fails, self.hurry = now, shape, 0, False
-            else:
-                self.fail(now)
+            hurried, self.hurry = self.hurry, False      # si mientras se manda llega otra orden, se vuelve a contar
+        if not self.permit(now):
+            self.hurry = self.hurry or hurried
+            return
+        if self.publish('st', message):
+            self.last, self.shape, self.fails = now, shape, 0
+        else:
+            self.hurry = self.hurry or hurried
+            self.fail(now)
 
     def permit(self, now):
         """Con el token de la Box se pide un permiso de 1 h para contar cómo va y para oír las órdenes."""
-        with self.lock:
-            if self.token and now <= self.expires:
+        with self.asking:               # uno a la vez: el otro aprovecha el mismo permiso
+            with self.lock:
+                if self.token and now <= self.expires:
+                    return True
+                if not self.load() or now < self.wait:
+                    return False
+                key = self.key
+            code, r = self.post(KICKFEED, {'bx': key, 'a': 'rt', 'v': VERSION})
+            with self.lock:
+                if self.load() != key:
+                    return False        # lo cambiaste o lo quitaste mientras contestaba
+                if code == 403:
+                    log('Kick Feed no reconoce este token. Cópialo de nuevo.')
+                    self.key = None   # no se insiste hasta que lo cambien
+                    return False
+                self.cut = code == 0
+                if code != 200 or not r:
+                    self.fail(now)
+                    return False
+                self.token, self.channel, self.orders = r['token'], r['c'], r.get('o')
+                self.expires = now + max(60, (r['exp'] - r['now']) / 1000 - 120)
+                self.ahead = r['now'] / 1000 - now   # la hora de Kick Feed: el reloj de la Box puede estar mal
                 return True
-            if not self.load() or now < self.wait:
-                return False
-            code, r = self.post(KICKFEED, {'bx': self.key, 'a': 'rt', 'v': VERSION})
-            if code == 403:
-                log('Kick Feed no reconoce este token. Cópialo de nuevo.')
-                self.key = None   # no se insiste hasta que lo cambien
-                return False
-            if code != 200 or not r:
-                self.fail(now)
-                return False
-            self.token, self.channel, self.orders = r['token'], r['c'], r.get('o')
-            self.expires = now + max(60, (r['exp'] - r['now']) / 1000 - 120)
-            self.ahead = r['now'] / 1000 - now   # la hora de Kick Feed: el reloj de la Box puede estar mal
-            return True
 
     def publish(self, name, message):
         with self.lock:
-            for host in ABLY:
-                code, _ = self.post('%s/channels/%s/messages' % (host, self.channel), {'name': name, 'data': json.dumps(message, ensure_ascii=False)}, self.token)
-                if 200 <= code < 300:
-                    return True
-                if code in (401, 403):
-                    self.token = None
-                if 400 <= code < 500:
-                    break
-            return False
+            token, channel = self.token, self.channel
+        for host in ABLY if token else ():
+            code, _ = self.post('%s/channels/%s/messages' % (host, channel), {'name': name, 'data': json.dumps(message, ensure_ascii=False)}, token)
+            self.cut = code == 0
+            if 200 <= code < 300:
+                return True
+            if code in (401, 403):
+                with self.lock:
+                    if self.token == token:
+                        self.token = None
+            if 400 <= code < 500:
+                break
+        return False
+
+    def retry(self):
+        """Volvió el internet: no hay por qué terminar de esperar."""
+        with self.lock:
+            self.fails, self.wait, self.last = 0, float('-inf'), float('-inf')
 
     def fail(self, now):
         self.fails += 1
@@ -7519,7 +7679,9 @@ class KickFeed:
 def stream(url):
     """Renglones que llegan por una conexión que se queda abierta. Ably dice «sigo aquí» cada 15 s."""
     request = urllib.request.Request(url, headers={'Accept': 'text/event-stream', 'User-Agent': 'tq-link/' + VERSION})
-    with urllib.request.urlopen(request, timeout=35) as r:
+    with opener.open(request, timeout=35) as r:
+        if getattr(r, 'sock', None):
+            exits.keep(r.sock)
         for text in r:
             yield text.decode('utf-8', 'replace').rstrip('\r\n')
 
@@ -7531,14 +7693,22 @@ class Orders:
 
     def __init__(self, feed, act, stream=stream):
         self.feed, self.act, self.stream = feed, act, stream
-        self.done, self.fails, self.host = {}, 0, 0
+        self.done, self.fails, self.host, self.cut = {}, 0, 0, False
+        self.wake, self.lock = threading.Event(), threading.Lock()
 
     def run(self):
         while True:
-            time.sleep(self.turn())
+            self.wake.wait(self.turn())
+            self.wake.clear()
+
+    def retry(self):
+        """Volvió el internet, o cambió: se conecta de nuevo ya."""
+        self.fails = 0
+        self.wake.set()
 
     def turn(self):
         """Una conexión completa. Regresa cuántos segundos esperar para la siguiente."""
+        self.cut = False
         try:
             if not self.feed.load():
                 return 5
@@ -7555,6 +7725,7 @@ class Orders:
                 with self.feed.lock:
                     self.feed.token = None
         except Exception as e:   # nada de aquí puede tumbar la transmisión
+            self.cut = isinstance(e, OSError)
             if not isinstance(e, (OSError, ValueError)):
                 log('Órdenes: %s' % type(e).__name__)
         self.fails += 1
@@ -7566,7 +7737,7 @@ class Orders:
         url = '%s/sse?v=1.2&heartbeats=true&channels=%s&accessToken=%s' % (
             LISTEN[self.host % len(LISTEN)], urllib.parse.quote(self.feed.orders, safe=''), urllib.parse.quote(token, safe=''))
         kind, data, heard = '', [], False
-        for text in self.stream(url):
+        for text in self.watched(url):
             heard = True
             # Quitaste Kick Feed, cambiaste el token o el permiso está por vencer: se deja de obedecer.
             if not self.feed.load() or self.feed.token != token or time.monotonic() > self.feed.expires:
@@ -7585,6 +7756,16 @@ class Orders:
                 kind, data = '', []
         return heard
 
+    def watched(self, url):
+        """Mientras esto entrega renglones, las órdenes sí tienen por dónde llegar."""
+        try:
+            for text in self.stream(url):
+                if not self.feed.hears:
+                    self.feed.hears = self.feed.hurry = True
+                yield text
+        finally:
+            self.feed.hears = False
+
     def receive(self, text):
         try:
             message = json.loads(text)
@@ -7595,16 +7776,74 @@ class Orders:
                 return
         except (ValueError, KeyError, TypeError):
             return
-        id = d['id']
-        if id not in self.done:
-            self.done[id] = self.act(d)
-            for old in list(self.done)[:-40]:
-                del self.done[old]
+        # Lo que hace un teléfono puede tardar en contestar: aparte, para que «Tapar» no haga fila detrás.
+        if d.get('c') == 'cam':
+            threading.Thread(target=self.do, args=(d,), daemon=True).start()
+        else:
+            self.do(d)
+
+    def do(self, d):
+        id, first = d['id'], False
+        with self.lock:
+            if id not in self.done:
+                first, self.done[id] = True, None
+                for old in list(self.done)[:-40]:
+                    del self.done[old]
+        if first:
+            try:
+                self.done[id] = self.act(d)
+            except Exception as e:           # contestar que no se pudo es mejor que no contestar
+                log('Orden de Kick Feed: %s: %s' % (type(e).__name__, e), 'Orden de Kick Feed: %s' % type(e).__name__)
+                self.done[id] = False, 'Tu BELABOX no pudo hacerlo. Inténtalo de nuevo'
         # Kick Feed repite la orden si no le llegó la respuesta: no se hace dos veces, solo se le contesta otra vez.
-        ok, answer = self.done[id]
+        result = self.done.get(id)
+        if not result:
+            return                           # la primera todavía se está haciendo: ella contesta
         if d.get('c') != 'mon':
-            self.feed.publish('ack', {'id': id, 'ok': ok, 't': answer})
+            self.feed.publish('ack', {'id': id, 'ok': result[0], 't': result[1]})
         self.feed.hurry = True
+
+
+class Return:
+    """Se da cuenta de que volvió el internet, o de que cambió, para que Kick Feed te responda ya y no cuando se acabe la espera."""
+    def __init__(self, feed, orders, exits=exits):
+        self.feed, self.orders, self.exits = feed, orders, exits
+        self.looked = self.probed = float('-inf')
+        self.gap = exits.PROBE
+
+    def step(self, now):
+        if now - self.looked >= 3:
+            self.looked = now
+            try:
+                if self.exits.look():
+                    self.exits.drop()
+                    return self.go()
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+                pass            # sin saber las rutas se sigue como siempre
+        lost = self.feed.fails and self.feed.cut or self.orders.fails and self.orders.cut
+        if not lost:                # si fue el servidor quien dijo que no, se respeta su espera
+            if not self.feed.fails and not self.orders.fails:
+                self.gap = self.exits.PROBE
+            return
+        if now - self.probed < self.gap:
+            return
+        self.probed = now
+        if self.exits.there():
+            self.gap = min(30, self.gap * 2)        # si abre la puerta y aun así no se puede, cada vez con más calma
+            self.go()
+
+    def go(self):
+        self.feed.retry()
+        self.orders.retry()
+
+    def run(self):
+        while True:
+            try:
+                if self.feed.load():
+                    self.step(time.monotonic())
+            except Exception as e:
+                log('Internet: %s' % type(e).__name__)
+            time.sleep(1)
 
 
 async def tell(server, feed):
@@ -7623,7 +7862,7 @@ async def tell(server, feed):
             log('Redes: %s' % type(e).__name__)
         if not feed.load():
             return
-        feed.step({**summary(report, nets.list, nets.live), 'q': heat()}, now, report['viendo'])
+        feed.step({**summary(report, nets.list, nets.live), 'q': heat(), 'oy': feed.hears}, now, report['viendo'])
     while True:
         try:
             await loop.run_in_executor(None, beat, server.report(), server.carried(), time.monotonic())
@@ -7956,6 +8195,7 @@ async def main(a):
     feed = asyncio.ensure_future(tell(server, kickfeed))
     orders = Orders(kickfeed, lambda d: asyncio.run_coroutine_threadsafe(server.order(d), loop).result(10))
     threading.Thread(target=orders.run, daemon=True).start()
+    threading.Thread(target=Return(kickfeed, orders).run, daemon=True).start()
     alive = asyncio.ensure_future(pulse(server.diary))
     try:
         await stop.wait()

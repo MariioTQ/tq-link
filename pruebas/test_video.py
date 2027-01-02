@@ -1370,6 +1370,39 @@ class Insets(unittest.TestCase):
         a = [ts for _, k, ts, b in out if k == 8 and b[1] == 1]
         self.assertLess(max(y - x for x, y in zip(a, a[1:])), hush)
 
+    def test_settling_the_buffer_does_not_take_it_away(self):
+        """Cada vez que el búfer automático devolvía espera, el recuadro se daba por descompuesto: se quitaba y tardaba hasta un minuto en volver."""
+        for key in (A, B):
+            with self.subTest(key=key[-3:]):
+                r = self.on(autos=[A, B], buferes={A: 500, B: 500})
+                c = r.cams[key]
+                c.held = True                   # un tropiezo de su WiFi: el búfer crece
+                r.run(1.2)
+                c.held = False
+                r.run(40)
+                camera = r.s.cameras[key]
+                self.assertGreater(camera.extra, 0)
+                while camera.extra:
+                    # Lleva rato tranquila y lo devuelve, justo cuando un cuadro completo cae en lo que se salta.
+                    while not any(kind == 9 and body[0] == 0x17 and body[1] == 1 and 60 < at - r.now < 90 for at, kind, body, _ in camera.line):
+                        r.step()
+                    camera.busy, before = r.now - r.s.CALM - 1, camera.extra
+                    r.s.relax(camera, r.now)
+                    self.assertLess(camera.extra, before)
+                    r.s.inset.tick(r.now)
+                    r.run(20)
+                    self.assertEqual((len(r.mixers), self.state(r), self.who(r)), (1, 'va', (A, B)))
+
+    def test_still_notices_an_inset_that_never_comes_back(self):
+        r = self.on()
+        r.run(20)
+        since = len(r.mixers)
+        with unittest.mock.patch.object(type(r.s.inset), 'painted', lambda self: False):
+            r.run(11)
+            self.assertEqual(len(r.mixers), since)
+            r.run(6)
+            self.assertGreater(len(r.mixers), since)
+
     def test_waits_while_the_mixer_loads(self):
         """Recién prendida la Box el mezclador tarda en cargar: no se le manda nada, no cuenta como falla y entra en cuanto avisa."""
         for boot in (8000, 20000):
