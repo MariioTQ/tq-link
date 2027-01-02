@@ -4,12 +4,14 @@ Suma los datos móviles de tus teléfonos Android a la transmisión de BELABOX. 
 
 ## Instalar o actualizar
 
-El botón **Actualizar Belabox** de TQ Link 0.6.176 instala la 1.8.14. Para **1.13.0**, copia el `install.sh` de esta rama por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.13.0.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta estos comandos **fuera del directo**. La actualización reinicia el servicio.
+La rama principal incluye **TQ Link 1.13.0**. La app de Android con el ajuste «Tu voz con tus labios» (prueba 0.6.178 y primera versión principal posterior) ya trae este instalador. En Ajustes, toca **Actualizar Belabox** y sigue los pasos. Hazlo **fuera del directo** porque la actualización reinicia el servicio.
+
+También puedes copiar `install.sh` de esta versión por SFTP a la carpeta de tu usuario en la Box con el nombre `tq-link-1.13.0.sh`. Entra por SSH (`ssh user@belabox.local`) y ejecuta los siguientes comandos.
 
     sudo sh tq-link-1.13.0.sh
     tq-link --version
 
-Comprueba que diga `1.13.0`. Las apps desde la 0.6.167 son compatibles. El botón **Actualizar Belabox** de cada app ofrece la versión que salió con ella. Usa el archivo de esta versión tanto para instalar como para regresar. La versión de `main` es anterior y carece del recuadro.
+Comprueba que diga `1.13.0`. Las apps desde la 0.6.167 son compatibles. El botón **Actualizar Belabox** de cada app ofrece la versión que salió con ella. Usa el archivo de esta versión tanto para instalar como para regresar. Las versiones 0.6.176 y 0.6.177 de Android incluyen el instalador anterior, 1.8.14.
 
 Al final dice su versión y que ya recibe varias cámaras. Comprueba en Ajustes de TQ Link que aparece **1937**. Si el receptor falla, la app espera y el servicio vuelve a intentarlo. Para revisar el error:
 
