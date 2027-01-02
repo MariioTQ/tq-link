@@ -152,7 +152,8 @@ class Button(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.run_)), ['entrada', 'estado.json'])      # no deja el instalador tirado
 
     def test_says_why_the_installer_gave_up(self):
-        for work, e, t in (('echo "TQ Link no arrancó."; echo "Listo: quedó la TQ Link 1.15.0 que ya tenías."; exit 1', 'mal', 'Listo: quedó la TQ Link 1.15.0 que ya tenías.'),
+        for work, e, t in (('echo "TQ Link no arrancó."; echo "Listo: quedó la TQ Link 1.15.0 que ya tenías, con tus mismos ajustes. La nueva no se instaló."; exit 1', 'mal',
+                            'La nueva no abrió bien: quedó la TQ Link 1.15.0 que ya tenías, con tus mismos ajustes.'),
                            ('echo "OJO: el recuadro no quedó disponible."; echo "está listo"', 'bien', 'OJO: el recuadro no quedó disponible.'),
                            ('exit 3', 'mal', 'El instalador se cerró sin decir por qué')):
             self.serve('1.99.0', work)

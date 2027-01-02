@@ -8092,7 +8092,8 @@ def renew(folder=os.path.dirname(Update.DOOR), saved=Update.SAVED, shell='/bin/s
         print('\n'.join(said), flush=True)
         # El instalador explica al final por qué no se pudo y qué versión quedó. Si se pudo, solo importan sus advertencias.
         if r.returncode:
-            news('mal', said[-1] if said else 'El instalador se cerró sin decir por qué')
+            text = said[-1] if said else 'El instalador se cerró sin decir por qué'
+            news('mal', text.replace('Listo: quedó', 'La nueva no abrió bien: quedó').replace(' La nueva no se instaló.', ''))
         else:
             news('bien', ' '.join(x for x in said if x.startswith('OJO')))
         return r.returncode

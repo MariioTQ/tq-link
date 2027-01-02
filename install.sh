@@ -8185,7 +8185,8 @@ def renew(folder=os.path.dirname(Update.DOOR), saved=Update.SAVED, shell='/bin/s
         print('\n'.join(said), flush=True)
         # El instalador explica al final por qué no se pudo y qué versión quedó. Si se pudo, solo importan sus advertencias.
         if r.returncode:
-            news('mal', said[-1] if said else 'El instalador se cerró sin decir por qué')
+            text = said[-1] if said else 'El instalador se cerró sin decir por qué'
+            news('mal', text.replace('Listo: quedó', 'La nueva no abrió bien: quedó').replace(' La nueva no se instaló.', ''))
         else:
             news('bien', ' '.join(x for x in said if x.startswith('OJO')))
         return r.returncode
@@ -9010,4 +9011,4 @@ else
   rescatar
   exit 1
 fi
-# TQ-FIRMA: uHiDOEIQUt4CA5yIv80pWu9ZKyWhEMNv8QpyyIZE3FGgKr+Sju7AmGuyzuEsLe8N7k6BYmxFt46HYcIrEiy4U6cUvZow2rMTk+v5mfVhXtyAtDArgnGrXwhyzY+k4vncVU8+6FsCT5f2kEsZLCDBnQi/7SYLfSxD5bKynNsH2f3W+5OlKvLHC/df2aMLVhcekOmhJnkBNsaV2wqIdCiVg7ycXM99fN03PTkOYkjsKOzOy7COetCPR0+Rq84nmWMN11JQvyP1fnO4ICTbH2UwSCnL6BpYbhMj4muBkPz45muKJuSuDs3z1+xtRGGmuSXDT8Qe9yj5Uu+c79GO/RQmuA==
+# TQ-FIRMA: YpUFN+m/0fzZq7ntw3acf58OnYszs33rYgekifXiIA13X9aADiK9XHtt8UFYp/aqQLWn0kU9DrXg0WToMm0uchBz44Vl33+wuBhqnMwtAmi75EQCv37Rrq1/XLdF4RASM43YxpArgT0lFS7sxM1XIIg1D8Rg7TYMeKfSMUeWVW2h0t95FwVss3I3eruP5bMLtbQO4PDH/kMO/R0dMJ0tIChozpmj4QKME7Qk6qcKAGQUdsgnpglDgwNTQ7V5VJrDXss+nLPt9fyYpFqMAr6bQQQg9Wy1n/A5sl90VC6FOs4v/+TYlgRJ9lfqAh6E3dmGRTvEbxjJbzpTnf5FkIeWSA==
